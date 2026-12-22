@@ -74,16 +74,19 @@ function getEnvFlexible(names: string[]): string {
   return '';
 }
 
+const DEFAULT_PUBLIC_LIVEKIT_URL = 'wss://success-allies-connect-jl0rojw9.livekit.cloud';
+
 export function getLiveKitConfig() {
-  const wsUrl = getEnvFlexible([
-    'LIVEKIT_URL',
-    'LIVEKIT_URI',
-    'LIVEKIT_WS_URL',
-    'LIVEKIT_SERVER_URL',
-    'LIVEKIT_HOST',
-    'LIVEKITURL',
-    'VITE_LIVEKIT_URL',
-  ]);
+  const wsUrl =
+    getEnvFlexible([
+      'LIVEKIT_URL',
+      'LIVEKIT_URI',
+      'LIVEKIT_WS_URL',
+      'LIVEKIT_SERVER_URL',
+      'LIVEKIT_HOST',
+      'LIVEKITURL',
+      'VITE_LIVEKIT_URL',
+    ]) || DEFAULT_PUBLIC_LIVEKIT_URL;
   const apiKey = getEnvFlexible(['LIVEKIT_API_KEY']);
   const apiSecret = getEnvFlexible(['LIVEKIT_API_SECRET']);
   const httpHost = wsUrl
