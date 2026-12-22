@@ -75,7 +75,15 @@ function getEnvFlexible(names: string[]): string {
 }
 
 export function getLiveKitConfig() {
-  const wsUrl = getEnvFlexible(['LIVEKIT_URL', 'LIVEKIT_WS_URL', 'VITE_LIVEKIT_URL']);
+  const wsUrl = getEnvFlexible([
+    'LIVEKIT_URL',
+    'LIVEKIT_URI',
+    'LIVEKIT_WS_URL',
+    'LIVEKIT_SERVER_URL',
+    'LIVEKIT_HOST',
+    'LIVEKITURL',
+    'VITE_LIVEKIT_URL',
+  ]);
   const apiKey = getEnvFlexible(['LIVEKIT_API_KEY']);
   const apiSecret = getEnvFlexible(['LIVEKIT_API_SECRET']);
   const httpHost = wsUrl
@@ -628,12 +636,14 @@ export function createConnectRouter(): express.Router {
   router.get('/health', (_req, res) => {
     const cfg = getLiveKitConfig();
     const geminiReady = Boolean(getEnvFlexible(['GEMINI_API_KEY', 'API_KEY']));
+    const livekitEnvKeyNames = Object.keys(process.env).filter((k) => /livekit/i.test(k));
     res.json({
       ok: true,
       livekitReady: cfg.livekitReady,
       hasLivekitUrl: Boolean(cfg.wsUrl),
       hasLivekitKey: Boolean(cfg.apiKey),
       hasLivekitSecret: Boolean(cfg.apiSecret),
+      livekitEnvKeyNames,
       geminiReady,
       egressStorageReady: cfg.egressStorageReady,
     });
