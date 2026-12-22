@@ -1675,11 +1675,17 @@ ${roleContextParts.join('\n')}`;
           { role: 'user', parts: currentParts },
         ];
 
-        // 1. Prefer server-side proxy (/api/sava/generate) on Node servers; skip automatically on static Firebase Hosting
+        // 1. Prefer server-side proxy (/api/sava/generate) on Node servers or configured Render backend (VITE_CONNECT_API_BASE)
+        const connectApiBase = (
+          typeof import.meta !== 'undefined' && typeof import.meta.env?.VITE_CONNECT_API_BASE === 'string'
+            ? import.meta.env.VITE_CONNECT_API_BASE
+            : ''
+        ).replace(/\/+$/, '');
+        const savaGenerateUrl = `${connectApiBase}/api/sava/generate`;
         let usedServerProxy = false;
-        if (!staticHostProxyMissing) {
+        if (!staticHostProxyMissing || Boolean(connectApiBase)) {
           try {
-            const proxyRes = await fetch('/api/sava/generate', {
+            const proxyRes = await fetch(savaGenerateUrl, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
@@ -1705,14 +1711,16 @@ ${roleContextParts.join('\n')}`;
                 usedGemini = true;
                 if (payload.model) usedGeminiModel = payload.model;
               }
-            } else {
+            } else if (!connectApiBase) {
               staticHostProxyMissing = true;
             }
           } catch (proxyErr) {
             if (usedServerProxy) {
               throw proxyErr;
             }
-            staticHostProxyMissing = true;
+            if (!connectApiBase) {
+              staticHostProxyMissing = true;
+            }
           }
         }
 

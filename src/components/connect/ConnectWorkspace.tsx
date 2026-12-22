@@ -494,7 +494,7 @@ export function ConnectWorkspace({
     { key: 'dashboard', label: 'Dashboard', icon: Video, visible: true },
     { key: 'schedule', label: 'Schedule Meeting', icon: PlusCircle, visible: canCreateMeetings },
     { key: 'join', label: 'Join Meeting', icon: Link2, visible: true },
-    { key: 'room', label: 'Live Room', icon: MonitorCheck, visible: Boolean(activeMeeting) },
+    { key: 'room', label: 'Live Room', icon: MonitorCheck, visible: true },
     { key: 'history', label: 'Meeting History', icon: History, visible: true },
     { key: 'recordings', label: 'Recording Library', icon: Film, visible: true },
     { key: 'attendance', label: 'Meeting Attendance', icon: ClipboardList, visible: true },
@@ -1072,6 +1072,84 @@ export function ConnectWorkspace({
           onLeaveRoom={() => setSubTab('dashboard')}
           onOpenSavaMinutes={(m) => setSavaMeeting(m)}
         />
+      )}
+
+      {subTab === 'room' && !activeMeeting && (
+        <div className="bg-white dark:bg-[#18271D] border border-[#DCE5DC] dark:border-[#2A3D30] rounded-2xl p-6 space-y-4">
+          <div className="flex items-start gap-3">
+            <div className="w-10 h-10 rounded-xl bg-emerald-100 dark:bg-emerald-950/60 text-[#0E6B38] dark:text-[#6EE7A0] flex items-center justify-center shrink-0">
+              <Video className="w-5 h-5" />
+            </div>
+            <div className="space-y-1">
+              <h3 className="font-display font-bold text-base text-[#14231B] dark:text-[#EAF2EC]">
+                {activeMeetingId ? 'Looking Up Meeting Room...' : 'No Live Meeting Room Selected Yet'}
+              </h3>
+              <p className="text-xs text-[#4B5E52] dark:text-[#9DB0A2]">
+                {activeMeetingId
+                  ? `Checking active meetings for ID "${activeMeetingId}". If it has ended or does not exist, pick another meeting below.`
+                  : 'Create a new meeting or pick an active/scheduled meeting below to enter the video conference room.'}
+              </p>
+            </div>
+          </div>
+
+          {[...liveMeetings, ...upcomingMeetings].length > 0 && (
+            <div className="space-y-2">
+              <div className="text-xs font-semibold text-[#14231B] dark:text-[#EAF2EC]">
+                Available Meetings
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                {[...liveMeetings, ...upcomingMeetings].map((m) => (
+                  <button
+                    key={m.meetingId}
+                    type="button"
+                    onClick={() => handleOpenMeetingRoom(m.meetingId)}
+                    className="text-left p-3.5 rounded-xl border border-[#DCE5DC] dark:border-[#2A3D30] bg-[#FAFAF8] dark:bg-[#132018] hover:border-[#0E6B38] flex items-center justify-between gap-2 cursor-pointer"
+                  >
+                    <div className="min-w-0">
+                      <div className="font-semibold text-xs text-[#14231B] dark:text-[#EAF2EC] truncate">
+                        {m.title}
+                      </div>
+                      <div className="text-[11px] text-[#4B5E52] dark:text-[#9DB0A2]">
+                        {m.scheduledDate} · {m.startTime} EAT
+                      </div>
+                    </div>
+                    <span className="px-2.5 py-1 rounded-lg bg-[#0E6B38] text-white text-[11px] font-bold shrink-0">
+                      Enter Room
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <div className="flex flex-wrap gap-2.5 pt-1">
+            {canCreateMeetings && (
+              <button
+                type="button"
+                onClick={() => setSubTab('schedule')}
+                className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-[#0E6B38] hover:bg-[#0B572D] text-white text-xs font-bold cursor-pointer"
+              >
+                <PlusCircle className="w-4 h-4" />
+                Create Meeting
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setSubTab('join')}
+              className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl border border-[#DCE5DC] dark:border-[#2A3D30] text-xs font-semibold cursor-pointer"
+            >
+              <Link2 className="w-4 h-4 text-[#0E6B38] dark:text-[#6EE7A0]" />
+              Join by Link / ID
+            </button>
+            <button
+              type="button"
+              onClick={() => setSubTab('dashboard')}
+              className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl border border-[#DCE5DC] dark:border-[#2A3D30] text-xs font-semibold cursor-pointer"
+            >
+              Back to Dashboard
+            </button>
+          </div>
+        </div>
       )}
 
       {/* 5. MEETING HISTORY */}

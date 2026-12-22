@@ -495,7 +495,7 @@ function buildAllowedOrigins(): Set<string> {
   return allowed;
 }
 
-function connectCorsMiddleware(req: Request, res: Response, next: NextFunction): void {
+export function connectCorsMiddleware(req: Request, res: Response, next: NextFunction): void {
   const origin = req.headers.origin;
   if (origin) {
     const allowed = buildAllowedOrigins();

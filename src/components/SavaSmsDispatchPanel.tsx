@@ -79,6 +79,7 @@ export function SavaSmsDispatchPanel({
   );
   const [tone, setTone] = useState<SavaSmsTone>('warm');
   const [manualMessage, setManualMessage] = useState('');
+  const [draftingWithSava, setDraftingWithSava] = useState(false);
 
   const approvedMembers = useMemo(
     () => directory.filter((m) => m.status === 'approved'),
@@ -184,15 +185,68 @@ export function SavaSmsDispatchPanel({
     }
   };
 
-  const handleDraftWithSava = () => {
-    const draft = buildSavaManualSmsDraft({
-      intent: manualIntent,
+  const handleDraftWithSava = async () => {
+    setError('');
+    setNotice('');
+    const cleanIntent = manualIntent.trim() || 'Encourage members toward their weekly cooperative savings';
+    setDraftingWithSava(true);
+
+    const apiBase = (
+      typeof import.meta !== 'undefined' && typeof import.meta.env?.VITE_CONNECT_API_BASE === 'string'
+        ? import.meta.env.VITE_CONNECT_API_BASE
+        : ''
+    ).replace(/\/+$/, '');
+
+    try {
+      const resp = await fetch(`${apiBase}/api/sava/generate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: 'gemini-3.5-flash-lite',
+          isLeadership: true,
+          systemInstruction:
+            'You are SAVA, the AI assistant for Success Allies cooperative group. ' +
+            'Draft a single ready-to-send SMS message for the Secretary to dispatch via Allies Dispatch. ' +
+            'Rules: (1) Output ONLY the SMS message text—no quotes, no preamble, no bullet points. ' +
+            '(2) Keep it concise (ideally 160-300 characters, max 450 characters). ' +
+            '(3) Include literal placeholders {name} and {memberCode} so each member gets a personalized SMS without exposing phone numbers. ' +
+            '(4) Never include or invent any phone number. ' +
+            `(5) Group facts: weekly savings target KSh ${effectiveConfig.weeklyContributionKes} (${effectiveConfig.savingsPercentage}% personal savings, ${effectiveConfig.growthPercentage}% group growth), portal https://success-allies-2026-za.web.app, official launch ${effectiveConfig.groupStartDate}.`,
+          contents: [
+            {
+              role: 'user',
+              parts: [
+                {
+                  text: `Tone: ${tone === 'swahili' ? 'Warm Kiswahili' : tone}\nPurpose / Intent: ${cleanIntent}\nWrite the SMS now.`,
+                },
+              ],
+            },
+          ],
+        }),
+      });
+      const contentType = resp.headers.get('content-type') || '';
+      if (resp.ok && contentType.includes('application/json')) {
+        const data = (await resp.json()) as { text?: string };
+        const aiText = (data.text || '').replace(/^["']+|["']+$/g, '').trim().slice(0, 620);
+        if (aiText.length >= 10) {
+          setManualMessage(aiText);
+          setNotice('SAVA (Gemini AI) drafted your SMS using {name} and {memberCode} placeholders.');
+          return;
+        }
+      }
+    } catch {
+      // Fallback cleanly to deterministic SAVA template below
+    } finally {
+      setDraftingWithSava(false);
+    }
+
+    const fallbackDraft = buildSavaManualSmsDraft({
+      intent: cleanIntent,
       tone,
       groupConfig: effectiveConfig,
     });
-    setManualMessage(draft);
-    setNotice('SAVA drafted a concise SMS using safe {name} and {memberCode} placeholders.');
-    setError('');
+    setManualMessage(fallbackDraft);
+    setNotice('SAVA drafted a ready-to-send SMS template using {name} and {memberCode} placeholders.');
   };
 
   const toggleMember = (uid: string) => {
@@ -479,11 +533,12 @@ export function SavaSmsDispatchPanel({
           </select>
           <button
             type="button"
-            onClick={handleDraftWithSava}
-            className="sm:col-span-3 inline-flex items-center justify-center gap-1.5 px-3 py-2 min-h-[40px] rounded-lg bg-[#C88A14] hover:bg-[#A56D0A] text-white text-xs font-semibold cursor-pointer"
+            disabled={draftingWithSava}
+            onClick={() => void handleDraftWithSava()}
+            className="sm:col-span-3 inline-flex items-center justify-center gap-1.5 px-3 py-2 min-h-[40px] rounded-lg bg-[#C88A14] hover:bg-[#A56D0A] disabled:opacity-60 text-white text-xs font-semibold cursor-pointer"
           >
             <Sparkles className="w-3.5 h-3.5" />
-            Draft with SAVA
+            {draftingWithSava ? 'SAVA Drafting...' : 'Draft with SAVA'}
           </button>
         </div>
 
