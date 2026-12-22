@@ -59,10 +59,25 @@ function cleanEnv(val?: string): string {
   return (val || '').replace(/^['"\s]+|['"\s]+$/g, '').trim();
 }
 
+function getEnvFlexible(names: string[]): string {
+  for (const name of names) {
+    const direct = cleanEnv(process.env[name]);
+    if (direct) return direct;
+  }
+  const wanted = new Set(names.map((n) => n.trim().toUpperCase()));
+  for (const [k, v] of Object.entries(process.env)) {
+    if (wanted.has(k.trim().toUpperCase())) {
+      const cleaned = cleanEnv(v);
+      if (cleaned) return cleaned;
+    }
+  }
+  return '';
+}
+
 export function getLiveKitConfig() {
-  const wsUrl = cleanEnv(process.env.LIVEKIT_URL);
-  const apiKey = cleanEnv(process.env.LIVEKIT_API_KEY);
-  const apiSecret = cleanEnv(process.env.LIVEKIT_API_SECRET);
+  const wsUrl = getEnvFlexible(['LIVEKIT_URL', 'LIVEKIT_WS_URL', 'VITE_LIVEKIT_URL']);
+  const apiKey = getEnvFlexible(['LIVEKIT_API_KEY']);
+  const apiSecret = getEnvFlexible(['LIVEKIT_API_SECRET']);
   const httpHost = wsUrl
     ? wsUrl.replace(/^wss:\/\//i, 'https://').replace(/^ws:\/\//i, 'http://')
     : '';
@@ -609,6 +624,21 @@ export function createConnectRouter(): express.Router {
   const router = express.Router();
   router.use(connectCorsMiddleware);
 
+  // Secret-free readiness health check for deployment diagnostics
+  router.get('/health', (_req, res) => {
+    const cfg = getLiveKitConfig();
+    const geminiReady = Boolean(getEnvFlexible(['GEMINI_API_KEY', 'API_KEY']));
+    res.json({
+      ok: true,
+      livekitReady: cfg.livekitReady,
+      hasLivekitUrl: Boolean(cfg.wsUrl),
+      hasLivekitKey: Boolean(cfg.apiKey),
+      hasLivekitSecret: Boolean(cfg.apiSecret),
+      geminiReady,
+      egressStorageReady: cfg.egressStorageReady,
+    });
+  });
+
   // LiveKit Webhook endpoint (verified using LIVEKIT_API_KEY + LIVEKIT_API_SECRET)
   router.post(
     '/webhooks/livekit',
@@ -798,9 +828,12 @@ export function createConnectRouter(): express.Router {
     const caller = req.caller!;
     const cfg = getLiveKitConfig();
     if (!cfg.livekitReady) {
+      const missing: string[] = [];
+      if (!cfg.wsUrl) missing.push('LIVEKIT_URL');
+      if (!cfg.apiKey) missing.push('LIVEKIT_API_KEY');
+      if (!cfg.apiSecret) missing.push('LIVEKIT_API_SECRET');
       res.status(503).json({
-        error:
-          'LiveKit video conferencing is not configured yet. Open Meeting Settings to configure LIVEKIT_URL, LIVEKIT_API_KEY, and LIVEKIT_API_SECRET on the backend.',
+        error: `LiveKit video conferencing is missing backend env var(s): ${missing.join(', ')}. Check Render Environment Variables and redeploy.`,
       });
       return;
     }
