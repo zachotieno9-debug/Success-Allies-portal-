@@ -1,0 +1,987 @@
+import { useEffect, useMemo, useState } from 'react';
+import { EmailAuthProvider, reauthenticateWithCredential, updatePassword } from 'firebase/auth';
+import {
+  Archive,
+  Bell,
+  Calendar,
+  CalendarPlus,
+  CheckCircle2,
+  Clock,
+  Download,
+  Eye,
+  KeyRound,
+  Pin,
+  Search,
+  Shield,
+  UserCheck,
+  Users,
+} from 'lucide-react';
+import type {
+  AnnouncementCategory,
+  AnnouncementRecord,
+  DirectoryMember,
+  GroupConfig,
+  MeetingRecord,
+  NoticeAudience,
+  NoticeReceiptRecord,
+  UserAccount,
+  UserPrivateProfile,
+} from '../types/portal';
+import { auth, sendPortalPasswordResetEmail } from '../lib/firebase';
+import { buildMondayReminderIcs, getGoogleCalendarReminderUrl } from '../lib/attendanceSchedule';
+import { formatKes } from '../lib/accounting';
+import {
+  acknowledgeNoticeRead,
+  archiveNoticeManually,
+  formatNairobiDateTimeLabel,
+  getOwnPrivateProfile,
+  postAnnouncement,
+  updateAnnouncementPin,
+  updateOwnProfile,
+} from '../lib/portalService';
+
+interface AnnouncementsAndCalendarProps {
+  currentUser: UserAccount;
+  announcements: AnnouncementRecord[];
+  meetings: MeetingRecord[];
+  groupConfig: GroupConfig;
+  directory?: DirectoryMember[];
+  noticeReceipts?: NoticeReceiptRecord[];
+  onAcknowledgeNotice?: (notice: AnnouncementRecord) => Promise<void>;
+  onArchiveNotice?: (noticeId: string) => Promise<void>;
+  isOnline?: boolean;
+}
+
+export function AnnouncementsAndCalendarView({
+  currentUser,
+  announcements,
+  meetings,
+  groupConfig,
+  directory = [],
+  noticeReceipts = [],
+  onAcknowledgeNotice,
+  onArchiveNotice,
+  isOnline = true,
+}: AnnouncementsAndCalendarProps) {
+  const isOfficer = ['secretary', 'treasurer', 'chairperson', 'admin'].includes(currentUser.role);
+  const [title, setTitle] = useState('');
+  const [body, setBody] = useState('');
+  const [category, setCategory] = useState<AnnouncementCategory>('general');
+  const [intendedAudience, setIntendedAudience] = useState<NoticeAudience>('all_approved');
+  const [pinned, setPinned] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState('');
+  const [noticeErr, setNoticeErr] = useState('');
+  const [noticeSubTab, setNoticeSubTab] = useState<'active' | 'history'>('active');
+  const [ackBusyId, setAckBusyId] = useState('');
+  const [archiveBusyId, setArchiveBusyId] = useState('');
+
+  const receiptsByNotice = useMemo(() => {
+    const map = new Map<string, NoticeReceiptRecord[]>();
+    for (const r of noticeReceipts) {
+      const list = map.get(r.noticeId) || [];
+      list.push(r);
+      map.set(r.noticeId, list);
+    }
+    return map;
+  }, [noticeReceipts]);
+
+  const myReceiptByNotice = useMemo(() => {
+    const map = new Map<string, NoticeReceiptRecord>();
+    for (const r of noticeReceipts) {
+      if (r.uid === currentUser.uid) {
+        map.set(r.noticeId, r);
+      }
+    }
+    return map;
+  }, [noticeReceipts, currentUser.uid]);
+
+  const visibleAnnouncements = useMemo(() => {
+    return announcements.filter((a) => {
+      if (isOfficer) return true;
+      if (a.recipientUids && a.recipientUids.length > 0) {
+        return a.recipientUids.includes(currentUser.uid);
+      }
+      if (a.intendedAudience === 'officers_only') return false;
+      if (a.intendedAudience === 'members_only') return currentUser.role === 'member';
+      return true;
+    });
+  }, [announcements, isOfficer, currentUser.uid, currentUser.role]);
+
+  const activeNotices = useMemo(() => {
+    return visibleAnnouncements.filter((a) => {
+      const id = a.id || '';
+      if (a.status === 'archived') return false;
+      if (id && myReceiptByNotice.has(id)) return false;
+      return true;
+    });
+  }, [visibleAnnouncements, myReceiptByNotice]);
+
+  const historyNotices = useMemo(() => {
+    return visibleAnnouncements.filter((a) => {
+      const id = a.id || '';
+      return a.status === 'archived' || (Boolean(id) && myReceiptByNotice.has(id));
+    });
+  }, [visibleAnnouncements, myReceiptByNotice]);
+
+  const handlePublish = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (title.trim().length < 3 || body.trim().length < 3) return;
+    setNoticeErr('');
+    if (!isOnline) {
+      setNoticeErr('Offline mode: reconnect before publishing a notice.');
+      return;
+    }
+    setBusy(true);
+    setMsg('');
+    try {
+      await postAnnouncement({
+        title,
+        body,
+        category,
+        intendedAudience,
+        pinned,
+        actor: currentUser,
+        directory,
+      });
+      setTitle('');
+      setBody('');
+      setIntendedAudience('all_approved');
+      setPinned(false);
+      setMsg(
+        `Notice published with Nairobi EAT timestamp (${
+          intendedAudience === 'all_approved'
+            ? 'All Approved Members & Officers'
+            : intendedAudience === 'officers_only'
+              ? 'Leadership Officers Only'
+              : 'Members Only'
+        }).`
+      );
+    } catch (err) {
+      setNoticeErr(err instanceof Error ? err.message : 'Unable to publish notice.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleAcknowledge = async (notice: AnnouncementRecord) => {
+    if (!notice.id) return;
+    setNoticeErr('');
+    if (!isOnline) {
+      setNoticeErr('Offline mode: reconnect to acknowledge and clear this notice.');
+      return;
+    }
+    setAckBusyId(notice.id);
+    try {
+      if (onAcknowledgeNotice) {
+        await onAcknowledgeNotice(notice);
+      } else {
+        await acknowledgeNoticeRead({ notice, actor: currentUser });
+      }
+    } catch (err) {
+      setNoticeErr(err instanceof Error ? err.message : 'Unable to record notice read receipt.');
+    } finally {
+      setAckBusyId('');
+    }
+  };
+
+  const handleManualArchive = async (noticeId: string) => {
+    setNoticeErr('');
+    if (!isOnline) {
+      setNoticeErr('Offline mode: reconnect before archiving notices.');
+      return;
+    }
+    setArchiveBusyId(noticeId);
+    try {
+      if (onArchiveNotice) {
+        await onArchiveNotice(noticeId);
+      } else {
+        await archiveNoticeManually({ noticeId, actor: currentUser });
+      }
+    } catch (err) {
+      setNoticeErr(err instanceof Error ? err.message : 'Unable to archive notice.');
+    } finally {
+      setArchiveBusyId('');
+    }
+  };
+
+  return (
+    <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+      <div className="lg:col-span-7 space-y-4">
+        {isOfficer && (
+          <form
+            onSubmit={handlePublish}
+            className="bg-white dark:bg-[#18271D] border border-[#DCE5DC] dark:border-[#2A3D30] rounded-xl p-5 space-y-3"
+          >
+            <h2 className="font-display text-base font-bold text-[#14231B] dark:text-[#EAF2EC] flex items-center gap-2">
+              <Bell className="w-4 h-4 text-[#0E6B38] dark:text-[#6EE7A0]" />
+              Publish Group Announcement
+            </h2>
+            {msg && (
+              <div className="p-2.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 text-xs text-emerald-900 dark:text-emerald-200">
+                {msg}
+              </div>
+            )}
+              {noticeErr && (
+                <div className="p-2.5 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/60 text-xs text-red-800 dark:text-red-200">
+                  {noticeErr}
+                </div>
+              )}
+              <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+                <input
+                  required
+                  minLength={3}
+                  maxLength={140}
+                  value={title}
+                  onChange={(e) => setTitle(e.target.value)}
+                  placeholder="Announcement headline"
+                  className="sm:col-span-2 px-3 py-2 min-h-[44px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#132018] text-xs text-[#14231B] dark:text-[#EAF2EC] placeholder:text-[#7A8C80] dark:placeholder:text-[#7B9182]"
+                />
+                <select
+                  value={category}
+                  onChange={(e) => setCategory(e.target.value as AnnouncementCategory)}
+                  aria-label="Notice category"
+                  className="px-3 py-2 min-h-[44px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] text-xs bg-white dark:bg-[#132018] text-[#14231B] dark:text-[#EAF2EC]"
+                >
+                  <option value="general">General</option>
+                  <option value="meeting">Meeting</option>
+                  <option value="finance">Finance</option>
+                  <option value="policy">Policy</option>
+                </select>
+                <select
+                  value={intendedAudience}
+                  onChange={(e) => setIntendedAudience(e.target.value as NoticeAudience)}
+                  aria-label="Intended audience"
+                  className="px-3 py-2 min-h-[44px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] text-xs bg-white dark:bg-[#132018] text-[#14231B] dark:text-[#EAF2EC]"
+                >
+                  <option value="all_approved">All Approved</option>
+                  <option value="members_only">Members Only</option>
+                  <option value="officers_only">Officers Only</option>
+                </select>
+              </div>
+              <textarea
+                required
+                minLength={3}
+                maxLength={2000}
+                rows={3}
+                value={body}
+                onChange={(e) => setBody(e.target.value)}
+                placeholder="Write official group notice..."
+                className="w-full px-3 py-2 rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#132018] text-xs text-[#14231B] dark:text-[#EAF2EC] placeholder:text-[#7A8C80] dark:placeholder:text-[#7B9182]"
+              />
+              <div className="flex items-center justify-between gap-3">
+                <label className="flex items-center gap-2 text-xs text-[#4B5E52] dark:text-[#9DB0A2] min-h-[44px] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={pinned}
+                    onChange={(e) => setPinned(e.target.checked)}
+                  />
+                  Pin announcement
+                </label>
+                <button
+                  type="submit"
+                  disabled={busy || !isOnline}
+                  className="px-4 py-2 min-h-[44px] rounded-lg bg-[#0E6B38] hover:bg-[#0B572D] text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
+                >
+                  {busy ? 'Publishing...' : 'Publish'}
+                </button>
+              </div>
+            </form>
+        )}
+
+        <div className="bg-white dark:bg-[#18271D] border border-[#DCE5DC] dark:border-[#2A3D30] rounded-xl p-5 space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <h2 className="font-display text-base font-bold text-[#14231B] dark:text-[#EAF2EC]">
+                Official Notices &amp; Read Receipts
+              </h2>
+              <p className="text-[11px] text-[#4B5E52] dark:text-[#9DB0A2] mt-0.5">
+                Viewing &amp; acknowledging clears a notice from your active queue and moves it to Viewed &amp; Archived History.
+              </p>
+            </div>
+            <div className="flex items-center gap-1 p-1 rounded-lg bg-[#F3F6F3] dark:bg-[#132018] border border-[#DCE5DC] dark:border-[#2A3D30] w-fit shrink-0">
+              <button
+                type="button"
+                onClick={() => setNoticeSubTab('active')}
+                className={`px-3 py-1.5 rounded text-xs font-semibold cursor-pointer ${
+                  noticeSubTab === 'active'
+                    ? 'bg-white dark:bg-[#1E3125] text-[#14231B] dark:text-[#EAF2EC] shadow-xs'
+                    : 'text-[#4B5E52] dark:text-[#9DB0A2]'
+                }`}
+              >
+                Active Notices ({activeNotices.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setNoticeSubTab('history')}
+                className={`px-3 py-1.5 rounded text-xs font-semibold cursor-pointer ${
+                  noticeSubTab === 'history'
+                    ? 'bg-white dark:bg-[#1E3125] text-[#14231B] dark:text-[#EAF2EC] shadow-xs'
+                    : 'text-[#4B5E52] dark:text-[#9DB0A2]'
+                }`}
+              >
+                Viewed &amp; Archived ({historyNotices.length})
+              </button>
+            </div>
+          </div>
+
+          {!isOfficer && noticeErr && (
+            <div className="p-2.5 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/60 text-xs text-red-800 dark:text-red-200">
+              {noticeErr}
+            </div>
+          )}
+
+          {noticeSubTab === 'active' ? (
+            activeNotices.length === 0 ? (
+              <p className="text-xs text-[#4B5E52] dark:text-[#9DB0A2] py-6">
+                All caught up — no unread active notices for you right now. Check Viewed &amp; Archived History to review past notices.
+              </p>
+            ) : (
+              <div className="divide-y divide-[#DCE5DC] dark:divide-[#2A3D30]">
+                {activeNotices.map((a) => {
+                  const id = a.id || '';
+                  const receiptsList = id ? receiptsByNotice.get(id) || [] : [];
+                  const totalRecipients = a.recipientUids?.length || 0;
+                  const timeLabel =
+                    a.publishedAtEatLabel ||
+                    (a.publishedAtIso
+                      ? formatNairobiDateTimeLabel(a.publishedAtIso)
+                      : formatNairobiDateTimeLabel(a.createdAt));
+
+                  return (
+                    <div key={id || a.title} className="py-4 space-y-2">
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div className="space-y-0.5">
+                          <div className="font-semibold text-sm text-[#14231B] dark:text-[#EAF2EC]">
+                            {a.pinned ? '[Pinned] ' : ''}
+                            {a.title}
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2 text-[11px] text-[#4B5E52] dark:text-[#9DB0A2]">
+                            <span className="inline-flex items-center gap-1 font-mono-num text-[#0E6B38] dark:text-[#6EE7A0] font-semibold">
+                              <Clock className="w-3 h-3" />
+                              {timeLabel}
+                            </span>
+                            <span>· {a.category}</span>
+                            <span>· {a.authorName} ({a.authorRole})</span>
+                            {a.intendedAudience && (
+                              <span>
+                                · Audience:{' '}
+                                {a.intendedAudience === 'officers_only'
+                                  ? 'Officers Only'
+                                  : a.intendedAudience === 'members_only'
+                                    ? 'Members Only'
+                                    : 'All Approved'}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {id && (
+                            <button
+                              type="button"
+                              disabled={ackBusyId === id || !isOnline}
+                              onClick={() => void handleAcknowledge(a)}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[36px] rounded-lg bg-[#0E6B38] text-white text-xs font-semibold hover:bg-[#0B572D] disabled:opacity-50 cursor-pointer"
+                            >
+                              <Eye className="w-3.5 h-3.5" />
+                              {ackBusyId === id ? 'Clearing...' : 'Mark Viewed & Clear'}
+                            </button>
+                          )}
+                          {isOfficer && id && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => void updateAnnouncementPin(id, !a.pinned)}
+                                className="text-xs text-[#4B5E52] dark:text-[#9DB0A2] hover:text-[#0E6B38] dark:hover:text-[#6EE7A0] inline-flex items-center gap-1 min-h-[36px] px-2 rounded border border-[#DCE5DC] dark:border-[#2A3D30] cursor-pointer"
+                              >
+                                <Pin className="w-3.5 h-3.5" />
+                                {a.pinned ? 'Unpin' : 'Pin'}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={archiveBusyId === id || !isOnline}
+                                onClick={() => void handleManualArchive(id)}
+                                className="text-xs text-[#4B5E52] dark:text-[#9DB0A2] hover:text-amber-700 dark:hover:text-amber-300 inline-flex items-center gap-1 min-h-[36px] px-2 rounded border border-[#DCE5DC] dark:border-[#2A3D30] disabled:opacity-50 cursor-pointer"
+                              >
+                                <Archive className="w-3.5 h-3.5" />
+                                {archiveBusyId === id ? 'Archiving...' : 'Archive'}
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </div>
+
+                      <p className="text-xs text-[#14231B] dark:text-[#D5E3D9] leading-relaxed whitespace-pre-wrap">
+                        {a.body}
+                      </p>
+
+                      {isOfficer && (
+                        <div className="pt-1 text-[11px] text-[#4B5E52] dark:text-[#9DB0A2] flex flex-wrap items-center gap-2">
+                          <span className="font-semibold text-[#14231B] dark:text-[#EAF2EC]">
+                            Read Receipts:{' '}
+                            {totalRecipients > 0
+                              ? `${receiptsList.length} / ${totalRecipients} recipients viewed`
+                              : `${receiptsList.length} viewed`}
+                          </span>
+                          {receiptsList.length > 0 && (
+                            <span>
+                              ({receiptsList.map((r) => r.readerName).join(', ')})
+                            </span>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )
+          ) : historyNotices.length === 0 ? (
+            <p className="text-xs text-[#4B5E52] dark:text-[#9DB0A2] py-6">
+              No viewed or archived notices yet.
+            </p>
+          ) : (
+            <div className="divide-y divide-[#DCE5DC] dark:divide-[#2A3D30]">
+              {historyNotices.map((a) => {
+                const id = a.id || '';
+                const myReceipt = id ? myReceiptByNotice.get(id) : undefined;
+                const receiptsList = id ? receiptsByNotice.get(id) || [] : [];
+                const timeLabel =
+                  a.publishedAtEatLabel ||
+                  (a.publishedAtIso
+                    ? formatNairobiDateTimeLabel(a.publishedAtIso)
+                    : formatNairobiDateTimeLabel(a.createdAt));
+                return (
+                  <div key={id || a.title} className="py-3.5 space-y-1.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-semibold text-sm text-[#14231B] dark:text-[#EAF2EC]">
+                        {a.title}
+                      </span>
+                      <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#0E6B38] dark:text-[#6EE7A0]">
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                        {a.status === 'archived'
+                          ? 'Archived (All viewed / closed)'
+                          : `Viewed (${
+                              myReceipt
+                                ? formatNairobiDateTimeLabel(
+                                    myReceipt.acknowledgedAtIso || myReceipt.acknowledgedAt
+                                  )
+                                : 'Recorded'
+                            })`}
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-[#4B5E52] dark:text-[#9DB0A2]">
+                      Published: <span className="font-mono-num">{timeLabel}</span> · {a.category} ·{' '}
+                      {a.authorName} ({a.authorRole})
+                    </div>
+                    <p className="text-xs text-[#14231B] dark:text-[#D5E3D9] leading-relaxed whitespace-pre-wrap">
+                      {a.body}
+                    </p>
+                    {isOfficer && receiptsList.length > 0 && (
+                      <div className="text-[11px] text-[#4B5E52] dark:text-[#9DB0A2]">
+                        Receipts ({receiptsList.length}
+                        {a.recipientUids?.length ? `/${a.recipientUids.length}` : ''}):{' '}
+                        {receiptsList
+                          .map(
+                            (r) =>
+                              `${r.readerName} (${formatNairobiDateTimeLabel(
+                                r.acknowledgedAtIso || r.acknowledgedAt
+                              )})`
+                          )
+                          .join(' · ')}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </div>
+
+      <div className="lg:col-span-5 bg-white dark:bg-[#18271D] border border-[#DCE5DC] dark:border-[#2A3D30] rounded-xl p-5 space-y-4 h-fit">
+        <div>
+          <h2 className="font-display text-base font-bold text-[#14231B] dark:text-[#EAF2EC] flex items-center gap-2">
+            <Calendar className="w-4 h-4 text-[#0E6B38] dark:text-[#6EE7A0]" />
+            Meeting Calendar & Weekly Check-In
+          </h2>
+          <p className="text-xs text-[#4B5E52] dark:text-[#9DB0A2] mt-0.5">
+            Regular Schedule: {groupConfig.meetingDay}s · {groupConfig.meetingTime}
+          </p>
+        </div>
+
+        <div className="rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-[#FAFAF8] dark:bg-[#132018] p-3.5 space-y-2.5 text-xs">
+          <div className="font-semibold text-[#0E6B38] dark:text-[#6EE7A0]">
+            Weekly Monday Attendance Schedule (EAT)
+          </div>
+          <ul className="space-y-1 text-[#4B5E52] dark:text-[#9DB0A2]">
+            <li>
+              <strong className="text-[#14231B] dark:text-[#EAF2EC]">7:00 PM EAT:</strong> Portal reminder opens & Present check-in unlocks
+            </li>
+            <li>
+              <strong className="text-[#14231B] dark:text-[#EAF2EC]">Before 9:10 PM EAT:</strong> Log in & register Present (KSh 0)
+            </li>
+            <li>
+              <strong className="text-[#14231B] dark:text-[#EAF2EC]">9:10:01 – 9:15:00 PM:</strong> Late arrival fee ({formatKes(groupConfig.latePenaltyKes)})
+            </li>
+            <li>
+              <strong className="text-[#14231B] dark:text-[#EAF2EC]">Past 9:15:00 PM:</strong> Automatic cutoff fee ({formatKes(groupConfig.absencePenaltyKes)})
+            </li>
+          </ul>
+          <div className="flex flex-wrap gap-2 pt-1">
+            <button
+              type="button"
+              onClick={() => {
+                const origin =
+                  typeof window !== 'undefined'
+                    ? window.location.origin
+                    : 'https://success-allies-2026-za.web.app';
+                const ics = buildMondayReminderIcs(origin);
+                const blob = new Blob([ics], { type: 'text/calendar;charset=utf-8' });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = 'success-allies-monday-reminder.ics';
+                a.click();
+                URL.revokeObjectURL(url);
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[38px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#18271D] text-xs font-semibold text-[#14231B] dark:text-[#EAF2EC] hover:bg-[#F3F6F3] dark:hover:bg-[#1E3125] cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" />
+              Monday 7 PM Alarm (.ics)
+            </button>
+            <a
+              href={getGoogleCalendarReminderUrl(
+                typeof window !== 'undefined'
+                  ? window.location.origin
+                  : 'https://success-allies-2026-za.web.app'
+              )}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[38px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#18271D] text-xs font-semibold text-[#0E6B38] dark:text-[#6EE7A0] hover:bg-[#F3F6F3] dark:hover:bg-[#1E3125]"
+            >
+              <CalendarPlus className="w-3.5 h-3.5" />
+              Google Calendar
+            </a>
+          </div>
+        </div>
+        {meetings.length === 0 ? (
+          <p className="text-xs text-[#4B5E52] dark:text-[#9DB0A2] py-6">
+            No scheduled meetings yet.
+          </p>
+        ) : (
+          <div className="divide-y divide-[#DCE5DC] dark:divide-[#2A3D30]">
+            {meetings.map((m) => (
+              <div key={m.id} className="py-3 text-xs space-y-1">
+                <div className="font-semibold text-sm text-[#14231B] dark:text-[#EAF2EC]">
+                  {m.meetingNumber} — {m.title}
+                </div>
+                <div className="text-[#4B5E52] dark:text-[#9DB0A2]">
+                  {m.date} · {m.time} · {m.venue}
+                </div>
+                <div className="text-[#0E6B38] dark:text-[#6EE7A0] font-medium">{m.status}</div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export function MemberDirectoryView({ directory }: { directory: DirectoryMember[] }) {
+  const [searchQuery, setSearchQuery] = useState('');
+  const [roleFilter, setRoleFilter] = useState<string>('all');
+
+  const approvedMembers = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return directory.filter((m) => {
+      if (m.status !== 'approved') return false;
+      if (roleFilter !== 'all' && m.role !== roleFilter) return false;
+      if (!q) return true;
+      return (
+        m.displayName.toLowerCase().includes(q) ||
+        m.memberCode.toLowerCase().includes(q) ||
+        (m.mpesaName && m.mpesaName.toLowerCase().includes(q)) ||
+        (m.role && m.role.toLowerCase().includes(q))
+      );
+    });
+  }, [directory, searchQuery, roleFilter]);
+
+  return (
+    <div className="bg-white dark:bg-[#18271D] border border-[#DCE5DC] dark:border-[#2A3D30] rounded-xl p-5 space-y-5">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div>
+          <h2 className="font-display text-base font-bold text-[#14231B] dark:text-[#EAF2EC] flex items-center gap-2">
+            <Users className="w-4 h-4 text-[#0E6B38] dark:text-[#6EE7A0]" />
+            Success Allies Approved Member Directory ({approvedMembers.length})
+          </h2>
+          <p className="text-xs text-[#4B5E52] dark:text-[#9DB0A2] mt-0.5">
+            Search active cooperative members, view their registered member codes, cooperative roles, M-Pesa names, and join dates.
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <select
+            value={roleFilter}
+            onChange={(e) => setRoleFilter(e.target.value)}
+            className="px-3 py-2 min-h-[38px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#121F17] text-[#14231B] dark:text-[#EAF2EC] text-xs font-semibold cursor-pointer"
+          >
+            <option value="all">All Roles</option>
+            <option value="chairperson">Chairperson</option>
+            <option value="treasurer">Treasurer</option>
+            <option value="assistant_treasurer">Assistant Treasurer</option>
+            <option value="secretary">Secretary</option>
+            <option value="member">Member</option>
+          </select>
+        </div>
+      </div>
+
+      <div className="relative">
+        <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-[#4B5E52] dark:text-[#9DB0A2]" />
+        <input
+          type="text"
+          value={searchQuery}
+          onChange={(e) => setSearchQuery(e.target.value)}
+          placeholder="Search by name, member code (e.g. SA-001), or M-Pesa name..."
+          className="w-full pl-9 pr-3 py-2.5 min-h-[42px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-[#FAFAF8] dark:bg-[#132018] text-[#14231B] dark:text-[#EAF2EC] text-xs"
+        />
+      </div>
+
+      {approvedMembers.length === 0 ? (
+        <p className="text-xs text-[#4B5E52] dark:text-[#9DB0A2] py-8 text-center">
+          No matching approved members found in directory.
+        </p>
+      ) : (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+          {approvedMembers.map((m) => (
+            <div
+              key={m.uid}
+              className="border border-[#DCE5DC] dark:border-[#2A3D30] rounded-xl p-4 bg-[#FAFAF8] dark:bg-[#132018] space-y-2 hover:border-[#0E6B38] transition-colors"
+            >
+              <div className="flex items-center justify-between">
+                <span className="font-mono-num text-xs font-bold px-2 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/40 text-[#0E6B38] dark:text-[#6EE7A0]">
+                  {m.memberCode}
+                </span>
+                <span className="text-[11px] font-semibold text-[#0E6B38] dark:text-[#6EE7A0] uppercase">
+                  {m.status}
+                </span>
+              </div>
+              <div>
+                <div className="font-display font-bold text-sm text-[#14231B] dark:text-[#EAF2EC]">
+                  {m.displayName}
+                </div>
+                {m.mpesaName && (
+                  <div className="text-[11px] text-[#4B5E52] dark:text-[#9DB0A2]">
+                    M-Pesa Name: <strong className="text-[#14231B] dark:text-[#EAF2EC]">{m.mpesaName}</strong>
+                  </div>
+                )}
+              </div>
+              <div className="flex items-center justify-between pt-1 border-t border-[#DCE5DC] dark:border-[#2A3D30] text-[11px] text-[#4B5E52] dark:text-[#9DB0A2]">
+                <span className="font-semibold text-[#A56D0A] dark:text-[#FBBF24] capitalize">
+                  {m.role.replace('_', ' ')}
+                </span>
+                <span>Joined: {m.joinedDate || '—'}</span>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function ProfileSettingsView({
+  currentUser,
+  onProfileUpdated,
+}: {
+  currentUser: UserAccount;
+  onProfileUpdated: () => Promise<void>;
+}) {
+  const [displayName, setDisplayName] = useState(currentUser.displayName);
+  const [mpesaName, setMpesaName] = useState(currentUser.mpesaName || '');
+  const [privateInfo, setPrivateInfo] = useState<UserPrivateProfile | null>(null);
+  const [phone, setPhone] = useState('');
+  const [nextOfKin, setNextOfKin] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState('');
+  const [err, setErr] = useState('');
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmNewPassword, setConfirmNewPassword] = useState('');
+  const [pwBusy, setPwBusy] = useState(false);
+
+  useEffect(() => {
+    void getOwnPrivateProfile(currentUser.uid).then((p) => {
+      if (p) {
+        setPrivateInfo(p);
+        setPhone(p.phone || '');
+        setNextOfKin(p.nextOfKin || '');
+        if (p.mpesaName || currentUser.mpesaName) {
+          setMpesaName(p.mpesaName || currentUser.mpesaName || '');
+        }
+      }
+    });
+  }, [currentUser.uid, currentUser.mpesaName]);
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setMsg('');
+    setErr('');
+    try {
+      await updateOwnProfile({
+        uid: currentUser.uid,
+        displayName,
+        mpesaName,
+        phone,
+        nextOfKin,
+        email: auth.currentUser?.email || privateInfo?.email || '',
+      });
+      await onProfileUpdated();
+      setMsg('Profile updated. Your M-Pesa registered name and contact details are synced.');
+    } catch (error) {
+      setErr(error instanceof Error ? error.message : 'Unable to save profile updates.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleResetPassword = async () => {
+    const email = auth.currentUser?.email || privateInfo?.email;
+    if (!email) return;
+    setMsg('');
+    setErr('');
+    try {
+      await sendPortalPasswordResetEmail(email);
+      setMsg(
+        `Password reset email sent to ${email}. Open the newest email within 1 hour to set your new password in the portal.`
+      );
+    } catch (error) {
+      setErr(error instanceof Error ? error.message : 'Unable to send password reset email.');
+    }
+  };
+
+  const handleChangePassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setMsg('');
+    setErr('');
+    const user = auth.currentUser;
+    const email = user?.email || privateInfo?.email;
+    if (!user || !email) {
+      setErr('Unable to verify your signed-in email.');
+      return;
+    }
+    if (newPassword.length < 6) {
+      setErr('New password must be at least 6 characters long.');
+      return;
+    }
+    if (newPassword !== confirmNewPassword) {
+      setErr('New passwords do not match.');
+      return;
+    }
+    setPwBusy(true);
+    try {
+      const cred = EmailAuthProvider.credential(email, currentPassword);
+      await reauthenticateWithCredential(user, cred);
+      await updatePassword(user, newPassword);
+      setCurrentPassword('');
+      setNewPassword('');
+      setConfirmNewPassword('');
+      setMsg('Your password has been updated. Use your new password next time you sign in.');
+    } catch (error) {
+      const code = (error as { code?: string })?.code;
+      if (code === 'auth/wrong-password' || code === 'auth/invalid-credential') {
+        setErr('Current password is incorrect. Enter the default or current password you used to sign in.');
+      } else {
+        setErr(error instanceof Error ? error.message : 'Unable to change password right now.');
+      }
+    } finally {
+      setPwBusy(false);
+    }
+  };
+
+  return (
+    <div className="max-w-xl bg-white dark:bg-[#18271D] border border-[#DCE5DC] dark:border-[#2A3D30] rounded-xl p-6 space-y-6">
+      <div className="flex items-center gap-3">
+        <UserCheck className="w-5 h-5 text-[#0E6B38] dark:text-[#6EE7A0] shrink-0" />
+        <div>
+          <h2 className="font-display text-base font-bold text-[#14231B] dark:text-[#EAF2EC]">
+            Profile & Account Security
+          </h2>
+          <p className="text-xs text-[#4B5E52] dark:text-[#9DB0A2]">
+            Role ({currentUser.role}) and Member Code ({currentUser.memberCode}) can only be modified
+            by the Chairperson or Administrator.
+          </p>
+        </div>
+      </div>
+
+      {msg && (
+        <div className="p-3 rounded-lg bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 text-xs text-emerald-900 dark:text-emerald-200 flex items-center gap-2">
+          <CheckCircle2 className="w-4 h-4 shrink-0" />
+          <span>{msg}</span>
+        </div>
+      )}
+
+      {err && (
+        <div className="p-3 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/60 text-xs text-red-800 dark:text-red-200">
+          {err}
+        </div>
+      )}
+
+      <form onSubmit={handleSave} className="space-y-3.5">
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label className="block text-xs font-semibold text-[#14231B] dark:text-[#EAF2EC] mb-1">
+              Full Name (Portal Display Name)
+            </label>
+            <input
+              required
+              minLength={2}
+              maxLength={80}
+              value={displayName}
+              onChange={(e) => setDisplayName(e.target.value)}
+              className="w-full px-3 py-2 min-h-[44px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#132018] text-sm text-[#14231B] dark:text-[#EAF2EC]"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-semibold text-[#14231B] dark:text-[#EAF2EC] mb-1">
+              Registered M-Pesa Name (SMS Sender Name)
+            </label>
+            <input
+              maxLength={80}
+              value={mpesaName}
+              onChange={(e) => setMpesaName(e.target.value)}
+              placeholder="e.g. Zacheus Otieno"
+              className="w-full px-3 py-2 min-h-[44px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#132018] text-sm text-[#14231B] dark:text-[#EAF2EC]"
+            />
+            <p className="text-[11px] text-[#4B5E52] dark:text-[#9DB0A2] mt-1">
+              Enter your Safaricom M-Pesa registered name if it differs from your portal name (helps Treasurer SMS matching).
+            </p>
+          </div>
+        </div>
+        <div>
+          <label className="block text-xs font-semibold text-[#14231B] dark:text-[#EAF2EC] mb-1">
+            Verified Email
+          </label>
+          <input
+            disabled
+            value={auth.currentUser?.email || privateInfo?.email || ''}
+            className="w-full px-3 py-2 min-h-[44px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-[#F3F6F3] dark:bg-[#132018] text-sm text-[#4B5E52] dark:text-[#9DB0A2]"
+          />
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label className="block text-xs font-semibold text-[#14231B] dark:text-[#EAF2EC] mb-1">
+              Phone (Private)
+            </label>
+            <input
+              maxLength={32}
+              value={phone}
+              onChange={(e) => setPhone(e.target.value)}
+              className="w-full px-3 py-2 min-h-[44px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#132018] text-sm text-[#14231B] dark:text-[#EAF2EC]"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-semibold text-[#14231B] dark:text-[#EAF2EC] mb-1">
+              Next of Kin (Private)
+            </label>
+            <input
+              maxLength={120}
+              value={nextOfKin}
+              onChange={(e) => setNextOfKin(e.target.value)}
+              className="w-full px-3 py-2 min-h-[44px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#132018] text-sm text-[#14231B] dark:text-[#EAF2EC]"
+            />
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-3 pt-2">
+          <button
+            type="submit"
+            disabled={busy}
+            className="px-4 py-2.5 min-h-[44px] rounded-lg bg-[#0E6B38] hover:bg-[#0B572D] text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
+          >
+            {busy ? 'Saving...' : 'Save Permitted Fields'}
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleResetPassword()}
+            className="inline-flex items-center gap-1.5 px-4 py-2.5 min-h-[44px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#132018] text-xs font-semibold text-[#14231B] dark:text-[#EAF2EC] hover:bg-[#F3F6F3] dark:hover:bg-[#1E3125] cursor-pointer"
+          >
+            <KeyRound className="w-3.5 h-3.5" />
+            Send Password Reset Email
+          </button>
+        </div>
+      </form>
+
+      <form
+        onSubmit={handleChangePassword}
+        className="border-t border-[#DCE5DC] dark:border-[#2A3D30] pt-5 space-y-3.5"
+      >
+        <div>
+          <h3 className="font-display text-sm font-bold text-[#14231B] dark:text-[#EAF2EC] flex items-center gap-2">
+            <KeyRound className="w-4 h-4 text-[#0E6B38] dark:text-[#6EE7A0]" />
+            Change Your Password Directly
+          </h3>
+          <p className="text-xs text-[#4B5E52] dark:text-[#9DB0A2] mt-0.5">
+            If you signed in with a temporary/default password, replace it with your own private password here.
+          </p>
+        </div>
+        <div>
+          <label className="block text-xs font-semibold text-[#14231B] dark:text-[#EAF2EC] mb-1">
+            Current (or Default) Password
+          </label>
+          <input
+            type="password"
+            required
+            value={currentPassword}
+            onChange={(e) => setCurrentPassword(e.target.value)}
+            placeholder="Enter current password"
+            className="w-full px-3 py-2 min-h-[44px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#132018] text-sm text-[#14231B] dark:text-[#EAF2EC]"
+          />
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label className="block text-xs font-semibold text-[#14231B] dark:text-[#EAF2EC] mb-1">
+              New Password (min 6 chars)
+            </label>
+            <input
+              type="password"
+              required
+              minLength={6}
+              value={newPassword}
+              onChange={(e) => setNewPassword(e.target.value)}
+              placeholder="New private password"
+              className="w-full px-3 py-2 min-h-[44px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#132018] text-sm text-[#14231B] dark:text-[#EAF2EC]"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-semibold text-[#14231B] dark:text-[#EAF2EC] mb-1">
+              Confirm New Password
+            </label>
+            <input
+              type="password"
+              required
+              minLength={6}
+              value={confirmNewPassword}
+              onChange={(e) => setConfirmNewPassword(e.target.value)}
+              placeholder="Re-enter new password"
+              className="w-full px-3 py-2 min-h-[44px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#132018] text-sm text-[#14231B] dark:text-[#EAF2EC]"
+            />
+          </div>
+        </div>
+        <button
+          type="submit"
+          disabled={pwBusy}
+          className="px-4 py-2.5 min-h-[44px] rounded-lg bg-[#0E6B38] hover:bg-[#0B572D] text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
+        >
+          {pwBusy ? 'Updating Password...' : 'Update Password'}
+        </button>
+      </form>
+
+      <div className="border-t border-[#DCE5DC] dark:border-[#2A3D30] pt-4 text-xs text-[#4B5E52] dark:text-[#9DB0A2] flex items-center gap-2">
+        <Shield className="w-4 h-4 text-[#0E6B38] dark:text-[#6EE7A0] shrink-0" />
+        <span>Self-service role elevation is blocked at both client and Firestore Security Rules layers.</span>
+      </div>
+    </div>
+  );
+}

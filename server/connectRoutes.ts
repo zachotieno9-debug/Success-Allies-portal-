@@ -1,0 +1,1859 @@
+import crypto from 'node:crypto';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import { getApps, initializeApp } from 'firebase-admin/app';
+import { getAuth, type DecodedIdToken } from 'firebase-admin/auth';
+import { GoogleGenAI, ThinkingLevel } from '@google/genai';
+import {
+  AccessToken,
+  EgressClient,
+  EncodedFileOutput,
+  EncodedFileType,
+  GCPUpload,
+  RoomServiceClient,
+  S3Upload,
+  WebhookReceiver,
+} from 'livekit-server-sdk';
+
+const FIREBASE_PROJECT_ID = 'success-allies-2026-za';
+const CONNECT_CANONICAL_ORIGIN = 'https://success-allies-2026-za.web.app';
+const ALLOWED_MEMBER_ROLES = new Set([
+  'member',
+  'secretary',
+  'treasurer',
+  'assistant_treasurer',
+  'chairperson',
+  'admin',
+]);
+const OFFICER_CREATOR_ROLES = new Set(['chairperson', 'secretary', 'admin']);
+const CHAIR_ADMIN_ROLES = new Set(['chairperson', 'admin']);
+
+function getFirebaseAdminAuth() {
+  const existing = getApps().find((a) => a.name === 'connect-verifier');
+  const app =
+    existing ||
+    initializeApp(
+      {
+        projectId: FIREBASE_PROJECT_ID,
+      },
+      'connect-verifier'
+    );
+  return getAuth(app);
+}
+
+interface VerifiedCaller {
+  uid: string;
+  email: string;
+  emailVerified: boolean;
+  idToken: string;
+  displayName: string;
+  role: string;
+  status: string;
+  memberCode: string;
+}
+
+interface AuthenticatedRequest extends Request {
+  caller?: VerifiedCaller;
+}
+
+function cleanEnv(val?: string): string {
+  return (val || '').replace(/^['"\s]+|['"\s]+$/g, '').trim();
+}
+
+export function getLiveKitConfig() {
+  const wsUrl = cleanEnv(process.env.LIVEKIT_URL);
+  const apiKey = cleanEnv(process.env.LIVEKIT_API_KEY);
+  const apiSecret = cleanEnv(process.env.LIVEKIT_API_SECRET);
+  const httpHost = wsUrl
+    ? wsUrl.replace(/^wss:\/\//i, 'https://').replace(/^ws:\/\//i, 'http://')
+    : '';
+
+  const recordingBucket = cleanEnv(process.env.CONNECT_RECORDING_BUCKET);
+  const recordingRegion = cleanEnv(process.env.CONNECT_RECORDING_REGION) || 'auto';
+  const recordingEndpoint = cleanEnv(process.env.CONNECT_RECORDING_ENDPOINT);
+  const recordingAccessKey = cleanEnv(process.env.CONNECT_RECORDING_ACCESS_KEY);
+  const recordingSecretKey = cleanEnv(process.env.CONNECT_RECORDING_SECRET_KEY);
+  const recordingGcpCreds = cleanEnv(process.env.CONNECT_RECORDING_GCP_CREDENTIALS_JSON);
+  const storageQuotaMb = Math.max(256, Number(process.env.CONNECT_STORAGE_QUOTA_MB || 5120) || 5120);
+
+  const livekitReady = Boolean(wsUrl && apiKey && apiSecret);
+  const s3StorageReady = Boolean(recordingBucket && recordingAccessKey && recordingSecretKey);
+  const gcpStorageReady = Boolean(recordingBucket && recordingGcpCreds);
+  const egressStorageReady = s3StorageReady || gcpStorageReady;
+
+  return {
+    wsUrl,
+    httpHost,
+    apiKey,
+    apiSecret,
+    recordingBucket,
+    recordingRegion,
+    recordingEndpoint,
+    recordingAccessKey,
+    recordingSecretKey,
+    recordingGcpCreds,
+    storageQuotaMb,
+    livekitReady,
+    s3StorageReady,
+    gcpStorageReady,
+    egressStorageReady,
+  };
+}
+
+export function generateCryptographicMeetingId(): string {
+  // Unpredictable 128-bit URL-safe identifier prefixed with sac_
+  return `sac_${crypto.randomBytes(16).toString('base64url')}`;
+}
+
+export function buildMeetingJoinUrl(meetingId: string): string {
+  const origin = cleanEnv(process.env.CONNECT_PUBLIC_ORIGIN) || CONNECT_CANONICAL_ORIGIN;
+  return `${origin.replace(/\/+$/, '')}/meeting/${encodeURIComponent(meetingId)}`;
+}
+
+// ---------------------------------------------------------------------------
+// Firestore REST Helpers (uses caller's verified Bearer ID token — zero IAM)
+// ---------------------------------------------------------------------------
+
+type FirestoreFieldValue =
+  | { stringValue: string }
+  | { integerValue: string }
+  | { doubleValue: number }
+  | { booleanValue: boolean }
+  | { timestampValue: string }
+  | { nullValue: null }
+  | { arrayValue: { values?: FirestoreFieldValue[] } }
+  | { mapValue: { fields?: Record<string, FirestoreFieldValue> } };
+
+function decodeFirestoreValue(val: FirestoreFieldValue | undefined): unknown {
+  if (!val) return undefined;
+  if ('stringValue' in val) return val.stringValue;
+  if ('integerValue' in val) return Number(val.integerValue);
+  if ('doubleValue' in val) return Number(val.doubleValue);
+  if ('booleanValue' in val) return val.booleanValue;
+  if ('timestampValue' in val) return val.timestampValue;
+  if ('nullValue' in val) return null;
+  if ('arrayValue' in val) {
+    return (val.arrayValue.values || []).map((v) => decodeFirestoreValue(v));
+  }
+  if ('mapValue' in val) {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(val.mapValue.fields || {})) {
+      out[k] = decodeFirestoreValue(v);
+    }
+    return out;
+  }
+  return undefined;
+}
+
+function encodeFirestoreValue(val: unknown): FirestoreFieldValue {
+  if (val === null || val === undefined) return { nullValue: null };
+  if (typeof val === 'string') return { stringValue: val };
+  if (typeof val === 'boolean') return { booleanValue: val };
+  if (typeof val === 'number') {
+    return Number.isInteger(val) ? { integerValue: String(val) } : { doubleValue: val };
+  }
+  if (val instanceof Date) {
+    return { timestampValue: val.toISOString() };
+  }
+  if (Array.isArray(val)) {
+    return { arrayValue: { values: val.map((item) => encodeFirestoreValue(item)) } };
+  }
+  if (typeof val === 'object') {
+    const fields: Record<string, FirestoreFieldValue> = {};
+    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+      if (v !== undefined) {
+        fields[k] = encodeFirestoreValue(v);
+      }
+    }
+    return { mapValue: { fields } };
+  }
+  return { stringValue: String(val) };
+}
+
+function decodeFirestoreDoc(doc: {
+  name?: string;
+  fields?: Record<string, FirestoreFieldValue>;
+}): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (doc.name) {
+    const segments = doc.name.split('/');
+    out.id = segments[segments.length - 1];
+  }
+  for (const [k, v] of Object.entries(doc.fields || {})) {
+    out[k] = decodeFirestoreValue(v);
+  }
+  return out;
+}
+
+async function firestoreGetDoc(
+  collectionPath: string,
+  docId: string,
+  idToken: string
+): Promise<Record<string, unknown> | null> {
+  const url = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/(default)/documents/${collectionPath}/${encodeURIComponent(docId)}`;
+  const resp = await fetch(url, {
+    headers: { Authorization: `Bearer ${idToken}` },
+  });
+  if (resp.status === 404) return null;
+  if (!resp.ok) {
+    const txt = await resp.text();
+    throw new Error(`Firestore read failed (${resp.status}): ${txt}`);
+  }
+  const json = (await resp.json()) as {
+    name?: string;
+    fields?: Record<string, FirestoreFieldValue>;
+  };
+  return decodeFirestoreDoc(json);
+}
+
+async function firestoreQueryCollection(
+  collectionId: string,
+  filters: Array<{ field: string; op: 'EQUAL' | 'IN'; value: unknown }>,
+  idToken: string,
+  limit = 100
+): Promise<Array<Record<string, unknown>>> {
+  const url = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/(default)/documents:runQuery`;
+  const whereClause =
+    filters.length === 1
+      ? {
+          fieldFilter: {
+            field: { fieldPath: filters[0].field },
+            op: filters[0].op,
+            value: encodeFirestoreValue(filters[0].value),
+          },
+        }
+      : filters.length > 1
+        ? {
+            compositeFilter: {
+              op: 'AND',
+              filters: filters.map((f) => ({
+                fieldFilter: {
+                  field: { fieldPath: f.field },
+                  op: f.op,
+                  value: encodeFirestoreValue(f.value),
+                },
+              })),
+            },
+          }
+        : undefined;
+
+  const body = {
+    structuredQuery: {
+      from: [{ collectionId }],
+      ...(whereClause ? { where: whereClause } : {}),
+      limit,
+    },
+  };
+
+  const resp = await fetch(url, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${idToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(body),
+  });
+  if (!resp.ok) {
+    const txt = await resp.text();
+    throw new Error(`Firestore query failed (${resp.status}): ${txt}`);
+  }
+  const rows = (await resp.json()) as Array<{
+    document?: { name?: string; fields?: Record<string, FirestoreFieldValue> };
+  }>;
+  return rows.filter((r) => Boolean(r.document)).map((r) => decodeFirestoreDoc(r.document!));
+}
+
+async function firestoreCommitWrite(
+  writes: Array<
+    | {
+        type: 'create' | 'set';
+        collection: string;
+        docId: string;
+        data: Record<string, unknown>;
+        serverTimestampFields?: string[];
+      }
+    | {
+        type: 'patch';
+        collection: string;
+        docId: string;
+        data: Record<string, unknown>;
+        updateMask: string[];
+        serverTimestampFields?: string[];
+      }
+  >,
+  idToken: string
+): Promise<void> {
+  const url = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/(default)/documents:commit`;
+  const formattedWrites = writes.map((w) => {
+    const docName = `projects/${FIREBASE_PROJECT_ID}/databases/(default)/documents/${w.collection}/${w.docId}`;
+    const fields: Record<string, FirestoreFieldValue> = {};
+    for (const [k, v] of Object.entries(w.data)) {
+      if (v !== undefined) fields[k] = encodeFirestoreValue(v);
+    }
+    const fieldTransforms = (w.serverTimestampFields || []).map((fieldPath) => ({
+      fieldPath,
+      setToServerValue: 'REQUEST_TIME',
+    }));
+
+    return {
+      update: {
+        name: docName,
+        fields,
+      },
+      ...(w.type === 'patch' ? { updateMask: { fieldPaths: w.updateMask } } : {}),
+      ...(w.type === 'create' ? { currentDocument: { exists: false } } : {}),
+      ...(fieldTransforms.length > 0 ? { updateTransforms: fieldTransforms } : {}),
+    };
+  });
+
+  const resp = await fetch(url, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${idToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ writes: formattedWrites }),
+  });
+
+  if (!resp.ok) {
+    const txt = await resp.text();
+    throw new Error(`Firestore commit failed (${resp.status}): ${txt}`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// S3 / GCS Interop SigV4 Signed URL Generator (Short-Lived Playback Links)
+// ---------------------------------------------------------------------------
+
+function hmacSha256(key: Buffer | string, data: string): Buffer {
+  return crypto.createHmac('sha256', key).update(data).digest();
+}
+
+function sha256Hex(data: string): string {
+  return crypto.createHash('sha256').update(data).digest('hex');
+}
+
+export function createPresignedS3GetUrl(params: {
+  bucket: string;
+  key: string;
+  region: string;
+  endpoint?: string;
+  accessKey: string;
+  secretKey: string;
+  expiresInSeconds?: number;
+  responseContentDisposition?: string;
+}): string {
+  const expires = Math.max(60, Math.min(900, params.expiresInSeconds ?? 600));
+  const region = params.region || 'auto';
+  const normalizedKey = params.key.replace(/^\/+/, '');
+  const rawEndpoint = (params.endpoint || `https://s3.${region}.amazonaws.com`).replace(/\/+$/, '');
+  const parsed = new URL(rawEndpoint);
+  const host = `${params.bucket}.${parsed.host}`;
+  const isPathStyle =
+    parsed.host.includes('storage.googleapis.com') ||
+    parsed.host.includes('r2.cloudflarestorage.com') ||
+    Boolean(params.endpoint);
+
+  const effectiveHost = isPathStyle ? parsed.host : host;
+  const canonicalUri = isPathStyle
+    ? `/${params.bucket}/${normalizedKey.split('/').map(encodeURIComponent).join('/')}`
+    : `/${normalizedKey.split('/').map(encodeURIComponent).join('/')}`;
+
+  const now = new Date();
+  const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, '');
+  const dateStamp = amzDate.slice(0, 8);
+  const credentialScope = `${dateStamp}/${region}/s3/aws4_request`;
+
+  const queryParams = new URLSearchParams();
+  queryParams.set('X-Amz-Algorithm', 'AWS4-HMAC-SHA256');
+  queryParams.set('X-Amz-Credential', `${params.accessKey}/${credentialScope}`);
+  queryParams.set('X-Amz-Date', amzDate);
+  queryParams.set('X-Amz-Expires', String(expires));
+  queryParams.set('X-Amz-SignedHeaders', 'host');
+  if (params.responseContentDisposition) {
+    queryParams.set('response-content-disposition', params.responseContentDisposition);
+  }
+
+  const sortedEntries = [...queryParams.entries()].sort(([a], [b]) => a.localeCompare(b));
+  const canonicalQuery = sortedEntries
+    .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`)
+    .join('&');
+
+  const canonicalHeaders = `host:${effectiveHost}\n`;
+  const canonicalRequest = [
+    'GET',
+    canonicalUri,
+    canonicalQuery,
+    canonicalHeaders,
+    'host',
+    'UNSIGNED-PAYLOAD',
+  ].join('\n');
+
+  const stringToSign = [
+    'AWS4-HMAC-SHA256',
+    amzDate,
+    credentialScope,
+    sha256Hex(canonicalRequest),
+  ].join('\n');
+
+  const kDate = hmacSha256(`AWS4${params.secretKey}`, dateStamp);
+  const kRegion = hmacSha256(kDate, region);
+  const kService = hmacSha256(kRegion, 's3');
+  const kSigning = hmacSha256(kService, 'aws4_request');
+  const signature = hmacSha256(kSigning, stringToSign).toString('hex');
+
+  return `${parsed.protocol}//${effectiveHost}${canonicalUri}?${canonicalQuery}&X-Amz-Signature=${signature}`;
+}
+
+async function deleteS3Object(params: {
+  bucket: string;
+  key: string;
+  region: string;
+  endpoint?: string;
+  accessKey: string;
+  secretKey: string;
+}): Promise<boolean> {
+  const region = params.region || 'auto';
+  const normalizedKey = params.key.replace(/^\/+/, '');
+  const rawEndpoint = (params.endpoint || `https://s3.${region}.amazonaws.com`).replace(/\/+$/, '');
+  const parsed = new URL(rawEndpoint);
+  const isPathStyle =
+    parsed.host.includes('storage.googleapis.com') ||
+    parsed.host.includes('r2.cloudflarestorage.com') ||
+    Boolean(params.endpoint);
+  const effectiveHost = isPathStyle ? parsed.host : `${params.bucket}.${parsed.host}`;
+  const canonicalUri = isPathStyle
+    ? `/${params.bucket}/${normalizedKey.split('/').map(encodeURIComponent).join('/')}`
+    : `/${normalizedKey.split('/').map(encodeURIComponent).join('/')}`;
+
+  const now = new Date();
+  const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, '');
+  const dateStamp = amzDate.slice(0, 8);
+  const credentialScope = `${dateStamp}/${region}/s3/aws4_request`;
+  const payloadHash = sha256Hex('');
+  const canonicalHeaders = `host:${effectiveHost}\nx-amz-content-sha256:${payloadHash}\nx-amz-date:${amzDate}\n`;
+  const signedHeaders = 'host;x-amz-content-sha256;x-amz-date';
+  const canonicalRequest = [
+    'DELETE',
+    canonicalUri,
+    '',
+    canonicalHeaders,
+    signedHeaders,
+    payloadHash,
+  ].join('\n');
+  const stringToSign = [
+    'AWS4-HMAC-SHA256',
+    amzDate,
+    credentialScope,
+    sha256Hex(canonicalRequest),
+  ].join('\n');
+
+  const kDate = hmacSha256(`AWS4${params.secretKey}`, dateStamp);
+  const kRegion = hmacSha256(kDate, region);
+  const kService = hmacSha256(kRegion, 's3');
+  const kSigning = hmacSha256(kService, 'aws4_request');
+  const signature = hmacSha256(kSigning, stringToSign).toString('hex');
+
+  const resp = await fetch(`${parsed.protocol}//${effectiveHost}${canonicalUri}`, {
+    method: 'DELETE',
+    headers: {
+      Host: effectiveHost,
+      'x-amz-content-sha256': payloadHash,
+      'x-amz-date': amzDate,
+      Authorization: `AWS4-HMAC-SHA256 Credential=${params.accessKey}/${credentialScope}, SignedHeaders=${signedHeaders}, Signature=${signature}`,
+    },
+  });
+  return resp.ok || resp.status === 404;
+}
+
+// ---------------------------------------------------------------------------
+// Auth & CORS Middleware
+// ---------------------------------------------------------------------------
+
+function buildAllowedOrigins(): Set<string> {
+  const allowed = new Set<string>([
+    'http://localhost:3000',
+    'http://127.0.0.1:3000',
+    CONNECT_CANONICAL_ORIGIN,
+    'https://success-allies-2026-za.firebaseapp.com',
+  ]);
+  const appUrl = cleanEnv(process.env.APP_URL);
+  if (appUrl) {
+    try {
+      allowed.add(new URL(appUrl).origin);
+    } catch {
+      // Ignore invalid APP_URL
+    }
+  }
+  const extra = cleanEnv(process.env.CONNECT_ALLOWED_ORIGINS);
+  if (extra) {
+    for (const part of extra.split(',')) {
+      const trimmed = part.trim();
+      if (trimmed) allowed.add(trimmed);
+    }
+  }
+  return allowed;
+}
+
+function connectCorsMiddleware(req: Request, res: Response, next: NextFunction): void {
+  const origin = req.headers.origin;
+  if (origin) {
+    const allowed = buildAllowedOrigins();
+    if (allowed.has(origin) || /^https:\/\/[a-z0-9-]+\.run\.app$/i.test(origin)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
+    }
+  }
+  if (req.method === 'OPTIONS') {
+    res.status(204).end();
+    return;
+  }
+  next();
+}
+
+async function requireApprovedMember(
+  req: AuthenticatedRequest,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    const authHeader = req.headers.authorization || '';
+    const match = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (!match) {
+      res.status(401).json({ error: 'Authentication required. Please sign in to Success Allies.' });
+      return;
+    }
+    const idToken = match[1].trim();
+    const decoded: DecodedIdToken = await getFirebaseAdminAuth().verifyIdToken(idToken, true);
+    if (!decoded.email_verified) {
+      res.status(403).json({
+        error: 'Email verification is required before accessing Success Allies Connect.',
+      });
+      return;
+    }
+
+    const userDoc = await firestoreGetDoc('users', decoded.uid, idToken);
+    if (!userDoc) {
+      res.status(403).json({
+        error: 'Your Success Allies member profile was not found in the active registry.',
+      });
+      return;
+    }
+
+    const status = String(userDoc.status || '');
+    const role = String(userDoc.role || '');
+    if (status !== 'approved' || !ALLOWED_MEMBER_ROLES.has(role)) {
+      res.status(403).json({
+        error:
+          status === 'suspended' || status === 'rejected'
+            ? 'This account is not active in Success Allies Group.'
+            : 'Membership approval from the Chairperson is required before joining meetings.',
+      });
+      return;
+    }
+
+    req.caller = {
+      uid: decoded.uid,
+      email: decoded.email || '',
+      emailVerified: Boolean(decoded.email_verified),
+      idToken,
+      displayName: String(userDoc.displayName || 'Success Allies Member'),
+      role,
+      status,
+      memberCode: String(userDoc.memberCode || ''),
+    };
+    next();
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : 'Invalid or expired session token.';
+    res.status(401).json({ error: msg });
+  }
+}
+
+export function resolveLiveKitRolePermissions(params: {
+  role: string;
+  allowMemberScreenShare: boolean;
+  secretaryCanRecord: boolean;
+  allowedPresenterUids: string[];
+  uid: string;
+}): {
+  canPublish: boolean;
+  canSubscribe: boolean;
+  canPublishData: boolean;
+  roomAdmin: boolean;
+  roomRecord: boolean;
+  canScreenShare: boolean;
+} {
+  const isChairOrAdmin = CHAIR_ADMIN_ROLES.has(params.role);
+  const isSecretary = params.role === 'secretary';
+  const isTreasurer = params.role === 'treasurer' || params.role === 'assistant_treasurer';
+  const isExplicitPresenter = params.allowedPresenterUids.includes(params.uid);
+
+  return {
+    canPublish: true,
+    canSubscribe: true,
+    canPublishData: true,
+    roomAdmin: isChairOrAdmin,
+    roomRecord: isChairOrAdmin || (isSecretary && params.secretaryCanRecord),
+    canScreenShare:
+      isChairOrAdmin ||
+      isSecretary ||
+      isTreasurer ||
+      params.allowMemberScreenShare ||
+      isExplicitPresenter,
+  };
+}
+
+export function createConnectRouter(): express.Router {
+  const router = express.Router();
+  router.use(connectCorsMiddleware);
+
+  // LiveKit Webhook endpoint (verified using LIVEKIT_API_KEY + LIVEKIT_API_SECRET)
+  router.post(
+    '/webhooks/livekit',
+    express.raw({ type: ['application/webhook+json', 'application/json'] }),
+    async (req, res) => {
+      const cfg = getLiveKitConfig();
+      if (!cfg.livekitReady) {
+        res.status(503).json({ error: 'LiveKit credentials not configured.' });
+        return;
+      }
+      try {
+        const receiver = new WebhookReceiver(cfg.apiKey, cfg.apiSecret);
+        const rawBody = Buffer.isBuffer(req.body)
+          ? req.body.toString('utf8')
+          : JSON.stringify(req.body || {});
+        const authHeader =
+          typeof req.headers.authorization === 'string' ? req.headers.authorization : '';
+        const event = await receiver.receive(rawBody, authHeader);
+        res.json({ received: true, event: event.event, id: event.id });
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : 'Invalid LiveKit webhook signature.';
+        res.status(401).json({ error: msg });
+      }
+    }
+  );
+
+  router.use(express.json({ limit: '10mb' }));
+
+  // 1. Readiness & Storage Configuration Status (Authenticated Approved Member)
+  router.get('/status', requireApprovedMember, async (req: AuthenticatedRequest, res) => {
+    const cfg = getLiveKitConfig();
+    const caller = req.caller!;
+    const geminiConfigured = Boolean(
+      cleanEnv(process.env.GEMINI_API_KEY) || cleanEnv(process.env.API_KEY)
+    );
+
+    let usedBytes = 0;
+    let recordingCount = 0;
+    try {
+      const recordings = await firestoreQueryCollection(
+        'connectRecordings',
+        [{ field: 'status', op: 'IN', value: ['starting', 'recording', 'completed'] }],
+        caller.idToken,
+        200
+      );
+      for (const r of recordings) {
+        recordingCount += 1;
+        usedBytes += Number(r.fileSizeBytes || 0);
+      }
+    } catch {
+      // Non-fatal if index not deployed yet
+    }
+
+    const quotaBytes = cfg.storageQuotaMb * 1024 * 1024;
+    const usedRatio = quotaBytes > 0 ? usedBytes / quotaBytes : 0;
+
+    res.json({
+      livekitConfigured: cfg.livekitReady,
+      egressStorageConfigured: cfg.egressStorageReady,
+      geminiConfigured,
+      missingRequirements: [
+        ...(!cfg.wsUrl ? ['LIVEKIT_URL (e.g. wss://your-project.livekit.cloud)'] : []),
+        ...(!cfg.apiKey ? ['LIVEKIT_API_KEY'] : []),
+        ...(!cfg.apiSecret ? ['LIVEKIT_API_SECRET'] : []),
+        ...(!cfg.egressStorageReady
+          ? ['CONNECT_RECORDING_BUCKET + S3/GCS HMAC keys (or GCP credentials JSON) for LiveKit Egress recordings']
+          : []),
+      ],
+      storage: {
+        usedBytes,
+        quotaBytes,
+        quotaMb: cfg.storageQuotaMb,
+        recordingCount,
+        warningLevel: usedRatio >= 0.9 ? 'critical' : usedRatio >= 0.75 ? 'warning' : 'ok',
+      },
+      caller: {
+        uid: caller.uid,
+        role: caller.role,
+        displayName: caller.displayName,
+        memberCode: caller.memberCode,
+      },
+    });
+  });
+
+  // 2. Create Meeting (Chairperson, Secretary, Admin only — backend enforced)
+  router.post('/meetings', requireApprovedMember, async (req: AuthenticatedRequest, res) => {
+    const caller = req.caller!;
+    if (!OFFICER_CREATOR_ROLES.has(caller.role)) {
+      res.status(403).json({
+        error: 'Only the Chairperson, Secretary, or Portal Admin can create Success Allies Connect meetings.',
+      });
+      return;
+    }
+
+    const body = (req.body || {}) as Record<string, unknown>;
+    const title = String(body.title || '').trim();
+    const description = String(body.description || '').trim();
+    const agenda = String(body.agenda || '').trim();
+    const scheduledDate = String(body.scheduledDate || '').trim();
+    const startTime = String(body.startTime || '').trim();
+    const expectedDurationMinutes = Number(body.expectedDurationMinutes || 60);
+    const admissionMode =
+      body.admissionMode === 'chairperson_approval' ? 'chairperson_approval' : 'approved_members';
+    const allowMemberScreenShare = Boolean(body.allowMemberScreenShare);
+    const secretaryCanRecord =
+      body.secretaryCanRecord === undefined ? true : Boolean(body.secretaryCanRecord);
+
+    if (title.length < 3 || title.length > 140) {
+      res.status(400).json({ error: 'Meeting title must be between 3 and 140 characters.' });
+      return;
+    }
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(scheduledDate)) {
+      res.status(400).json({ error: 'Meeting date must be formatted as YYYY-MM-DD.' });
+      return;
+    }
+    if (startTime.length < 2 || startTime.length > 32) {
+      res.status(400).json({ error: 'Starting time is required.' });
+      return;
+    }
+    if (!Number.isFinite(expectedDurationMinutes) || expectedDurationMinutes < 10 || expectedDurationMinutes > 480) {
+      res.status(400).json({ error: 'Expected duration must be between 10 and 480 minutes.' });
+      return;
+    }
+
+    const meetingId = generateCryptographicMeetingId();
+    const roomName = meetingId;
+    const joinUrl = buildMeetingJoinUrl(meetingId);
+    const nowIso = new Date().toISOString();
+
+    const meetingPayload = {
+      meetingId,
+      roomName,
+      joinUrl,
+      title: title.slice(0, 140),
+      description: description.slice(0, 600),
+      agenda: agenda.slice(0, 2000),
+      scheduledDate,
+      startTime: startTime.slice(0, 32),
+      expectedDurationMinutes: Math.round(expectedDurationMinutes),
+      status: 'scheduled',
+      admissionMode,
+      allowMemberScreenShare,
+      secretaryCanRecord,
+      allowedPresenterUids: [],
+      admittedUids: [caller.uid],
+      activeRecordingId: '',
+      recordingActive: false,
+      recordingCount: 0,
+      minutesGenerated: false,
+      linkedMinutesId: '',
+      createdByUid: caller.uid,
+      createdByName: caller.displayName,
+      createdByRole: caller.role,
+      createdAtIso: nowIso,
+      startedAtIso: '',
+      endedAtIso: '',
+      endedByUid: '',
+      endedByName: '',
+    };
+
+    try {
+      await firestoreCommitWrite(
+        [
+          {
+            type: 'create',
+            collection: 'connectMeetings',
+            docId: meetingId,
+            data: meetingPayload,
+            serverTimestampFields: ['createdAt', 'updatedAt'],
+          },
+        ],
+        caller.idToken
+      );
+
+      res.status(201).json({
+        meeting: { id: meetingId, ...meetingPayload },
+        joinUrl,
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Unable to save meeting.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // 3. Issue Short-Lived LiveKit Access Token (Authoritative DB Role + Membership Verification)
+  router.post('/token', requireApprovedMember, async (req: AuthenticatedRequest, res) => {
+    const caller = req.caller!;
+    const cfg = getLiveKitConfig();
+    if (!cfg.livekitReady) {
+      res.status(503).json({
+        error:
+          'LiveKit video conferencing is not configured yet. Open Meeting Settings to configure LIVEKIT_URL, LIVEKIT_API_KEY, and LIVEKIT_API_SECRET on the backend.',
+      });
+      return;
+    }
+
+    const meetingId = String((req.body || {}).meetingId || '').trim();
+    if (!/^[a-zA-Z0-9_-]{8,128}$/.test(meetingId)) {
+      res.status(400).json({ error: 'Invalid meeting ID.' });
+      return;
+    }
+
+    try {
+      const meeting = await firestoreGetDoc('connectMeetings', meetingId, caller.idToken);
+      if (!meeting) {
+        res.status(404).json({ error: 'Meeting not found or no longer exists.' });
+        return;
+      }
+
+      const meetingStatus = String(meeting.status || 'scheduled');
+      if (meetingStatus === 'ended' || meetingStatus === 'cancelled') {
+        res.status(410).json({ error: `This meeting has already ${meetingStatus}.` });
+        return;
+      }
+
+      const admissionMode = String(meeting.admissionMode || 'approved_members');
+      const admittedUids = Array.isArray(meeting.admittedUids)
+        ? meeting.admittedUids.map(String)
+        : [];
+      const isLeader = OFFICER_CREATOR_ROLES.has(caller.role);
+
+      if (
+        admissionMode === 'chairperson_approval' &&
+        !isLeader &&
+        !admittedUids.includes(caller.uid)
+      ) {
+        res.status(403).json({
+          waitingAdmission: true,
+          error: 'Waiting for the Chairperson to admit you into this meeting room.',
+        });
+        return;
+      }
+
+      const allowMemberScreenShare = Boolean(meeting.allowMemberScreenShare);
+      const secretaryCanRecord =
+        meeting.secretaryCanRecord === undefined ? true : Boolean(meeting.secretaryCanRecord);
+      const allowedPresenterUids = Array.isArray(meeting.allowedPresenterUids)
+        ? meeting.allowedPresenterUids.map(String)
+        : [];
+
+      const perms = resolveLiveKitRolePermissions({
+        role: caller.role,
+        allowMemberScreenShare,
+        secretaryCanRecord,
+        allowedPresenterUids,
+        uid: caller.uid,
+      });
+
+      const at = new AccessToken(cfg.apiKey, cfg.apiSecret, {
+        identity: caller.uid,
+        name: caller.displayName,
+        ttl: '15m',
+        metadata: JSON.stringify({
+          uid: caller.uid,
+          memberCode: caller.memberCode,
+          role: caller.role,
+          canScreenShare: perms.canScreenShare,
+        }),
+      });
+
+      at.addGrant({
+        roomJoin: true,
+        room: String(meeting.roomName || meetingId),
+        canPublish: perms.canPublish,
+        canSubscribe: perms.canSubscribe,
+        canPublishData: perms.canPublishData,
+        roomAdmin: perms.roomAdmin,
+        roomRecord: perms.roomRecord,
+      });
+
+      const token = await at.toJwt();
+      res.json({
+        token,
+        wsUrl: cfg.wsUrl,
+        roomName: String(meeting.roomName || meetingId),
+        permissions: perms,
+        meeting,
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Unable to issue meeting token.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // 4. Chairperson / Leader Room Controls (Server-Enforced via LiveKit RoomServiceClient)
+  router.post('/controls', requireApprovedMember, async (req: AuthenticatedRequest, res) => {
+    const caller = req.caller!;
+    const body = (req.body || {}) as {
+      meetingId?: string;
+      action?:
+        | 'mute_participant'
+        | 'remove_participant'
+        | 'admit_participant'
+        | 'end_meeting'
+        | 'toggle_member_screenshare'
+        | 'grant_presenter'
+        | 'revoke_presenter'
+        | 'set_live';
+      targetUid?: string;
+      trackSid?: string;
+      allowMemberScreenShare?: boolean;
+    };
+
+    const meetingId = String(body.meetingId || '').trim();
+    const action = body.action;
+    if (!meetingId || !action) {
+      res.status(400).json({ error: 'meetingId and action are required.' });
+      return;
+    }
+
+    const isChair = CHAIR_ADMIN_ROLES.has(caller.role);
+    const isSecretary = caller.role === 'secretary';
+
+    if (action === 'set_live') {
+      if (!isChair && !isSecretary) {
+        res.status(403).json({ error: 'Only leadership officers can start the live session.' });
+        return;
+      }
+    } else if (!isChair) {
+      res.status(403).json({
+        error: 'Only the Chairperson or Portal Admin can execute room moderation controls.',
+      });
+      return;
+    }
+
+    try {
+      const meeting = await firestoreGetDoc('connectMeetings', meetingId, caller.idToken);
+      if (!meeting) {
+        res.status(404).json({ error: 'Meeting not found.' });
+        return;
+      }
+      const roomName = String(meeting.roomName || meetingId);
+      const cfg = getLiveKitConfig();
+      const nowIso = new Date().toISOString();
+
+      if (action === 'set_live') {
+        await firestoreCommitWrite(
+          [
+            {
+              type: 'patch',
+              collection: 'connectMeetings',
+              docId: meetingId,
+              data: {
+                status: 'live',
+                startedAtIso: String(meeting.startedAtIso || '') || nowIso,
+              },
+              updateMask: ['status', 'startedAtIso', 'updatedAt'],
+              serverTimestampFields: ['updatedAt'],
+            },
+          ],
+          caller.idToken
+        );
+        res.json({ ok: true, status: 'live' });
+        return;
+      }
+
+      if (action === 'admit_participant') {
+        const targetUid = String(body.targetUid || '').trim();
+        if (!targetUid) {
+          res.status(400).json({ error: 'targetUid is required.' });
+          return;
+        }
+        const currentAdmitted = Array.isArray(meeting.admittedUids)
+          ? meeting.admittedUids.map(String)
+          : [];
+        const updatedAdmitted = Array.from(new Set([...currentAdmitted, targetUid]));
+        await firestoreCommitWrite(
+          [
+            {
+              type: 'patch',
+              collection: 'connectMeetings',
+              docId: meetingId,
+              data: { admittedUids: updatedAdmitted },
+              updateMask: ['admittedUids', 'updatedAt'],
+              serverTimestampFields: ['updatedAt'],
+            },
+          ],
+          caller.idToken
+        );
+        res.json({ ok: true, admittedUids: updatedAdmitted });
+        return;
+      }
+
+      if (action === 'toggle_member_screenshare') {
+        const allow = Boolean(body.allowMemberScreenShare);
+        await firestoreCommitWrite(
+          [
+            {
+              type: 'patch',
+              collection: 'connectMeetings',
+              docId: meetingId,
+              data: { allowMemberScreenShare: allow },
+              updateMask: ['allowMemberScreenShare', 'updatedAt'],
+              serverTimestampFields: ['updatedAt'],
+            },
+          ],
+          caller.idToken
+        );
+        res.json({ ok: true, allowMemberScreenShare: allow });
+        return;
+      }
+
+      if (action === 'grant_presenter' || action === 'revoke_presenter') {
+        const targetUid = String(body.targetUid || '').trim();
+        if (!targetUid) {
+          res.status(400).json({ error: 'targetUid is required.' });
+          return;
+        }
+        const current = Array.isArray(meeting.allowedPresenterUids)
+          ? meeting.allowedPresenterUids.map(String)
+          : [];
+        const updated =
+          action === 'grant_presenter'
+            ? Array.from(new Set([...current, targetUid]))
+            : current.filter((u) => u !== targetUid);
+        await firestoreCommitWrite(
+          [
+            {
+              type: 'patch',
+              collection: 'connectMeetings',
+              docId: meetingId,
+              data: { allowedPresenterUids: updated },
+              updateMask: ['allowedPresenterUids', 'updatedAt'],
+              serverTimestampFields: ['updatedAt'],
+            },
+          ],
+          caller.idToken
+        );
+        res.json({ ok: true, allowedPresenterUids: updated });
+        return;
+      }
+
+      // LiveKit RoomService mutations require LIVEKIT credentials
+      if (!cfg.livekitReady) {
+        if (action === 'end_meeting') {
+          await firestoreCommitWrite(
+            [
+              {
+                type: 'patch',
+                collection: 'connectMeetings',
+                docId: meetingId,
+                data: {
+                  status: 'ended',
+                  endedAtIso: nowIso,
+                  endedByUid: caller.uid,
+                  endedByName: caller.displayName,
+                  recordingActive: false,
+                  activeRecordingId: '',
+                },
+                updateMask: [
+                  'status',
+                  'endedAtIso',
+                  'endedByUid',
+                  'endedByName',
+                  'recordingActive',
+                  'activeRecordingId',
+                  'updatedAt',
+                ],
+                serverTimestampFields: ['updatedAt'],
+              },
+            ],
+            caller.idToken
+          );
+          res.json({ ok: true, status: 'ended' });
+          return;
+        }
+        res.status(503).json({ error: 'LiveKit RoomService is not configured on this server.' });
+        return;
+      }
+
+      const roomService = new RoomServiceClient(cfg.httpHost, cfg.apiKey, cfg.apiSecret);
+
+      if (action === 'mute_participant') {
+        const targetUid = String(body.targetUid || '').trim();
+        if (!targetUid) {
+          res.status(400).json({ error: 'targetUid is required.' });
+          return;
+        }
+        if (body.trackSid) {
+          await roomService.mutePublishedTrack(roomName, targetUid, body.trackSid, true);
+        } else {
+          const participants = await roomService.listParticipants(roomName);
+          const target = participants.find((p) => p.identity === targetUid);
+          if (target) {
+            for (const track of target.tracks || []) {
+              if (track.type === 0) {
+                // AUDIO = 0
+                await roomService.mutePublishedTrack(roomName, targetUid, track.sid, true);
+              }
+            }
+          }
+        }
+        res.json({ ok: true, muted: targetUid });
+        return;
+      }
+
+      if (action === 'remove_participant') {
+        const targetUid = String(body.targetUid || '').trim();
+        if (!targetUid || targetUid === caller.uid) {
+          res.status(400).json({ error: 'Valid targetUid (not yourself) is required.' });
+          return;
+        }
+        await roomService.removeParticipant(roomName, targetUid);
+        res.json({ ok: true, removed: targetUid });
+        return;
+      }
+
+      if (action === 'end_meeting') {
+        try {
+          await roomService.deleteRoom(roomName);
+        } catch {
+          // Room might already be empty/closed in LiveKit
+        }
+        await firestoreCommitWrite(
+          [
+            {
+              type: 'patch',
+              collection: 'connectMeetings',
+              docId: meetingId,
+              data: {
+                status: 'ended',
+                endedAtIso: nowIso,
+                endedByUid: caller.uid,
+                endedByName: caller.displayName,
+                recordingActive: false,
+                activeRecordingId: '',
+              },
+              updateMask: [
+                'status',
+                'endedAtIso',
+                'endedByUid',
+                'endedByName',
+                'recordingActive',
+                'activeRecordingId',
+                'updatedAt',
+              ],
+              serverTimestampFields: ['updatedAt'],
+            },
+          ],
+          caller.idToken
+        );
+        res.json({ ok: true, status: 'ended' });
+        return;
+      }
+
+      res.status(400).json({ error: 'Unsupported room control action.' });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Unable to execute room control.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // 5. Start Real LiveKit Egress Recording (Strictly Enforces All-Participant Consent First)
+  router.post(
+    '/recording/start',
+    requireApprovedMember,
+    async (req: AuthenticatedRequest, res) => {
+      const caller = req.caller!;
+      const meetingId = String((req.body || {}).meetingId || '').trim();
+      if (!meetingId) {
+        res.status(400).json({ error: 'meetingId is required.' });
+        return;
+      }
+
+      const cfg = getLiveKitConfig();
+      if (!cfg.livekitReady || !cfg.egressStorageReady) {
+        res.status(503).json({
+          error:
+            'Cloud recording cannot start because LiveKit Egress storage credentials (CONNECT_RECORDING_BUCKET and HMAC/GCP credentials) are not configured on the backend.',
+        });
+        return;
+      }
+
+      try {
+        const meeting = await firestoreGetDoc('connectMeetings', meetingId, caller.idToken);
+        if (!meeting) {
+          res.status(404).json({ error: 'Meeting not found.' });
+          return;
+        }
+        const isChair = CHAIR_ADMIN_ROLES.has(caller.role);
+        const canSecRecord = caller.role === 'secretary' && meeting.secretaryCanRecord !== false;
+        if (!isChair && !canSecRecord) {
+          res.status(403).json({
+            error: 'Only Chairperson, Admin, or an authorized Secretary can start meeting recording.',
+          });
+          return;
+        }
+
+        if (meeting.recordingActive && meeting.activeRecordingId) {
+          res.status(409).json({ error: 'A recording is already active for this meeting.' });
+          return;
+        }
+
+        // Verify consent of all currently active participants
+        const [activeParticipants, consentDocs] = await Promise.all([
+          firestoreQueryCollection(
+            'connectParticipants',
+            [
+              { field: 'meetingId', op: 'EQUAL', value: meetingId },
+              { field: 'isConnected', op: 'EQUAL', value: true },
+            ],
+            caller.idToken,
+            100
+          ),
+          firestoreQueryCollection(
+            'connectConsents',
+            [{ field: 'meetingId', op: 'EQUAL', value: meetingId }],
+            caller.idToken,
+            100
+          ),
+        ]);
+
+        const consentMap = new Map<string, Record<string, unknown>>();
+        for (const c of consentDocs) {
+          consentMap.set(String(c.memberUid || ''), c);
+        }
+
+        const missingConsentNames: string[] = [];
+        const participantUidsToCheck =
+          activeParticipants.length > 0
+            ? activeParticipants.map((p) => ({
+                uid: String(p.memberUid || ''),
+                name: String(p.memberName || 'Member'),
+              }))
+            : [{ uid: caller.uid, name: caller.displayName }];
+
+        for (const p of participantUidsToCheck) {
+          const c = consentMap.get(p.uid);
+          if (!c || c.recordingConsent !== 'granted') {
+            missingConsentNames.push(p.name);
+          }
+        }
+
+        if (missingConsentNames.length > 0) {
+          res.status(412).json({
+            error: `Recording blocked: waiting for explicit recording consent from ${missingConsentNames.join(', ')}.`,
+            missingConsentNames,
+          });
+          return;
+        }
+
+        const roomName = String(meeting.roomName || meetingId);
+        const nowIso = new Date().toISOString();
+        const safeTimestamp = nowIso.replace(/[:.]/g, '-');
+        const recordingId = `rec_${crypto.randomBytes(8).toString('hex')}`;
+        const storageKey = `connect-recordings/${meetingId}/${safeTimestamp}_${recordingId}.mp4`;
+
+        const egressClient = new EgressClient(cfg.httpHost, cfg.apiKey, cfg.apiSecret);
+        const fileOutput = new EncodedFileOutput({
+          fileType: EncodedFileType.MP4,
+          filepath: storageKey,
+          output: cfg.gcpStorageReady
+            ? {
+                case: 'gcp',
+                value: new GCPUpload({
+                  bucket: cfg.recordingBucket,
+                  credentials: cfg.recordingGcpCreds,
+                }),
+              }
+            : {
+                case: 's3',
+                value: new S3Upload({
+                  accessKey: cfg.recordingAccessKey,
+                  secret: cfg.recordingSecretKey,
+                  bucket: cfg.recordingBucket,
+                  region: cfg.recordingRegion,
+                  ...(cfg.recordingEndpoint ? { endpoint: cfg.recordingEndpoint } : {}),
+                  forcePathStyle: Boolean(cfg.recordingEndpoint),
+                }),
+              },
+        });
+
+        const egressInfo = await egressClient.startRoomCompositeEgress(
+          roomName,
+          { file: fileOutput },
+          { layout: 'grid' }
+        );
+
+        const consentedUids = participantUidsToCheck.map((p) => p.uid);
+        const recordingDoc = {
+          recordingId,
+          meetingId,
+          meetingTitle: String(meeting.title || 'Success Allies Meeting'),
+          roomName,
+          egressId: egressInfo.egressId,
+          storageBucket: cfg.recordingBucket,
+          storageKey,
+          format: 'mp4',
+          status: 'recording',
+          durationSeconds: 0,
+          fileSizeBytes: 0,
+          startedByUid: caller.uid,
+          startedByName: caller.displayName,
+          startedAtIso: nowIso,
+          endedAtIso: '',
+          consentedMemberUids: consentedUids,
+          deletedByUid: '',
+          deletedAtIso: '',
+          deleteReason: '',
+        };
+
+        await firestoreCommitWrite(
+          [
+            {
+              type: 'create',
+              collection: 'connectRecordings',
+              docId: recordingId,
+              data: recordingDoc,
+              serverTimestampFields: ['createdAt', 'updatedAt'],
+            },
+            {
+              type: 'patch',
+              collection: 'connectMeetings',
+              docId: meetingId,
+              data: {
+                recordingActive: true,
+                activeRecordingId: recordingId,
+              },
+              updateMask: ['recordingActive', 'activeRecordingId', 'updatedAt'],
+              serverTimestampFields: ['updatedAt'],
+            },
+          ],
+          caller.idToken
+        );
+
+        res.status(201).json({
+          recording: { id: recordingId, ...recordingDoc },
+          egressId: egressInfo.egressId,
+        });
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : 'Unable to start Egress recording.';
+        res.status(500).json({ error: msg });
+      }
+    }
+  );
+
+  // 6. Stop Active Recording (Also triggered if any participant withdraws consent)
+  router.post(
+    '/recording/stop',
+    requireApprovedMember,
+    async (req: AuthenticatedRequest, res) => {
+      const caller = req.caller!;
+      const body = (req.body || {}) as { meetingId?: string; reason?: string };
+      const meetingId = String(body.meetingId || '').trim();
+      const reason = String(body.reason || 'stopped_by_host').slice(0, 140);
+      if (!meetingId) {
+        res.status(400).json({ error: 'meetingId is required.' });
+        return;
+      }
+
+      try {
+        const meeting = await firestoreGetDoc('connectMeetings', meetingId, caller.idToken);
+        if (!meeting) {
+          res.status(404).json({ error: 'Meeting not found.' });
+          return;
+        }
+        const activeRecordingId = String(meeting.activeRecordingId || '');
+        if (!activeRecordingId) {
+          res.json({ ok: true, alreadyStopped: true });
+          return;
+        }
+
+        const isChair = CHAIR_ADMIN_ROLES.has(caller.role);
+        const canSecRecord = caller.role === 'secretary' && meeting.secretaryCanRecord !== false;
+        const isConsentWithdrawal = reason === 'consent_withdrawn';
+        if (!isChair && !canSecRecord) {
+          if (!isConsentWithdrawal) {
+            res.status(403).json({
+              error: 'Only Chairperson, Admin, authorized Secretary, or a participant withdrawing consent can stop recording.',
+            });
+            return;
+          }
+          const myConsentDoc = await firestoreGetDoc(
+            'connectConsents',
+            `${meetingId}_${caller.uid}`,
+            caller.idToken
+          );
+          if (!myConsentDoc || myConsentDoc.recordingConsent !== 'withdrawn') {
+            res.status(403).json({
+              error: 'Record your consent withdrawal in connectConsents before halting active recording.',
+            });
+            return;
+          }
+        }
+
+        const recDoc = await firestoreGetDoc('connectRecordings', activeRecordingId, caller.idToken);
+        const cfg = getLiveKitConfig();
+        let fileSizeBytes = Number(recDoc?.fileSizeBytes || 0);
+        let durationSeconds = Number(recDoc?.durationSeconds || 0);
+        let finalStatus: 'completed' | 'failed' = 'completed';
+
+        if (cfg.livekitReady && recDoc?.egressId) {
+          try {
+            const egressClient = new EgressClient(cfg.httpHost, cfg.apiKey, cfg.apiSecret);
+            const info = await egressClient.stopEgress(String(recDoc.egressId));
+            const fileRes = info.fileResults?.[0];
+            if (fileRes) {
+              fileSizeBytes = Number(fileRes.size || 0);
+              durationSeconds = Math.round(Number(fileRes.duration || 0) / 1_000_000_000);
+            }
+          } catch (stopErr) {
+            console.warn('[Connect Egress Stop]', stopErr);
+            finalStatus = recDoc?.startedAtIso ? 'completed' : 'failed';
+          }
+        }
+
+        const nowIso = new Date().toISOString();
+        const prevCount = Number(meeting.recordingCount || 0);
+
+        await firestoreCommitWrite(
+          [
+            {
+              type: 'patch',
+              collection: 'connectRecordings',
+              docId: activeRecordingId,
+              data: {
+                status: finalStatus,
+                endedAtIso: nowIso,
+                fileSizeBytes,
+                durationSeconds,
+              },
+              updateMask: [
+                'status',
+                'endedAtIso',
+                'fileSizeBytes',
+                'durationSeconds',
+                'updatedAt',
+              ],
+              serverTimestampFields: ['updatedAt'],
+            },
+            {
+              type: 'patch',
+              collection: 'connectMeetings',
+              docId: meetingId,
+              data: {
+                recordingActive: false,
+                activeRecordingId: '',
+                recordingCount: prevCount + 1,
+              },
+              updateMask: [
+                'recordingActive',
+                'activeRecordingId',
+                'recordingCount',
+                'updatedAt',
+              ],
+              serverTimestampFields: ['updatedAt'],
+            },
+          ],
+          caller.idToken
+        );
+
+        res.json({
+          ok: true,
+          recordingId: activeRecordingId,
+          status: finalStatus,
+          reason,
+        });
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : 'Unable to stop recording.';
+        res.status(500).json({ error: msg });
+      }
+    }
+  );
+
+  // 6b. Refresh Recording File Size & Egress Status From LiveKit Egress API
+  router.post(
+    '/recordings/:recordingId/sync',
+    requireApprovedMember,
+    async (req: AuthenticatedRequest, res) => {
+      const caller = req.caller!;
+      if (!OFFICER_CREATOR_ROLES.has(caller.role)) {
+        res.status(403).json({ error: 'Only Chairperson, Secretary, or Admin can sync recording metadata.' });
+        return;
+      }
+      const recordingId = String(req.params.recordingId || '').trim();
+      if (!recordingId) {
+        res.status(400).json({ error: 'recordingId is required.' });
+        return;
+      }
+      const cfg = getLiveKitConfig();
+      if (!cfg.livekitReady) {
+        res.status(503).json({ error: 'LiveKit credentials are not configured on the backend.' });
+        return;
+      }
+
+      try {
+        const recDoc = await firestoreGetDoc('connectRecordings', recordingId, caller.idToken);
+        if (!recDoc || !recDoc.egressId) {
+          res.status(404).json({ error: 'Recording or Egress ID not found.' });
+          return;
+        }
+        const egressClient = new EgressClient(cfg.httpHost, cfg.apiKey, cfg.apiSecret);
+        const list = await egressClient.listEgress({ egressId: String(recDoc.egressId) });
+        const info = list[0];
+        if (!info) {
+          res.json({ ok: true, status: recDoc.status });
+          return;
+        }
+        const fileRes = info.fileResults?.[0];
+        const fileSizeBytes = fileRes ? Number(fileRes.size || 0) : Number(recDoc.fileSizeBytes || 0);
+        const durationSeconds = fileRes
+          ? Math.round(Number(fileRes.duration || 0) / 1_000_000_000)
+          : Number(recDoc.durationSeconds || 0);
+        // EgressStatus: 0=STARTING, 1=ACTIVE, 2=ENDING, 3=COMPLETE, 4=FAILED, 5=ABORTED, 6=LIMIT_REACHED
+        const statusCode = Number(info.status ?? 1);
+        const mappedStatus =
+          statusCode === 3
+            ? 'completed'
+            : statusCode === 4 || statusCode === 5
+              ? 'failed'
+              : 'recording';
+
+        await firestoreCommitWrite(
+          [
+            {
+              type: 'patch',
+              collection: 'connectRecordings',
+              docId: recordingId,
+              data: {
+                status: mappedStatus,
+                fileSizeBytes,
+                durationSeconds,
+                endedAtIso:
+                  mappedStatus === 'completed' || mappedStatus === 'failed'
+                    ? String(recDoc.endedAtIso || new Date().toISOString())
+                    : String(recDoc.endedAtIso || ''),
+              },
+              updateMask: [
+                'status',
+                'fileSizeBytes',
+                'durationSeconds',
+                'endedAtIso',
+                'updatedAt',
+              ],
+              serverTimestampFields: ['updatedAt'],
+            },
+          ],
+          caller.idToken
+        );
+
+        res.json({ ok: true, status: mappedStatus, fileSizeBytes, durationSeconds });
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : 'Unable to sync recording metadata.';
+        res.status(500).json({ error: msg });
+      }
+    }
+  );
+
+  // 7. Short-Lived Signed Recording Playback / Download URL
+  router.post(
+    '/recordings/:recordingId/playback-url',
+    requireApprovedMember,
+    async (req: AuthenticatedRequest, res) => {
+      const caller = req.caller!;
+      const recordingId = String(req.params.recordingId || '').trim();
+      const download = Boolean((req.body || {}).download);
+      if (!recordingId) {
+        res.status(400).json({ error: 'recordingId is required.' });
+        return;
+      }
+
+      const cfg = getLiveKitConfig();
+      if (!cfg.s3StorageReady) {
+        res.status(503).json({
+          error:
+            'Signed recording URLs require S3/GCS HMAC storage keys (CONNECT_RECORDING_ACCESS_KEY and CONNECT_RECORDING_SECRET_KEY) on the backend.',
+        });
+        return;
+      }
+
+      try {
+        const recDoc = await firestoreGetDoc('connectRecordings', recordingId, caller.idToken);
+        if (!recDoc) {
+          res.status(404).json({ error: 'Recording not found.' });
+          return;
+        }
+        if (recDoc.status === 'deleted') {
+          res.status(410).json({ error: 'This recording has been deleted by leadership.' });
+          return;
+        }
+        const storageKey = String(recDoc.storageKey || '');
+        if (!storageKey) {
+          res.status(404).json({ error: 'Recording media file path is not available yet.' });
+          return;
+        }
+
+        const safeFileName = `${String(recDoc.meetingTitle || 'meeting').replace(/[^a-zA-Z0-9_-]+/g, '_')}.mp4`;
+        const signedUrl = createPresignedS3GetUrl({
+          bucket: String(recDoc.storageBucket || cfg.recordingBucket),
+          key: storageKey,
+          region: cfg.recordingRegion,
+          endpoint: cfg.recordingEndpoint,
+          accessKey: cfg.recordingAccessKey,
+          secretKey: cfg.recordingSecretKey,
+          expiresInSeconds: 600,
+          responseContentDisposition: download
+            ? `attachment; filename="${safeFileName}"`
+            : undefined,
+        });
+
+        res.json({
+          url: signedUrl,
+          expiresInSeconds: 600,
+        });
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : 'Unable to generate playback URL.';
+        res.status(500).json({ error: msg });
+      }
+    }
+  );
+
+  // 8. Authorized Recording Deletion (Chairperson / Admin Only)
+  router.delete(
+    '/recordings/:recordingId',
+    requireApprovedMember,
+    async (req: AuthenticatedRequest, res) => {
+      const caller = req.caller!;
+      if (!CHAIR_ADMIN_ROLES.has(caller.role)) {
+        res.status(403).json({
+          error: 'Only the Chairperson or Portal Admin can delete meeting recordings.',
+        });
+        return;
+      }
+
+      const recordingId = String(req.params.recordingId || '').trim();
+      const deleteReason = String((req.body || {}).reason || 'Deleted by Chairperson').slice(0, 200);
+      if (!recordingId) {
+        res.status(400).json({ error: 'recordingId is required.' });
+        return;
+      }
+
+      try {
+        const recDoc = await firestoreGetDoc('connectRecordings', recordingId, caller.idToken);
+        if (!recDoc) {
+          res.status(404).json({ error: 'Recording not found.' });
+          return;
+        }
+
+        const cfg = getLiveKitConfig();
+        let storageDeleted = false;
+        if (cfg.s3StorageReady && recDoc.storageKey) {
+          storageDeleted = await deleteS3Object({
+            bucket: String(recDoc.storageBucket || cfg.recordingBucket),
+            key: String(recDoc.storageKey),
+            region: cfg.recordingRegion,
+            endpoint: cfg.recordingEndpoint,
+            accessKey: cfg.recordingAccessKey,
+            secretKey: cfg.recordingSecretKey,
+          });
+        }
+
+        const nowIso = new Date().toISOString();
+        await firestoreCommitWrite(
+          [
+            {
+              type: 'patch',
+              collection: 'connectRecordings',
+              docId: recordingId,
+              data: {
+                status: 'deleted',
+                deletedByUid: caller.uid,
+                deletedAtIso: nowIso,
+                deleteReason,
+                fileSizeBytes: 0,
+              },
+              updateMask: [
+                'status',
+                'deletedByUid',
+                'deletedAtIso',
+                'deleteReason',
+                'fileSizeBytes',
+                'updatedAt',
+              ],
+              serverTimestampFields: ['updatedAt'],
+            },
+          ],
+          caller.idToken
+        );
+
+        res.json({ ok: true, recordingId, storageDeleted });
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : 'Unable to delete recording.';
+        res.status(500).json({ error: msg });
+      }
+    }
+  );
+
+  // 9. SAVA Minutes Generation From Meeting Transcript (Secretary / Chairperson / Admin Only)
+  router.post(
+    '/sava-minutes',
+    requireApprovedMember,
+    async (req: AuthenticatedRequest, res) => {
+      const caller = req.caller!;
+      if (!OFFICER_CREATOR_ROLES.has(caller.role)) {
+        res.status(403).json({
+          error: 'Only the Secretary, Chairperson, or Admin can submit meetings for SAVA minutes.',
+        });
+        return;
+      }
+
+      const apiKey = cleanEnv(process.env.GEMINI_API_KEY) || cleanEnv(process.env.API_KEY);
+      if (!apiKey) {
+        res.status(503).json({
+          error: 'GEMINI_API_KEY is not configured on the server.',
+        });
+        return;
+      }
+
+      const body = (req.body || {}) as {
+        meetingId?: string;
+        transcriptText?: string;
+        aiConsentConfirmed?: boolean;
+      };
+      const meetingId = String(body.meetingId || '').trim();
+      const transcriptText = String(body.transcriptText || '').trim();
+      if (!meetingId || transcriptText.length < 20) {
+        res.status(400).json({
+          error: 'Meeting ID and at least 20 characters of meeting transcript text are required.',
+        });
+        return;
+      }
+
+      try {
+        const [meeting, consents, attendanceDocs] = await Promise.all([
+          firestoreGetDoc('connectMeetings', meetingId, caller.idToken),
+          firestoreQueryCollection(
+            'connectConsents',
+            [{ field: 'meetingId', op: 'EQUAL', value: meetingId }],
+            caller.idToken,
+            100
+          ),
+          firestoreQueryCollection(
+            'connectAttendance',
+            [{ field: 'meetingId', op: 'EQUAL', value: meetingId }],
+            caller.idToken,
+            100
+          ),
+        ]);
+
+        if (!meeting) {
+          res.status(404).json({ error: 'Meeting not found.' });
+          return;
+        }
+
+        const hasRecordedAiConsent = consents.some(
+          (c) => c.aiTranscriptionConsent === 'granted'
+        );
+        const declinedAi = consents.some((c) => c.aiTranscriptionConsent === 'declined');
+        if (declinedAi || (!hasRecordedAiConsent && !body.aiConsentConfirmed)) {
+          res.status(412).json({
+            error:
+              'Explicit AI/SAVA transcription consent is required before sending meeting content to SAVA.',
+          });
+          return;
+        }
+
+        const attendanceLines =
+          attendanceDocs.length > 0
+            ? attendanceDocs
+                .map(
+                  (a) =>
+                    `- ${String(a.memberName || 'Member')} (${String(a.memberCode || 'SA')}): ${Math.max(1, Math.round(Number(a.totalDurationSeconds || 0) / 60))} min`
+                )
+                .join('\n')
+            : 'No verified participant attendance logs recorded yet.';
+
+        const prompt = [
+          'You are SAVA (Success Allies Visual Assistant) assisting the Group Secretary of Success Allies Group.',
+          'CRITICAL INTEGRITY RULES:',
+          '1. NEVER invent attendance names, financial figures, contributions, loan approvals, penalties, or decisions that are NOT explicitly stated in the verified transcript or attendance list below.',
+          '2. Clearly separate CONFIRMED DECISIONS (explicitly agreed in the transcript) from SUGGESTED ACTION ITEMS / SECRETARY NOTES.',
+          '3. Output strictly valid JSON with keys: "meetingSummary" (string), "agendaItemsCovered" (string), "confirmedDecisions" (string), "suggestedActions" (string), "aobAndClosing" (string), "formattedMinutesText" (string).',
+          '',
+          `MEETING TITLE: ${String(meeting.title || '')}`,
+          `DATE: ${String(meeting.scheduledDate || '')} at ${String(meeting.startTime || '')}`,
+          `DESCRIPTION: ${String(meeting.description || 'None')}`,
+          `AGENDA:\n${String(meeting.agenda || 'None specified')}`,
+          '',
+          `VERIFIED ATTENDANCE ROSTER:\n${attendanceLines}`,
+          '',
+          `MEETING TRANSCRIPT:\n${transcriptText.slice(0, 24000)}`,
+        ].join('\n');
+
+        const ai = new GoogleGenAI({
+          apiKey,
+          httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+        });
+
+        const models = ['gemini-3.5-flash-lite', 'gemini-helium', 'gemini-4-hydrogen'] as const;
+        let rawText = '';
+        let activeModel: string = models[0];
+        let lastError: unknown = null;
+
+        for (const model of models) {
+          activeModel = model;
+          try {
+            const resp = await ai.models.generateContent({
+              model,
+              contents: [{ role: 'user', parts: [{ text: prompt }] }],
+              config: {
+                responseMimeType: 'application/json',
+                ...(model === 'gemini-4-hydrogen'
+                  ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+                  : {}),
+              },
+            });
+            if (resp.text && resp.text.trim()) {
+              rawText = resp.text.trim();
+              break;
+            }
+          } catch (err) {
+            lastError = err;
+          }
+        }
+
+        if (!rawText) {
+          throw lastError instanceof Error ? lastError : new Error('SAVA model did not respond.');
+        }
+
+        const parsed = JSON.parse(rawText) as {
+          meetingSummary?: string;
+          agendaItemsCovered?: string;
+          confirmedDecisions?: string;
+          suggestedActions?: string;
+          aobAndClosing?: string;
+          formattedMinutesText?: string;
+        };
+
+        res.json({
+          model: activeModel,
+          draft: {
+            meetingSummary: String(parsed.meetingSummary || ''),
+            agendaItemsCovered: String(parsed.agendaItemsCovered || ''),
+            confirmedDecisions: String(parsed.confirmedDecisions || ''),
+            suggestedActions: String(parsed.suggestedActions || ''),
+            aobAndClosing: String(parsed.aobAndClosing || ''),
+            formattedMinutesText: String(parsed.formattedMinutesText || rawText),
+            verifiedAttendeesCount: attendanceDocs.length,
+          },
+        });
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : 'Unable to generate SAVA meeting minutes.';
+        res.status(500).json({ error: msg });
+      }
+    }
+  );
+
+  return router;
+}

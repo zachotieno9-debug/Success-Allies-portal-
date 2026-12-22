@@ -1,0 +1,9 @@
+{
+  "appId": "ally_member",
+  "versionCode": 3,
+  "versionName": "1.1.1",
+  "apkUrl": "https://github.com/zachotieno9-debug/Success-allies-apps/releases/download/v1.1.1/AllyMember.apk",
+  "releaseNotes": "Translucent background *334# dialing so members stay on the website waiting for the Safaricom M-Pesa PIN popup, plus Monday Meet alarms.",
+  "mandatory": false,
+  "audience": "all_members"
+}

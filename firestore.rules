@@ -1,0 +1,2803 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // -------------------------------------------------------------------------
+    // Global Safety Net (Default Deny)
+    // -------------------------------------------------------------------------
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Primitive Helpers
+    // -------------------------------------------------------------------------
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function userDocPath(uid) {
+      return /databases/$(database)/documents/users/$(uid);
+    }
+
+    function hasUserDoc() {
+      return isSignedIn() && exists(userDocPath(request.auth.uid));
+    }
+
+    function callerUser() {
+      return get(userDocPath(request.auth.uid)).data;
+    }
+
+    function isAdmin() {
+      return isVerified() && hasUserDoc() && callerUser().status == 'approved' && callerUser().role == 'admin';
+    }
+
+    function isApprovedUser() {
+      return isVerified() && hasUserDoc() && callerUser().status == 'approved' &&
+        callerUser().role in ['member', 'secretary', 'treasurer', 'assistant_treasurer', 'chairperson', 'admin'];
+    }
+
+    function isChairperson() {
+      return isAdmin() ||
+        (isVerified() && hasUserDoc() && callerUser().status == 'approved' && callerUser().role == 'chairperson');
+    }
+
+    function isTreasurer() {
+      return isAdmin() ||
+        (isVerified() && hasUserDoc() && callerUser().status == 'approved' && callerUser().role in ['treasurer', 'assistant_treasurer']);
+    }
+
+    function isSecretary() {
+      return isAdmin() ||
+        (isVerified() && hasUserDoc() && callerUser().status == 'approved' && callerUser().role == 'secretary');
+    }
+
+    function isFinanceOfficer() {
+      return isTreasurer() || isChairperson() || isAdmin();
+    }
+
+    function isOfficer() {
+      return isSecretary() || isTreasurer() || isChairperson() || isAdmin();
+    }
+
+    function isValidDateString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isApprovedMemberUid(uid) {
+      return exists(userDocPath(uid)) && get(userDocPath(uid)).data.status == 'approved';
+    }
+
+    function groupSettingsPath() {
+      return /databases/$(database)/documents/groupConfig/settings;
+    }
+
+    function isConfiguredLatePenalty(amount) {
+      return (exists(groupSettingsPath()) && amount == get(groupSettingsPath()).data.latePenaltyKes) ||
+        (!exists(groupSettingsPath()) && amount == 50);
+    }
+
+    function isConfiguredAbsencePenalty(amount) {
+      return (exists(groupSettingsPath()) && amount == get(groupSettingsPath()).data.absencePenaltyKes) ||
+        (!exists(groupSettingsPath()) && amount == 100);
+    }
+
+    // -------------------------------------------------------------------------
+    // Entity Validation Blueprints
+    // -------------------------------------------------------------------------
+    function isValidUserAccount(data) {
+      return data.keys().hasAll([
+          'uid', 'displayName', 'role', 'status', 'memberCode', 'joinedDate', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid', 'displayName', 'mpesaName', 'role', 'status', 'memberCode', 'joinedDate', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.uid) &&
+        data.displayName is string && data.displayName.size() >= 2 && data.displayName.size() <= 80 &&
+        (!('mpesaName' in data) || (data.mpesaName is string && data.mpesaName.size() <= 80)) &&
+        data.role in ['pending', 'member', 'secretary', 'treasurer', 'assistant_treasurer', 'chairperson', 'admin'] &&
+        data.status in ['pending', 'approved', 'rejected', 'suspended'] &&
+        data.memberCode is string && data.memberCode.size() >= 1 && data.memberCode.size() <= 24 &&
+        data.joinedDate is string && data.joinedDate.size() <= 20 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidUserPrivateProfile(data) {
+      return data.keys().hasAll(['uid', 'email', 'phone', 'nextOfKin', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'phone', 'nextOfKin', 'mpesaName', 'updatedAt']) &&
+        isValidId(data.uid) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 160 &&
+        data.phone is string && data.phone.size() <= 32 &&
+        data.nextOfKin is string && data.nextOfKin.size() <= 120 &&
+        (!('mpesaName' in data) || (data.mpesaName is string && data.mpesaName.size() <= 80)) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidDirectoryMember(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'role', 'status', 'memberCode', 'joinedDate', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'displayName', 'mpesaName', 'aliases', 'role', 'status', 'memberCode', 'joinedDate', 'updatedAt']) &&
+        isValidId(data.uid) &&
+        data.displayName is string && data.displayName.size() >= 2 && data.displayName.size() <= 80 &&
+        (!('mpesaName' in data) || (data.mpesaName is string && data.mpesaName.size() <= 80)) &&
+        (!('aliases' in data) || (data.aliases is list && data.aliases.size() <= 15 &&
+          (data.aliases.size() == 0 || (data.aliases[0] is string && data.aliases[0].size() <= 80)))) &&
+        data.role in ['member', 'secretary', 'treasurer', 'assistant_treasurer', 'chairperson', 'admin'] &&
+        data.status in ['approved', 'suspended'] &&
+        data.memberCode is string && data.memberCode.size() >= 1 && data.memberCode.size() <= 24 &&
+        data.joinedDate is string && data.joinedDate.size() <= 20 &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidGroupConfig(data) {
+      return data.keys().hasAll([
+          'weeklyContributionKes', 'growthPercentage', 'savingsPercentage',
+          'loanEligibilityMonths', 'absencePenaltyKes', 'latePenaltyKes',
+          'meetingDay', 'meetingTime', 'mshwariNote', 'loanInterestConfigured',
+          'loanInterestRatePercent', 'loanInterestPolicyNote', 'groupStartDate',
+          'updatedByUid', 'updatedByName', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'weeklyContributionKes', 'growthPercentage', 'savingsPercentage',
+          'loanEligibilityMonths', 'absencePenaltyKes', 'latePenaltyKes',
+          'meetingDay', 'meetingTime', 'mshwariNote', 'loanInterestConfigured',
+          'loanInterestRatePercent', 'loanInterestPolicyNote', 'groupStartDate',
+          'provisionalLoanSavingsMultiplier', 'formallyApprovedLoanCeilingKes',
+          'loanCalculationMethod', 'mondayMeetLink', 'updatedByUid', 'updatedByName', 'updatedAt'
+        ]) &&
+        data.weeklyContributionKes is number && data.weeklyContributionKes > 0 &&
+        data.growthPercentage is number && data.growthPercentage >= 0 && data.growthPercentage <= 100 &&
+        data.savingsPercentage is number && data.savingsPercentage >= 0 && data.savingsPercentage <= 100 &&
+        (data.growthPercentage + data.savingsPercentage) == 100 &&
+        data.loanEligibilityMonths is number && data.loanEligibilityMonths >= 0 &&
+        data.absencePenaltyKes is number && data.absencePenaltyKes >= 0 &&
+        data.latePenaltyKes is number && data.latePenaltyKes >= 0 &&
+        data.meetingDay is string && data.meetingDay.size() >= 3 && data.meetingDay.size() <= 24 &&
+        data.meetingTime is string && data.meetingTime.size() >= 1 && data.meetingTime.size() <= 24 &&
+        data.mshwariNote is string && data.mshwariNote.size() <= 300 &&
+        data.loanInterestConfigured is bool &&
+        data.loanInterestRatePercent is number && data.loanInterestRatePercent >= 0 && data.loanInterestRatePercent <= 100 &&
+        data.loanInterestPolicyNote is string && data.loanInterestPolicyNote.size() <= 300 &&
+        data.groupStartDate is string && data.groupStartDate.size() <= 20 &&
+        (!('provisionalLoanSavingsMultiplier' in data) || (data.provisionalLoanSavingsMultiplier is number && data.provisionalLoanSavingsMultiplier >= 0 && data.provisionalLoanSavingsMultiplier <= 10)) &&
+        (!('formallyApprovedLoanCeilingKes' in data) || (data.formallyApprovedLoanCeilingKes is number && data.formallyApprovedLoanCeilingKes >= 0)) &&
+        (!('loanCalculationMethod' in data) || (data.loanCalculationMethod is string && data.loanCalculationMethod.size() <= 120)) &&
+        (!('mondayMeetLink' in data) || (data.mondayMeetLink is string && data.mondayMeetLink.size() <= 200)) &&
+        isValidId(data.updatedByUid) &&
+        data.updatedByName is string && data.updatedByName.size() >= 2 && data.updatedByName.size() <= 80 &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidMeetingRecord(data) {
+      return data.keys().hasAll([
+          'meetingNumber', 'title', 'date', 'time', 'venue', 'status',
+          'chairpersonName', 'secretaryName', 'openingPrayerBy', 'closingPrayerBy',
+          'agenda', 'attendeesCount', 'apologiesNote', 'createdByUid', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'meetingNumber', 'title', 'date', 'time', 'venue', 'status',
+          'chairpersonName', 'secretaryName', 'openingPrayerBy', 'closingPrayerBy',
+          'agenda', 'attendeesCount', 'apologiesNote', 'meetLink', 'createdByUid', 'createdAt', 'updatedAt'
+        ]) &&
+        data.meetingNumber is string && data.meetingNumber.size() >= 1 && data.meetingNumber.size() <= 24 &&
+        data.title is string && data.title.size() >= 3 && data.title.size() <= 140 &&
+        isValidDateString(data.date, 4, 20) &&
+        data.time is string && data.time.size() >= 1 && data.time.size() <= 24 &&
+        data.venue is string && data.venue.size() >= 1 && data.venue.size() <= 140 &&
+        data.status in ['scheduled', 'completed', 'archived'] &&
+        data.chairpersonName is string && data.chairpersonName.size() <= 80 &&
+        data.secretaryName is string && data.secretaryName.size() <= 80 &&
+        data.openingPrayerBy is string && data.openingPrayerBy.size() <= 80 &&
+        data.closingPrayerBy is string && data.closingPrayerBy.size() <= 80 &&
+        data.agenda is string && data.agenda.size() <= 2000 &&
+        data.attendeesCount is number && data.attendeesCount >= 0 && data.attendeesCount <= 100 &&
+        data.apologiesNote is string && data.apologiesNote.size() <= 500 &&
+        (!('meetLink' in data) || (data.meetLink is string && data.meetLink.size() <= 200)) &&
+        isValidId(data.createdByUid) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidMinutesRecord(data) {
+      return data.keys().hasAll([
+          'meetingId', 'meetingNumber', 'meetingTitle', 'meetingDate', 'meetingTime',
+          'venue', 'attendeesList', 'apologiesList', 'openingPrayerBy', 'agendaItems',
+          'discussionNotes', 'resolutions', 'aob', 'closingNote', 'closingPrayerBy',
+          'formattedDocument', 'status', 'rejectionReason', 'authoredByUid', 'authoredByName',
+          'approvedByUid', 'approvedByName', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'meetingId', 'meetingNumber', 'meetingTitle', 'meetingDate', 'meetingTime',
+          'venue', 'attendeesList', 'apologiesList', 'openingPrayerBy', 'agendaItems',
+          'discussionNotes', 'resolutions', 'aob', 'closingNote', 'closingPrayerBy',
+          'formattedDocument', 'status', 'rejectionReason', 'authoredByUid', 'authoredByName',
+          'approvedByUid', 'approvedByName', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.meetingId) &&
+        data.meetingNumber is string && data.meetingNumber.size() >= 1 && data.meetingNumber.size() <= 24 &&
+        data.meetingTitle is string && data.meetingTitle.size() >= 3 && data.meetingTitle.size() <= 140 &&
+        isValidDateString(data.meetingDate, 4, 20) &&
+        data.meetingTime is string && data.meetingTime.size() >= 1 && data.meetingTime.size() <= 24 &&
+        data.venue is string && data.venue.size() >= 1 && data.venue.size() <= 140 &&
+        data.attendeesList is string && data.attendeesList.size() <= 600 &&
+        data.apologiesList is string && data.apologiesList.size() <= 400 &&
+        data.openingPrayerBy is string && data.openingPrayerBy.size() <= 80 &&
+        data.agendaItems is string && data.agendaItems.size() <= 2000 &&
+        data.discussionNotes is string && data.discussionNotes.size() <= 4000 &&
+        data.resolutions is string && data.resolutions.size() <= 2000 &&
+        data.aob is string && data.aob.size() <= 1500 &&
+        data.closingNote is string && data.closingNote.size() <= 500 &&
+        data.closingPrayerBy is string && data.closingPrayerBy.size() <= 80 &&
+        data.formattedDocument is string && data.formattedDocument.size() <= 8000 &&
+        data.status in ['draft', 'submitted', 'approved', 'rejected', 'archived'] &&
+        data.rejectionReason is string && data.rejectionReason.size() <= 500 &&
+        isValidId(data.authoredByUid) &&
+        data.authoredByName is string && data.authoredByName.size() >= 2 && data.authoredByName.size() <= 80 &&
+        data.approvedByUid is string && data.approvedByUid.size() <= 128 &&
+        data.approvedByName is string && data.approvedByName.size() <= 80 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidContributionRecord(data) {
+      return data.keys().hasAll([
+          'memberUid', 'memberName', 'weekDate', 'totalAmountKes',
+          'growthAllocationKes', 'savingsAllocationKes', 'storageAccountLabel',
+          'referenceCode', 'receiptNumber', 'status', 'reversalOfId',
+          'recordedByUid', 'recordedByName', 'notes', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'memberUid', 'memberName', 'weekDate', 'totalAmountKes',
+          'growthAllocationKes', 'savingsAllocationKes', 'storageAccountLabel',
+          'referenceCode', 'receiptNumber', 'status', 'reversalOfId',
+          'recordedByUid', 'recordedByName', 'notes', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.memberUid) &&
+        data.memberName is string && data.memberName.size() >= 2 && data.memberName.size() <= 80 &&
+        isValidDateString(data.weekDate, 4, 20) &&
+        data.totalAmountKes is number && data.totalAmountKes > 0 &&
+        data.growthAllocationKes is number && data.growthAllocationKes >= 0 &&
+        data.savingsAllocationKes is number && data.savingsAllocationKes >= 0 &&
+        (data.growthAllocationKes + data.savingsAllocationKes) == data.totalAmountKes &&
+        data.storageAccountLabel is string && data.storageAccountLabel.size() >= 2 && data.storageAccountLabel.size() <= 80 &&
+        data.referenceCode is string && data.referenceCode.size() >= 1 && data.referenceCode.size() <= 64 &&
+        data.receiptNumber is string && data.receiptNumber.size() >= 1 && data.receiptNumber.size() <= 40 &&
+        data.status in ['posted', 'reversed'] &&
+        data.reversalOfId is string && data.reversalOfId.size() <= 128 &&
+        isValidId(data.recordedByUid) &&
+        data.recordedByName is string && data.recordedByName.size() >= 2 && data.recordedByName.size() <= 80 &&
+        data.notes is string && data.notes.size() <= 300 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidLedgerTransaction(data) {
+      return data.keys().hasAll([
+          'memberUid', 'memberName', 'transactionDate', 'type', 'direction',
+          'fundCategory', 'amountKes', 'referenceNumber', 'receiptNumber',
+          'description', 'manualEntryNotice', 'status', 'reversalOfId',
+          'actorUid', 'actorName', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'memberUid', 'memberName', 'transactionDate', 'type', 'direction',
+          'fundCategory', 'amountKes', 'referenceNumber', 'receiptNumber',
+          'description', 'manualEntryNotice', 'status', 'reversalOfId',
+          'actorUid', 'actorName', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.memberUid) &&
+        data.memberName is string && data.memberName.size() >= 2 && data.memberName.size() <= 80 &&
+        isValidDateString(data.transactionDate, 4, 20) &&
+        data.type in [
+          'contribution_savings', 'contribution_growth', 'mshwari_deposit',
+          'withdrawal', 'group_expense', 'loan_disbursement',
+          'loan_repayment', 'loan_interest', 'fine', 'penalty_absence',
+          'penalty_late', 'reversal', 'adjustment'
+        ] &&
+        data.direction in ['credit', 'debit'] &&
+        data.fundCategory in [
+          'individual_savings', 'group_growth', 'mshwari_holding',
+          'loan_receivable', 'penalty_income', 'interest_income', 'expense'
+        ] &&
+        data.amountKes is number && data.amountKes > 0 &&
+        data.referenceNumber is string && data.referenceNumber.size() >= 1 && data.referenceNumber.size() <= 64 &&
+        data.receiptNumber is string && data.receiptNumber.size() <= 40 &&
+        data.description is string && data.description.size() >= 2 && data.description.size() <= 300 &&
+        data.manualEntryNotice is string && data.manualEntryNotice.size() <= 160 &&
+        data.status in ['posted', 'reversed'] &&
+        data.reversalOfId is string && data.reversalOfId.size() <= 128 &&
+        isValidId(data.actorUid) &&
+        data.actorName is string && data.actorName.size() >= 2 && data.actorName.size() <= 80 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidDigitalReceipt(data) {
+      return data.keys().hasAll([
+          'receiptNumber', 'transactionId', 'memberUid', 'memberName', 'category',
+          'amountKes', 'growthSplitKes', 'savingsSplitKes', 'storageAccountLabel',
+          'manualEntryNotice', 'issuedByUid', 'issuedByName', 'receiptDate',
+          'status', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'receiptNumber', 'transactionId', 'memberUid', 'memberName', 'category',
+          'amountKes', 'growthSplitKes', 'savingsSplitKes', 'storageAccountLabel',
+          'manualEntryNotice', 'issuedByUid', 'issuedByName', 'receiptDate',
+          'status', 'createdAt', 'updatedAt'
+        ]) &&
+        data.receiptNumber is string && data.receiptNumber.size() >= 3 && data.receiptNumber.size() <= 40 &&
+        isValidId(data.transactionId) &&
+        isValidId(data.memberUid) &&
+        data.memberName is string && data.memberName.size() >= 2 && data.memberName.size() <= 80 &&
+        data.category is string && data.category.size() >= 2 && data.category.size() <= 60 &&
+        data.amountKes is number && data.amountKes > 0 &&
+        data.growthSplitKes is number && data.growthSplitKes >= 0 &&
+        data.savingsSplitKes is number && data.savingsSplitKes >= 0 &&
+        data.storageAccountLabel is string && data.storageAccountLabel.size() <= 80 &&
+        data.manualEntryNotice is string && data.manualEntryNotice.size() <= 160 &&
+        isValidId(data.issuedByUid) &&
+        data.issuedByName is string && data.issuedByName.size() >= 2 && data.issuedByName.size() <= 80 &&
+        isValidDateString(data.receiptDate, 4, 20) &&
+        data.status in ['valid', 'voided'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidLoanOptionalStrings(data) {
+      return (!('repaymentSourceCategory' in data) || (data.repaymentSourceCategory is string && data.repaymentSourceCategory.size() <= 60)) &&
+        (!('repaymentFrequency' in data) || data.repaymentFrequency in ['weekly', 'biweekly', 'monthly']) &&
+        (!('calculationMethod' in data) || (data.calculationMethod is string && data.calculationMethod.size() <= 120)) &&
+        (!('affordabilityFlag' in data) || data.affordabilityFlag in ['affordable', 'tight', 'unaffordable_review_required']) &&
+        (!('savaRatingSummary' in data) || (data.savaRatingSummary is string && data.savaRatingSummary.size() <= 300)) &&
+        (!('treasurerRecommendation' in data) || data.treasurerRecommendation in ['', 'recommend_approve', 'clarification_requested', 'recommend_reject']) &&
+        (!('treasurerNote' in data) || (data.treasurerNote is string && data.treasurerNote.size() <= 400)) &&
+        (!('treasurerReviewedByUid' in data) || (data.treasurerReviewedByUid is string && data.treasurerReviewedByUid.size() <= 128)) &&
+        (!('treasurerReviewedByName' in data) || (data.treasurerReviewedByName is string && data.treasurerReviewedByName.size() <= 80)) &&
+        (!('treasurerReviewedAtIso' in data) || (data.treasurerReviewedAtIso is string && data.treasurerReviewedAtIso.size() <= 32)) &&
+        (!('chairNote' in data) || (data.chairNote is string && data.chairNote.size() <= 400)) &&
+        (!('disbursedDate' in data) || (data.disbursedDate is string && data.disbursedDate.size() <= 20)) &&
+        (!('disbursementRef' in data) || (data.disbursementRef is string && data.disbursementRef.size() <= 64)) &&
+        (!('disbursementReceiptNumber' in data) || (data.disbursementReceiptNumber is string && data.disbursementReceiptNumber.size() <= 40)) &&
+        (!('disbursedByUid' in data) || (data.disbursedByUid is string && data.disbursedByUid.size() <= 128)) &&
+        (!('disbursedByName' in data) || (data.disbursedByName is string && data.disbursedByName.size() <= 80)) &&
+        (!('nextDueDate' in data) || (data.nextDueDate is string && data.nextDueDate.size() <= 20)) &&
+        (!('followUpDecision' in data) || (data.followUpDecision is string && data.followUpDecision.size() <= 300)) &&
+        (!('followUpUpdatedByName' in data) || (data.followUpUpdatedByName is string && data.followUpUpdatedByName.size() <= 80)) &&
+        (!('recoveryStatus' in data) || data.recoveryStatus in ['', 'none', 'requested_by_treasurer', 'requested_by_chairperson', 'executed']) &&
+        (!('recoveryRequestedByUid' in data) || (data.recoveryRequestedByUid is string && data.recoveryRequestedByUid.size() <= 128)) &&
+        (!('recoveryRequestedByName' in data) || (data.recoveryRequestedByName is string && data.recoveryRequestedByName.size() <= 80)) &&
+        (!('recoveryApprovedByUid' in data) || (data.recoveryApprovedByUid is string && data.recoveryApprovedByUid.size() <= 128)) &&
+        (!('recoveryApprovedByName' in data) || (data.recoveryApprovedByName is string && data.recoveryApprovedByName.size() <= 80)) &&
+        (!('recoveryNote' in data) || (data.recoveryNote is string && data.recoveryNote.size() <= 300)) &&
+        (!('clearanceCertificateId' in data) || (data.clearanceCertificateId is string && data.clearanceCertificateId.size() <= 128)) &&
+        (!('clearanceDate' in data) || (data.clearanceDate is string && data.clearanceDate.size() <= 20));
+    }
+
+    function isValidLoanOptionalNumbers(data) {
+      return (!('declaredMonthlyCapacityKes' in data) || (data.declaredMonthlyCapacityKes is number && data.declaredMonthlyCapacityKes >= 0)) &&
+        (!('proposedInstallmentKes' in data) || (data.proposedInstallmentKes is number && data.proposedInstallmentKes >= 0)) &&
+        (!('proposedDurationMonths' in data) || (data.proposedDurationMonths is number && data.proposedDurationMonths >= 1 && data.proposedDurationMonths <= 60)) &&
+        (!('savaRatingScore' in data) || (data.savaRatingScore is number && data.savaRatingScore >= 0 && data.savaRatingScore <= 100)) &&
+        (!('recommendedCeilingKes' in data) || (data.recommendedCeilingKes is number && data.recommendedCeilingKes >= 0)) &&
+        (!('disbursedAmountKes' in data) || (data.disbursedAmountKes is number && data.disbursedAmountKes >= 0)) &&
+        (!('nextInstallmentKes' in data) || (data.nextInstallmentKes is number && data.nextInstallmentKes >= 0)) &&
+        (!('recoveryAmountKes' in data) || (data.recoveryAmountKes is number && data.recoveryAmountKes >= 0));
+    }
+
+    function isValidLoanRecord(data) {
+      return data.keys().hasAll([
+          'memberUid', 'memberName', 'principalKes', 'interestRatePercent',
+          'purpose', 'eligibilityNote', 'status', 'reviewedByUid',
+          'reviewedByName', 'dueDate', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'memberUid', 'memberName', 'principalKes', 'interestRatePercent',
+          'purpose', 'eligibilityNote', 'status', 'reviewedByUid',
+          'reviewedByName', 'dueDate', 'createdAt', 'updatedAt',
+          'repaymentSourceCategory', 'declaredMonthlyCapacityKes', 'repaymentFrequency',
+          'proposedInstallmentKes', 'proposedDurationMonths', 'calculationMethod',
+          'affordabilityFlag', 'savaRatingScore', 'savaRatingSummary', 'recommendedCeilingKes',
+          'treasurerRecommendation', 'treasurerNote', 'treasurerReviewedByUid',
+          'treasurerReviewedByName', 'treasurerReviewedAtIso', 'chairNote',
+          'disbursedDate', 'disbursedAmountKes', 'disbursementRef', 'disbursementReceiptNumber',
+          'disbursedByUid', 'disbursedByName', 'nextDueDate', 'nextInstallmentKes',
+          'followUpDecision', 'followUpUpdatedByName', 'recoveryStatus', 'recoveryAmountKes',
+          'recoveryRequestedByUid', 'recoveryRequestedByName', 'recoveryApprovedByUid',
+          'recoveryApprovedByName', 'recoveryNote', 'clearanceCertificateId', 'clearanceDate'
+        ]) &&
+        isValidId(data.memberUid) &&
+        data.memberName is string && data.memberName.size() >= 2 && data.memberName.size() <= 80 &&
+        data.principalKes is number && data.principalKes > 0 &&
+        data.interestRatePercent is number && data.interestRatePercent >= 0 && data.interestRatePercent <= 100 &&
+        data.purpose is string && data.purpose.size() >= 3 && data.purpose.size() <= 300 &&
+        data.eligibilityNote is string && data.eligibilityNote.size() <= 240 &&
+        data.status in [
+          'pending_review', 'pending_treasurer_review', 'clarification_requested',
+          'pending_chairperson_review', 'approved', 'disbursed', 'overdue',
+          'repaid', 'repaid_clearance_pending', 'cleared', 'rejected'
+        ] &&
+        data.reviewedByUid is string && data.reviewedByUid.size() <= 128 &&
+        data.reviewedByName is string && data.reviewedByName.size() <= 80 &&
+        data.dueDate is string && data.dueDate.size() <= 20 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        isValidLoanOptionalStrings(data) &&
+        isValidLoanOptionalNumbers(data);
+    }
+
+    function isValidRepaymentRecord(data) {
+      return data.keys().hasAll([
+          'loanId', 'memberUid', 'memberName', 'amountKes', 'principalPortionKes',
+          'interestPortionKes', 'receiptNumber', 'repaymentDate', 'recordedByUid',
+          'recordedByName', 'notes', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'loanId', 'memberUid', 'memberName', 'amountKes', 'principalPortionKes',
+          'interestPortionKes', 'receiptNumber', 'repaymentDate', 'recordedByUid',
+          'recordedByName', 'notes', 'createdAt'
+        ]) &&
+        isValidId(data.loanId) &&
+        isValidId(data.memberUid) &&
+        data.memberName is string && data.memberName.size() >= 2 && data.memberName.size() <= 80 &&
+        data.amountKes is number && data.amountKes > 0 &&
+        data.principalPortionKes is number && data.principalPortionKes >= 0 &&
+        data.interestPortionKes is number && data.interestPortionKes >= 0 &&
+        (data.principalPortionKes + data.interestPortionKes) == data.amountKes &&
+        data.receiptNumber is string && data.receiptNumber.size() >= 1 && data.receiptNumber.size() <= 40 &&
+        isValidDateString(data.repaymentDate, 4, 20) &&
+        isValidId(data.recordedByUid) &&
+        data.recordedByName is string && data.recordedByName.size() >= 2 && data.recordedByName.size() <= 80 &&
+        data.notes is string && data.notes.size() <= 300 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidAnnouncementRecord(data) {
+      return data.keys().hasAll([
+          'title', 'body', 'category', 'pinned', 'authorUid',
+          'authorName', 'authorRole', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'title', 'body', 'category', 'pinned', 'authorUid',
+          'authorName', 'authorRole', 'intendedAudience', 'recipientUids',
+          'publishedAtIso', 'publishedAtEatLabel', 'status',
+          'archivedAtIso', 'archivedByUid', 'createdAt', 'updatedAt'
+        ]) &&
+        data.title is string && data.title.size() >= 3 && data.title.size() <= 140 &&
+        data.body is string && data.body.size() >= 3 && data.body.size() <= 2000 &&
+        data.category in ['general', 'finance', 'meeting', 'policy'] &&
+        data.pinned is bool &&
+        isValidId(data.authorUid) &&
+        data.authorName is string && data.authorName.size() >= 2 && data.authorName.size() <= 80 &&
+        data.authorRole is string && data.authorRole.size() >= 2 && data.authorRole.size() <= 32 &&
+        (!('intendedAudience' in data) || data.intendedAudience in ['all_approved', 'members_only', 'officers_only']) &&
+        (!('recipientUids' in data) || (data.recipientUids is list && data.recipientUids.size() <= 150)) &&
+        (!('publishedAtIso' in data) || (data.publishedAtIso is string && data.publishedAtIso.size() <= 40)) &&
+        (!('publishedAtEatLabel' in data) || (data.publishedAtEatLabel is string && data.publishedAtEatLabel.size() <= 64)) &&
+        (!('status' in data) || data.status in ['active', 'archived']) &&
+        (!('archivedAtIso' in data) || (data.archivedAtIso is string && data.archivedAtIso.size() <= 40)) &&
+        (!('archivedByUid' in data) || (data.archivedByUid is string && data.archivedByUid.size() <= 128)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidNoticeReceipt(data) {
+      return data.keys().hasAll(['noticeId', 'uid', 'readerName', 'acknowledgedAtIso', 'acknowledgedAt']) &&
+        data.keys().hasOnly(['noticeId', 'uid', 'readerName', 'acknowledgedAtIso', 'acknowledgedAt']) &&
+        isValidId(data.noticeId) &&
+        isValidId(data.uid) &&
+        data.readerName is string && data.readerName.size() >= 2 && data.readerName.size() <= 80 &&
+        data.acknowledgedAtIso is string && data.acknowledgedAtIso.size() >= 4 && data.acknowledgedAtIso.size() <= 40 &&
+        data.acknowledgedAt is timestamp;
+    }
+
+    function isValidMembershipApplication(data) {
+      return data.keys().hasAll([
+          'fullName', 'phone', 'email', 'reason', 'referrerName', 'referrerPhone',
+          'occupationOrStatus', 'monthlySavingsCommitmentKes',
+          'acceptedRules', 'confirmedTruthfulness', 'acceptedPrivacyDraft', 'acknowledgedLoanTenureRule',
+          'status', 'referrerVerificationStatus', 'interviewStatus',
+          'interviewNotes', 'decisionReason', 'reviewedByUid', 'reviewedByName', 'reviewedAtIso',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'fullName', 'phone', 'email', 'reason', 'referrerName', 'referrerPhone',
+          'occupationOrStatus', 'monthlySavingsCommitmentKes',
+          'acceptedRules', 'confirmedTruthfulness', 'acceptedPrivacyDraft', 'acknowledgedLoanTenureRule',
+          'status', 'referrerVerificationStatus', 'interviewStatus',
+          'interviewNotes', 'decisionReason', 'reviewedByUid', 'reviewedByName', 'reviewedAtIso',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 80 &&
+        data.phone is string && data.phone.size() >= 7 && data.phone.size() <= 32 &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 160 &&
+        data.reason is string && data.reason.size() >= 10 && data.reason.size() <= 600 &&
+        data.referrerName is string && data.referrerName.size() >= 2 && data.referrerName.size() <= 80 &&
+        data.referrerPhone is string && data.referrerPhone.size() <= 32 &&
+        data.occupationOrStatus is string && data.occupationOrStatus.size() <= 100 &&
+        data.monthlySavingsCommitmentKes is number && data.monthlySavingsCommitmentKes >= 0 && data.monthlySavingsCommitmentKes <= 1000000 &&
+        data.acceptedRules is bool &&
+        data.confirmedTruthfulness is bool &&
+        data.acceptedPrivacyDraft is bool &&
+        data.acknowledgedLoanTenureRule is bool &&
+        data.status in ['pending_review', 'clarification_requested', 'approved_for_onboarding', 'rejected'] &&
+        data.referrerVerificationStatus in ['pending', 'verified', 'unconfirmed'] &&
+        data.interviewStatus in ['not_scheduled', 'scheduled', 'completed'] &&
+        data.interviewNotes is string && data.interviewNotes.size() <= 500 &&
+        data.decisionReason is string && data.decisionReason.size() <= 400 &&
+        data.reviewedByUid is string && data.reviewedByUid.size() <= 128 &&
+        data.reviewedByName is string && data.reviewedByName.size() <= 80 &&
+        data.reviewedAtIso is string && data.reviewedAtIso.size() <= 40 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAuditLogRecord(data) {
+      return data.keys().hasAll([
+          'action', 'entityType', 'entityId', 'summary',
+          'actorUid', 'actorName', 'actorRole', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'action', 'entityType', 'entityId', 'summary',
+          'actorUid', 'actorName', 'actorRole', 'createdAt'
+        ]) &&
+        data.action is string && data.action.size() >= 2 && data.action.size() <= 80 &&
+        data.entityType is string && data.entityType.size() >= 2 && data.entityType.size() <= 40 &&
+        data.entityId is string && data.entityId.size() >= 1 && data.entityId.size() <= 128 &&
+        data.summary is string && data.summary.size() >= 3 && data.summary.size() <= 400 &&
+        isValidId(data.actorUid) &&
+        data.actorName is string && data.actorName.size() >= 2 && data.actorName.size() <= 80 &&
+        data.actorRole is string && data.actorRole.size() >= 2 && data.actorRole.size() <= 32 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidAttendanceCheckIn(data) {
+      return data.keys().hasAll([
+          'weekDate', 'memberUid', 'memberName', 'status',
+          'penaltyKes', 'proposedPenaltyKes', 'penaltyTxId',
+          'chairDecision', 'reviewedByUid', 'reviewedByName', 'reviewNote',
+          'recordedByUid', 'notes', 'checkedInAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'weekDate', 'memberUid', 'memberName', 'status',
+          'penaltyKes', 'proposedPenaltyKes', 'penaltyTxId',
+          'chairDecision', 'reviewedByUid', 'reviewedByName', 'reviewNote',
+          'recordedByUid', 'notes',
+          'finePaid', 'paid', 'fineStatus', 'paidReceiptNumber', 'paidReferenceCode', 'paidAt',
+          'checkedInAt', 'updatedAt'
+        ]) &&
+        isValidDateString(data.weekDate, 4, 20) &&
+        data.weekDate.matches('^20[0-9]{2}-[0-9]{2}-[0-9]{2}$') &&
+        isValidId(data.memberUid) &&
+        data.memberName is string && data.memberName.size() >= 2 && data.memberName.size() <= 80 &&
+        data.status in ['present', 'late', 'absent_cutoff', 'absent_apology'] &&
+        data.penaltyKes is number && data.penaltyKes >= 0 &&
+        data.proposedPenaltyKes is number && data.proposedPenaltyKes >= 0 &&
+        data.penaltyTxId is string && data.penaltyTxId.size() <= 128 &&
+        data.chairDecision in ['pending', 'confirmed_present', 'penalty_accepted', 'waived'] &&
+        data.reviewedByUid is string && data.reviewedByUid.size() <= 128 &&
+        data.reviewedByName is string && data.reviewedByName.size() <= 80 &&
+        data.reviewNote is string && data.reviewNote.size() <= 200 &&
+        isValidId(data.recordedByUid) &&
+        data.notes is string && data.notes.size() <= 200 &&
+        (!('finePaid' in data) || data.finePaid is bool) &&
+        (!('paid' in data) || data.paid is bool) &&
+        (!('fineStatus' in data) || data.fineStatus in ['unpaid', 'paid', 'waived']) &&
+        (!('paidReceiptNumber' in data) || (data.paidReceiptNumber is string && data.paidReceiptNumber.size() <= 40)) &&
+        (!('paidReferenceCode' in data) || (data.paidReferenceCode is string && data.paidReferenceCode.size() <= 64)) &&
+        (!('paidAt' in data) || data.paidAt == null || data.paidAt is timestamp || (data.paidAt is string && data.paidAt.size() <= 40)) &&
+        data.checkedInAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidKbDocument(data) {
+      return data.keys().hasAll([
+          'title', 'category', 'approvalStatus', 'dateApproved', 'version',
+          'visibility', 'sourceType', 'fileName', 'summary', 'rawText',
+          'chunkCount', 'createdByUid', 'createdByName', 'approvedByUid',
+          'approvedByName', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'title', 'category', 'approvalStatus', 'dateApproved', 'version',
+          'visibility', 'sourceType', 'fileName', 'summary', 'rawText',
+          'chunkCount', 'createdByUid', 'createdByName', 'approvedByUid',
+          'approvedByName', 'createdAt', 'updatedAt'
+        ]) &&
+        data.title is string && data.title.size() >= 3 && data.title.size() <= 140 &&
+        data.category in ['general', 'governance', 'contributions', 'loans', 'meetings', 'portal_guide', 'faq'] &&
+        data.approvalStatus in ['draft', 'approved', 'archived'] &&
+        data.dateApproved is string && data.dateApproved.size() <= 20 &&
+        data.version is number && data.version >= 1 && data.version <= 1000 &&
+        data.visibility in ['public', 'member_approved', 'restricted'] &&
+        data.sourceType in ['text', 'pdf'] &&
+        data.fileName is string && data.fileName.size() <= 160 &&
+        data.summary is string && data.summary.size() <= 400 &&
+        data.rawText is string && data.rawText.size() >= 10 && data.rawText.size() <= 24000 &&
+        data.chunkCount is number && data.chunkCount >= 1 && data.chunkCount <= 50 &&
+        isValidId(data.createdByUid) &&
+        data.createdByName is string && data.createdByName.size() >= 2 && data.createdByName.size() <= 80 &&
+        data.approvedByUid is string && data.approvedByUid.size() <= 128 &&
+        data.approvedByName is string && data.approvedByName.size() <= 80 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidKbChunk(data) {
+      return data.keys().hasAll([
+          'docId', 'docTitle', 'sectionTitle', 'category', 'visibility',
+          'approvalStatus', 'version', 'chunkIndex', 'content', 'keywords', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'docId', 'docTitle', 'sectionTitle', 'category', 'visibility',
+          'approvalStatus', 'version', 'chunkIndex', 'content', 'keywords', 'updatedAt'
+        ]) &&
+        isValidId(data.docId) &&
+        data.docTitle is string && data.docTitle.size() >= 3 && data.docTitle.size() <= 140 &&
+        data.sectionTitle is string && data.sectionTitle.size() >= 1 && data.sectionTitle.size() <= 140 &&
+        data.category in ['general', 'governance', 'contributions', 'loans', 'meetings', 'portal_guide', 'faq'] &&
+        data.visibility in ['public', 'member_approved', 'restricted'] &&
+        data.approvalStatus in ['draft', 'approved', 'archived'] &&
+        data.version is number && data.version >= 1 && data.version <= 1000 &&
+        data.chunkIndex is number && data.chunkIndex >= 0 && data.chunkIndex <= 50 &&
+        data.content is string && data.content.size() >= 5 && data.content.size() <= 1500 &&
+        data.keywords is string && data.keywords.size() <= 500 &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSavaFeedback(data) {
+      return data.keys().hasAll([
+          'rating', 'questionSummary', 'responseExcerpt', 'citedDocs',
+          'routedContact', 'callerRole', 'callerUid', 'resolvedByOfficial', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'rating', 'questionSummary', 'responseExcerpt', 'citedDocs',
+          'routedContact', 'callerRole', 'callerUid', 'resolvedByOfficial', 'createdAt'
+        ]) &&
+        data.rating in ['helpful', 'not_helpful'] &&
+        data.questionSummary is string && data.questionSummary.size() >= 1 && data.questionSummary.size() <= 300 &&
+        data.responseExcerpt is string && data.responseExcerpt.size() >= 1 && data.responseExcerpt.size() <= 400 &&
+        data.citedDocs is string && data.citedDocs.size() <= 300 &&
+        data.routedContact is string && data.routedContact.size() <= 80 &&
+        data.callerRole is string && data.callerRole.size() >= 2 && data.callerRole.size() <= 32 &&
+        data.callerUid is string && data.callerUid.size() >= 1 && data.callerUid.size() <= 128 &&
+        data.resolvedByOfficial is bool &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidOfficialContacts(data) {
+      return data.keys().hasAll([
+          'chairpersonName', 'chairpersonPhone', 'secretaryName', 'secretaryPhone',
+          'treasurerName', 'treasurerPhone', 'treasurerWhatsappEnabled',
+          'technicalEmail', 'note', 'updatedByUid', 'updatedByName', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'chairpersonName', 'chairpersonPhone', 'secretaryName', 'secretaryPhone',
+          'treasurerName', 'treasurerPhone', 'treasurerWhatsappEnabled',
+          'technicalEmail', 'note', 'updatedByUid', 'updatedByName', 'updatedAt'
+        ]) &&
+        data.chairpersonName is string && data.chairpersonName.size() <= 80 &&
+        data.chairpersonPhone is string && data.chairpersonPhone.size() <= 32 &&
+        data.secretaryName is string && data.secretaryName.size() <= 80 &&
+        data.secretaryPhone is string && data.secretaryPhone.size() <= 32 &&
+        data.treasurerName is string && data.treasurerName.size() <= 80 &&
+        data.treasurerPhone is string && data.treasurerPhone.size() <= 32 &&
+        data.treasurerWhatsappEnabled is bool &&
+        data.technicalEmail is string && data.technicalEmail.size() <= 160 &&
+        data.note is string && data.note.size() <= 300 &&
+        isValidId(data.updatedByUid) &&
+        data.updatedByName is string && data.updatedByName.size() >= 2 && data.updatedByName.size() <= 80 &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidLoanClearanceCertificate(data) {
+      return data.keys().hasAll([
+          'certificateNumber', 'loanId', 'memberUid', 'memberName', 'memberCode',
+          'originalPrincipalKes', 'totalInterestPaidKes', 'totalAmountRepaidKes',
+          'disbursementDate', 'finalRepaymentDate', 'clearanceDate',
+          'authorizedByUid', 'authorizedByName', 'authorizedByRole',
+          'isReissue', 'reissueReason', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'certificateNumber', 'loanId', 'memberUid', 'memberName', 'memberCode',
+          'originalPrincipalKes', 'totalInterestPaidKes', 'totalAmountRepaidKes',
+          'disbursementDate', 'finalRepaymentDate', 'clearanceDate',
+          'authorizedByUid', 'authorizedByName', 'authorizedByRole',
+          'isReissue', 'reissueReason', 'createdAt'
+        ]) &&
+        data.certificateNumber is string && data.certificateNumber.size() >= 4 && data.certificateNumber.size() <= 40 &&
+        isValidId(data.loanId) &&
+        isValidId(data.memberUid) &&
+        data.memberName is string && data.memberName.size() >= 2 && data.memberName.size() <= 80 &&
+        data.memberCode is string && data.memberCode.size() >= 1 && data.memberCode.size() <= 24 &&
+        data.originalPrincipalKes is number && data.originalPrincipalKes > 0 &&
+        data.totalInterestPaidKes is number && data.totalInterestPaidKes >= 0 &&
+        data.totalAmountRepaidKes is number && data.totalAmountRepaidKes >= 0 &&
+        data.disbursementDate is string && data.disbursementDate.size() <= 20 &&
+        data.finalRepaymentDate is string && data.finalRepaymentDate.size() <= 20 &&
+        isValidDateString(data.clearanceDate, 4, 20) &&
+        isValidId(data.authorizedByUid) &&
+        data.authorizedByName is string && data.authorizedByName.size() >= 2 && data.authorizedByName.size() <= 80 &&
+        data.authorizedByRole is string && data.authorizedByRole.size() >= 2 && data.authorizedByRole.size() <= 32 &&
+        data.isReissue is bool &&
+        data.reissueReason is string && data.reissueReason.size() <= 300 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidNotification(data) {
+      return data.keys().hasAll([
+          'targetUid', 'targetRole', 'senderUid', 'senderName', 'category',
+          'title', 'message', 'relatedEntityType', 'relatedEntityId',
+          'dedupeKey', 'read', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'targetUid', 'targetRole', 'senderUid', 'senderName', 'category',
+          'title', 'message', 'relatedEntityType', 'relatedEntityId',
+          'dedupeKey', 'read', 'createdAt'
+        ]) &&
+        isValidId(data.targetUid) &&
+        data.targetRole is string && data.targetRole.size() >= 2 && data.targetRole.size() <= 32 &&
+        isValidId(data.senderUid) &&
+        data.senderName is string && data.senderName.size() >= 2 && data.senderName.size() <= 80 &&
+        data.category in [
+          'loan_application', 'loan_review', 'loan_decision', 'loan_disbursement',
+          'loan_repayment', 'loan_reminder', 'loan_overdue', 'loan_clearance',
+          'fraud_alert', 'compliance_alert', 'system'
+        ] &&
+        data.title is string && data.title.size() >= 2 && data.title.size() <= 140 &&
+        data.message is string && data.message.size() >= 3 && data.message.size() <= 600 &&
+        data.relatedEntityType is string && data.relatedEntityType.size() <= 40 &&
+        data.relatedEntityId is string && data.relatedEntityId.size() <= 128 &&
+        data.dedupeKey is string && data.dedupeKey.size() <= 128 &&
+        data.read is bool &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidFraudAlert(data) {
+      return data.keys().hasAll([
+          'alertCode', 'relatedEntityType', 'relatedEntityId', 'memberUid', 'memberName',
+          'anomalyType', 'severity', 'title', 'explanation', 'recommendedAction',
+          'status', 'resolutionNote', 'detectedByUid', 'detectedByName',
+          'resolvedByUid', 'resolvedByName', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'alertCode', 'relatedEntityType', 'relatedEntityId', 'memberUid', 'memberName',
+          'anomalyType', 'severity', 'title', 'explanation', 'recommendedAction',
+          'status', 'resolutionNote', 'detectedByUid', 'detectedByName',
+          'resolvedByUid', 'resolvedByName', 'createdAt', 'updatedAt'
+        ]) &&
+        data.alertCode is string && data.alertCode.size() >= 4 && data.alertCode.size() <= 40 &&
+        data.relatedEntityType in ['mpesa_sms', 'contribution', 'loan', 'repayment', 'receipt', 'user', 'access'] &&
+        data.relatedEntityId is string && data.relatedEntityId.size() <= 128 &&
+        data.memberUid is string && data.memberUid.size() <= 128 &&
+        data.memberName is string && data.memberName.size() <= 80 &&
+        data.anomalyType is string && data.anomalyType.size() >= 2 && data.anomalyType.size() <= 64 &&
+        data.severity in ['low', 'medium', 'high', 'critical'] &&
+        data.title is string && data.title.size() >= 3 && data.title.size() <= 140 &&
+        data.explanation is string && data.explanation.size() >= 5 && data.explanation.size() <= 600 &&
+        data.recommendedAction is string && data.recommendedAction.size() <= 300 &&
+        data.status in ['OPEN', 'UNDER_REVIEW', 'RESOLVED', 'FALSE_POSITIVE'] &&
+        data.resolutionNote is string && data.resolutionNote.size() <= 400 &&
+        isValidId(data.detectedByUid) &&
+        data.detectedByName is string && data.detectedByName.size() >= 2 && data.detectedByName.size() <= 80 &&
+        data.resolvedByUid is string && data.resolvedByUid.size() <= 128 &&
+        data.resolvedByName is string && data.resolvedByName.size() <= 80 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidLoanAssessment(data, userId) {
+      return data.keys().hasAll([
+          'userId', 'consentGranted', 'cashflowStabilityScore', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'userId', 'consentGranted', 'cashflowStabilityScore',
+          'declaredIncomeBand', 'monthlyObligationsKes', 'notes',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.userId) &&
+        data.userId == userId &&
+        data.consentGranted is bool &&
+        data.cashflowStabilityScore is number &&
+        data.cashflowStabilityScore >= 0 &&
+        data.cashflowStabilityScore <= 100 &&
+        (!('declaredIncomeBand' in data) || (data.declaredIncomeBand is string && data.declaredIncomeBand.size() <= 80)) &&
+        (!('monthlyObligationsKes' in data) || (data.monthlyObligationsKes is number && data.monthlyObligationsKes >= 0 && data.monthlyObligationsKes <= 10000000)) &&
+        (!('notes' in data) || (data.notes is string && data.notes.size() <= 400)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPaymentRequest(data) {
+      return data.keys().hasAll([
+          'memberUid', 'memberName', 'category', 'amountKes', 'status', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'memberUid', 'memberName', 'memberCode', 'category',
+          'categoryId', 'categoryName', 'amountKes', 'currency',
+          'memberMpesaName', 'targetAccount', 'expiresAtIso', 'schemaVersion',
+          'ussdStatus', 'reconciliationStatus', 'notes',
+          'relatedEntityType', 'relatedEntityId', 'treasurerName', 'treasurerPhone',
+          'source', 'selectedSimSlot', 'status', 'mpesaCode', 'rejectionReason',
+          'submittedAt', 'verifiedByUid', 'verifiedByName', 'verifiedAt',
+          'postedEntityType', 'postedEntityId', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.memberUid) &&
+        data.memberName is string && data.memberName.size() >= 2 && data.memberName.size() <= 80 &&
+        (!('memberCode' in data) || (data.memberCode is string && data.memberCode.size() <= 24)) &&
+        data.category in ['contribution', 'fine', 'loan_repayment', 'other'] &&
+        (!('categoryId' in data) || data.categoryId in ['WEEKLY_CONTRIBUTION', 'MEETING_PENALTY', 'LOAN_REPAYMENT', 'OTHER_GROUP_PAYMENT']) &&
+        (!('categoryName' in data) || (data.categoryName is string && data.categoryName.size() <= 80)) &&
+        data.amountKes is number && data.amountKes > 0 && data.amountKes <= 10000000 &&
+        (!('currency' in data) || (data.currency is string && data.currency.size() <= 8)) &&
+        (!('memberMpesaName' in data) || (data.memberMpesaName is string && data.memberMpesaName.size() <= 80)) &&
+        (!('targetAccount' in data) || (data.targetAccount is string && data.targetAccount.size() <= 80)) &&
+        (!('expiresAtIso' in data) || (data.expiresAtIso is string && data.expiresAtIso.size() <= 40)) &&
+        (!('schemaVersion' in data) || (data.schemaVersion is string && data.schemaVersion.size() <= 16)) &&
+        (!('ussdStatus' in data) || data.ussdStatus in ['not_started', 'ussd_triggered', 'member_confirmed', 'cancelled']) &&
+        (!('reconciliationStatus' in data) || data.reconciliationStatus in ['pending', 'sms_detected', 'matched_needs_review', 'verified_posted', 'rejected', 'expired']) &&
+        (!('notes' in data) || (data.notes is string && data.notes.size() <= 300)) &&
+        (!('relatedEntityType' in data) || data.relatedEntityType in ['', 'loan', 'attendance', 'contribution']) &&
+        (!('relatedEntityId' in data) || (data.relatedEntityId is string && data.relatedEntityId.size() <= 128)) &&
+        (!('treasurerName' in data) || (data.treasurerName is string && data.treasurerName.size() <= 80)) &&
+        (!('treasurerPhone' in data) || (data.treasurerPhone is string && data.treasurerPhone.size() <= 32)) &&
+        (!('source' in data) || data.source in ['website', 'ally_member']) &&
+        (!('selectedSimSlot' in data) || data.selectedSimSlot in [0, 1, 2]) &&
+        data.status in ['initiated', 'awaiting_verification', 'under_review', 'verified', 'rejected', 'cancelled'] &&
+        (!('mpesaCode' in data) || (data.mpesaCode is string && data.mpesaCode.size() <= 40)) &&
+        (!('rejectionReason' in data) || (data.rejectionReason is string && data.rejectionReason.size() <= 300)) &&
+        (!('submittedAt' in data) || data.submittedAt == null || data.submittedAt is timestamp) &&
+        (!('verifiedByUid' in data) || (data.verifiedByUid is string && data.verifiedByUid.size() <= 128)) &&
+        (!('verifiedByName' in data) || (data.verifiedByName is string && data.verifiedByName.size() <= 80)) &&
+        (!('verifiedAt' in data) || data.verifiedAt == null || data.verifiedAt is timestamp) &&
+        (!('postedEntityType' in data) || (data.postedEntityType is string && data.postedEntityType.size() <= 40)) &&
+        (!('postedEntityId' in data) || (data.postedEntityId is string && data.postedEntityId.size() <= 128)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidTreasurerSubmissionCore(data) {
+      return data.keys().hasAll([
+          'mpesaCode', 'amountKes', 'processingStatus', 'sourceApp',
+          'submittedByUid', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'mpesaCode', 'senderName', 'senderPhone', 'amountKes', 'recipientPhone', 'recipientName',
+          'txDate', 'txTime', 'smsReceivedAtIso', 'rawSummary', 'autoCategory', 'allocatedCategory',
+          'matchedRequestId', 'matchedMemberUid', 'matchedMemberName', 'matchingResult',
+          'matchingConfidence', 'matchingExplanation', 'candidateRequestIds', 'processingStatus',
+          'sourceApp', 'sourceDeviceId', 'rejectionReason', 'verifiedByUid', 'verifiedByName',
+          'verifiedAt', 'postedEntityType', 'postedEntityId', 'receiptNumber', 'submittedByUid',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.mpesaCode is string && data.mpesaCode.size() >= 4 && data.mpesaCode.size() <= 40 &&
+        (!('senderName' in data) || (data.senderName is string && data.senderName.size() <= 80)) &&
+        (!('senderPhone' in data) || (data.senderPhone is string && data.senderPhone.size() <= 32)) &&
+        data.amountKes is number && data.amountKes > 0 && data.amountKes <= 10000000 &&
+        (!('recipientPhone' in data) || (data.recipientPhone is string && data.recipientPhone.size() <= 32)) &&
+        (!('recipientName' in data) || (data.recipientName is string && data.recipientName.size() <= 80)) &&
+        (!('txDate' in data) || isValidDateString(data.txDate, 0, 32)) &&
+        (!('txTime' in data) || (data.txTime is string && data.txTime.size() <= 40)) &&
+        (!('smsReceivedAtIso' in data) || (data.smsReceivedAtIso is string && data.smsReceivedAtIso.size() <= 40)) &&
+        (!('rawSummary' in data) || (data.rawSummary is string && data.rawSummary.size() <= 600)) &&
+        (!('autoCategory' in data) || data.autoCategory in ['', 'contribution', 'penalty_late', 'penalty_absence', 'unclassified_partial']) &&
+        (!('allocatedCategory' in data) || data.allocatedCategory in ['', 'contribution', 'penalty_late', 'penalty_absence', 'loan_repayment', 'group_growth', 'individual_savings']);
+    }
+
+    function isValidTreasurerSubmission(data) {
+      return isValidTreasurerSubmissionCore(data) &&
+        (!('matchedRequestId' in data) || (data.matchedRequestId is string && data.matchedRequestId.size() <= 128)) &&
+        (!('matchedMemberUid' in data) || (data.matchedMemberUid is string && data.matchedMemberUid.size() <= 128)) &&
+        (!('matchedMemberName' in data) || (data.matchedMemberName is string && data.matchedMemberName.size() <= 80)) &&
+        (!('matchingResult' in data) || data.matchingResult in ['', 'exact_match', 'ambiguous_review', 'unmatched', 'duplicate_reference', 'mismatch']) &&
+        (!('matchingConfidence' in data) || (data.matchingConfidence is number && data.matchingConfidence >= 0 && data.matchingConfidence <= 100)) &&
+        (!('matchingExplanation' in data) || (data.matchingExplanation is string && data.matchingExplanation.size() <= 400)) &&
+        (!('candidateRequestIds' in data) || (data.candidateRequestIds is list && data.candidateRequestIds.size() <= 15)) &&
+        data.processingStatus in ['pending_review', 'auto_eligible', 'verified', 'rejected', 'duplicate_blocked'] &&
+        data.sourceApp in ['allies_treasurer', 'website_sms_import'] &&
+        (!('sourceDeviceId' in data) || (data.sourceDeviceId is string && data.sourceDeviceId.size() <= 128)) &&
+        (!('rejectionReason' in data) || (data.rejectionReason is string && data.rejectionReason.size() <= 300)) &&
+        (!('verifiedByUid' in data) || (data.verifiedByUid is string && data.verifiedByUid.size() <= 128)) &&
+        (!('verifiedByName' in data) || (data.verifiedByName is string && data.verifiedByName.size() <= 80)) &&
+        (!('verifiedAt' in data) || data.verifiedAt == null || data.verifiedAt is timestamp) &&
+        (!('postedEntityType' in data) || (data.postedEntityType is string && data.postedEntityType.size() <= 40)) &&
+        (!('postedEntityId' in data) || (data.postedEntityId is string && data.postedEntityId.size() <= 128)) &&
+        (!('receiptNumber' in data) || (data.receiptNumber is string && data.receiptNumber.size() <= 40)) &&
+        isValidId(data.submittedByUid) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function treasurerSubmissionImmutableFieldsUnchanged() {
+      return incoming().mpesaCode == existing().mpesaCode &&
+        (!('senderName' in existing()) || incoming().senderName == existing().senderName) &&
+        (!('senderPhone' in existing()) || incoming().senderPhone == existing().senderPhone) &&
+        incoming().amountKes == existing().amountKes &&
+        (!('recipientPhone' in existing()) || incoming().recipientPhone == existing().recipientPhone) &&
+        (!('recipientName' in existing()) || incoming().recipientName == existing().recipientName) &&
+        (!('txDate' in existing()) || incoming().txDate == existing().txDate) &&
+        (!('txTime' in existing()) || incoming().txTime == existing().txTime) &&
+        (!('smsReceivedAtIso' in existing()) || incoming().smsReceivedAtIso == existing().smsReceivedAtIso) &&
+        (!('rawSummary' in existing()) || incoming().rawSummary == existing().rawSummary) &&
+        (!('autoCategory' in existing()) || incoming().autoCategory == existing().autoCategory) &&
+        (!('sourceApp' in existing()) || incoming().sourceApp == existing().sourceApp) &&
+        (!('sourceDeviceId' in existing()) || incoming().sourceDeviceId == existing().sourceDeviceId) &&
+        (!('submittedByUid' in existing()) || incoming().submittedByUid == existing().submittedByUid) &&
+        (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt);
+    }
+
+    function isValidMeetingResponse(data) {
+      return data.keys().hasAll([
+          'meetingId', 'meetingNumber', 'meetingDate', 'memberUid', 'memberName',
+          'memberCode', 'responseStatus', 'apologyReason', 'source', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'meetingId', 'meetingNumber', 'meetingDate', 'memberUid', 'memberName',
+          'memberCode', 'responseStatus', 'apologyReason', 'source', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.meetingId) &&
+        data.meetingNumber is string && data.meetingNumber.size() <= 24 &&
+        isValidDateString(data.meetingDate, 4, 20) &&
+        isValidId(data.memberUid) &&
+        data.memberName is string && data.memberName.size() >= 2 && data.memberName.size() <= 80 &&
+        data.memberCode is string && data.memberCode.size() >= 1 && data.memberCode.size() <= 24 &&
+        data.responseStatus in ['attending', 'apology', 'tentative'] &&
+        data.apologyReason is string && data.apologyReason.size() <= 300 &&
+        data.source in ['website', 'ally_member'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidNotificationDeliveryLog(data) {
+      return data.keys().hasAll([
+          'memberUid', 'memberName', 'recipientPhone', 'channel', 'status',
+          'receiptNumber', 'mpesaCode', 'amountKes', 'paymentCategory', 'title',
+          'messagePreview', 'providerName', 'externalMessageId', 'failureReason',
+          'notificationId', 'relatedEntityType', 'relatedEntityId', 'sourceApp',
+          'triggeredByUid', 'triggeredByName', 'sentAtIso', 'deliveredAtIso',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'memberUid', 'memberName', 'recipientPhone', 'channel', 'status',
+          'receiptNumber', 'mpesaCode', 'amountKes', 'paymentCategory', 'title',
+          'messagePreview', 'providerName', 'externalMessageId', 'failureReason',
+          'notificationId', 'relatedEntityType', 'relatedEntityId', 'sourceApp',
+          'triggeredByUid', 'triggeredByName', 'sentAtIso', 'deliveredAtIso',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.memberUid) &&
+        data.memberName is string && data.memberName.size() >= 2 && data.memberName.size() <= 80 &&
+        data.recipientPhone is string && data.recipientPhone.size() <= 32 &&
+        data.channel in ['sms', 'push', 'in_app'] &&
+        data.status in ['queued', 'sent', 'delivered', 'read', 'failed'] &&
+        data.receiptNumber is string && data.receiptNumber.size() <= 40 &&
+        data.mpesaCode is string && data.mpesaCode.size() <= 40 &&
+        data.amountKes is number && data.amountKes >= 0 && data.amountKes <= 100000000 &&
+        data.paymentCategory is string && data.paymentCategory.size() <= 40 &&
+        data.title is string && data.title.size() >= 2 && data.title.size() <= 140 &&
+        data.messagePreview is string && data.messagePreview.size() >= 3 && data.messagePreview.size() <= 600 &&
+        data.providerName is string && data.providerName.size() >= 2 && data.providerName.size() <= 80 &&
+        data.externalMessageId is string && data.externalMessageId.size() <= 128 &&
+        data.failureReason is string && data.failureReason.size() <= 300 &&
+        data.notificationId is string && data.notificationId.size() <= 128 &&
+        data.relatedEntityType is string && data.relatedEntityType.size() <= 40 &&
+        data.relatedEntityId is string && data.relatedEntityId.size() <= 128 &&
+        data.sourceApp in ['website', 'allies_treasurer', 'ally_member', 'allies_dispatch'] &&
+        isValidId(data.triggeredByUid) &&
+        data.triggeredByName is string && data.triggeredByName.size() >= 2 && data.triggeredByName.size() <= 80 &&
+        data.sentAtIso is string && data.sentAtIso.size() <= 40 &&
+        data.deliveredAtIso is string && data.deliveredAtIso.size() <= 40 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSmsDispatchLog(data) {
+      return data.keys().hasAll([
+          'eventKey', 'memberUid', 'memberName', 'memberCode', 'category',
+          'message', 'source', 'status', 'triggeredByUid', 'triggeredByName',
+          'scheduledForIso', 'sentAtIso', 'failureReason', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'eventKey', 'memberUid', 'memberName', 'memberCode', 'category',
+          'message', 'source', 'status', 'triggeredByUid', 'triggeredByName',
+          'scheduledForIso', 'sentAtIso', 'failureReason', 'relatedEntityType',
+          'relatedEntityId', 'simSlot', 'recipientPhone', 'createdAt', 'updatedAt'
+        ]) &&
+        data.eventKey is string && data.eventKey.size() >= 3 && data.eventKey.size() <= 128 &&
+        isValidId(data.memberUid) &&
+        data.memberName is string && data.memberName.size() >= 2 && data.memberName.size() <= 80 &&
+        data.memberCode is string && data.memberCode.size() >= 1 && data.memberCode.size() <= 24 &&
+        data.category in [
+          'meeting_reminder_910pm', 'contribution_overdue', 'penalty_overdue',
+          'loan_overdue', 'consistency_praise', 'onboarding_interview_link',
+          'onboarding_submitted', 'onboarding_approved', 'sava_encouragement',
+          'sava_congratulation', 'manual_broadcast'
+        ] &&
+        data.message is string && data.message.size() >= 3 && data.message.size() <= 640 &&
+        data.source in ['allies_dispatch', 'sava_web', 'secretary_web', 'treasurer_web', 'chairperson_web'] &&
+        data.status in ['queued', 'sent', 'delivered', 'failed', 'skipped'] &&
+        isValidId(data.triggeredByUid) &&
+        data.triggeredByName is string && data.triggeredByName.size() >= 2 && data.triggeredByName.size() <= 80 &&
+        data.scheduledForIso is string && data.scheduledForIso.size() <= 40 &&
+        data.sentAtIso is string && data.sentAtIso.size() <= 40 &&
+        data.failureReason is string && data.failureReason.size() <= 300 &&
+        (!('relatedEntityType' in data) || (data.relatedEntityType is string && data.relatedEntityType.size() <= 40)) &&
+        (!('relatedEntityId' in data) || (data.relatedEntityId is string && data.relatedEntityId.size() <= 128)) &&
+        (!('simSlot' in data) || (data.simSlot is number && data.simSlot >= 0 && data.simSlot <= 2)) &&
+        (!('recipientPhone' in data) || data.recipientPhone in ['', 'PROTECTED']) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidConnectMeeting(data) {
+      return data.keys().hasAll([
+          'meetingId', 'roomName', 'joinUrl', 'title', 'description', 'agenda',
+          'scheduledDate', 'startTime', 'expectedDurationMinutes', 'status',
+          'admissionMode', 'allowMemberScreenShare', 'secretaryCanRecord',
+          'allowedPresenterUids', 'admittedUids', 'activeRecordingId',
+          'recordingActive', 'recordingCount', 'minutesGenerated', 'linkedMinutesId',
+          'createdByUid', 'createdByName', 'createdByRole', 'createdAtIso',
+          'startedAtIso', 'endedAtIso', 'endedByUid', 'endedByName', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'meetingId', 'roomName', 'joinUrl', 'title', 'description', 'agenda',
+          'scheduledDate', 'startTime', 'expectedDurationMinutes', 'status',
+          'admissionMode', 'allowMemberScreenShare', 'secretaryCanRecord',
+          'allowedPresenterUids', 'admittedUids', 'activeRecordingId',
+          'recordingActive', 'recordingCount', 'minutesGenerated', 'linkedMinutesId',
+          'linkedGroupMeetingId', 'createdByUid', 'createdByName', 'createdByRole',
+          'createdAtIso', 'startedAtIso', 'endedAtIso', 'endedByUid', 'endedByName',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.meetingId) &&
+        isValidId(data.roomName) &&
+        data.joinUrl is string && data.joinUrl.size() >= 10 && data.joinUrl.size() <= 300 &&
+        data.title is string && data.title.size() >= 3 && data.title.size() <= 140 &&
+        data.description is string && data.description.size() <= 600 &&
+        data.agenda is string && data.agenda.size() <= 2000 &&
+        isValidDateString(data.scheduledDate, 4, 20) &&
+        data.startTime is string && data.startTime.size() >= 2 && data.startTime.size() <= 32 &&
+        data.expectedDurationMinutes is number && data.expectedDurationMinutes >= 10 && data.expectedDurationMinutes <= 480 &&
+        data.status in ['scheduled', 'live', 'ended', 'cancelled'] &&
+        data.admissionMode in ['approved_members', 'chairperson_approval'] &&
+        data.allowMemberScreenShare is bool &&
+        data.secretaryCanRecord is bool &&
+        data.allowedPresenterUids is list && data.allowedPresenterUids.size() <= 100 &&
+        data.admittedUids is list && data.admittedUids.size() <= 200 &&
+        data.activeRecordingId is string && data.activeRecordingId.size() <= 128 &&
+        data.recordingActive is bool &&
+        data.recordingCount is number && data.recordingCount >= 0 && data.recordingCount <= 1000 &&
+        data.minutesGenerated is bool &&
+        data.linkedMinutesId is string && data.linkedMinutesId.size() <= 128 &&
+        (!('linkedGroupMeetingId' in data) || (data.linkedGroupMeetingId is string && data.linkedGroupMeetingId.size() <= 128)) &&
+        isValidId(data.createdByUid) &&
+        data.createdByName is string && data.createdByName.size() >= 2 && data.createdByName.size() <= 80 &&
+        data.createdByRole is string && data.createdByRole.size() <= 32 &&
+        data.createdAtIso is string && data.createdAtIso.size() <= 40 &&
+        data.startedAtIso is string && data.startedAtIso.size() <= 40 &&
+        data.endedAtIso is string && data.endedAtIso.size() <= 40 &&
+        data.endedByUid is string && data.endedByUid.size() <= 128 &&
+        data.endedByName is string && data.endedByName.size() <= 80 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidConnectParticipant(data) {
+      return data.keys().hasAll([
+          'meetingId', 'memberUid', 'memberName', 'memberCode', 'role',
+          'isConnected', 'audioEnabled', 'videoEnabled', 'screenSharing',
+          'waitingAdmission', 'admitted', 'lastJoinedAtIso', 'lastLeftAtIso',
+          'reconnectCount', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'meetingId', 'memberUid', 'memberName', 'memberCode', 'role',
+          'isConnected', 'audioEnabled', 'videoEnabled', 'screenSharing',
+          'waitingAdmission', 'admitted', 'lastJoinedAtIso', 'lastLeftAtIso',
+          'reconnectCount', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.meetingId) &&
+        isValidId(data.memberUid) &&
+        data.memberName is string && data.memberName.size() >= 2 && data.memberName.size() <= 80 &&
+        data.memberCode is string && data.memberCode.size() <= 24 &&
+        data.role in ['member', 'secretary', 'treasurer', 'assistant_treasurer', 'chairperson', 'admin'] &&
+        data.isConnected is bool &&
+        data.audioEnabled is bool &&
+        data.videoEnabled is bool &&
+        data.screenSharing is bool &&
+        data.waitingAdmission is bool &&
+        data.admitted is bool &&
+        data.lastJoinedAtIso is string && data.lastJoinedAtIso.size() <= 40 &&
+        data.lastLeftAtIso is string && data.lastLeftAtIso.size() <= 40 &&
+        data.reconnectCount is number && data.reconnectCount >= 0 && data.reconnectCount <= 500 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidConnectAttendance(data) {
+      return data.keys().hasAll([
+          'meetingId', 'meetingTitle', 'meetingDate', 'memberUid', 'memberName',
+          'memberCode', 'memberRole', 'firstJoinedAtIso', 'lastJoinedAtIso',
+          'lastLeftAtIso', 'totalDurationSeconds', 'sessionCount', 'status',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'meetingId', 'meetingTitle', 'meetingDate', 'memberUid', 'memberName',
+          'memberCode', 'memberRole', 'firstJoinedAtIso', 'lastJoinedAtIso',
+          'lastLeftAtIso', 'totalDurationSeconds', 'sessionCount', 'status',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.meetingId) &&
+        data.meetingTitle is string && data.meetingTitle.size() >= 2 && data.meetingTitle.size() <= 140 &&
+        isValidDateString(data.meetingDate, 4, 20) &&
+        isValidId(data.memberUid) &&
+        data.memberName is string && data.memberName.size() >= 2 && data.memberName.size() <= 80 &&
+        data.memberCode is string && data.memberCode.size() <= 24 &&
+        data.memberRole in ['member', 'secretary', 'treasurer', 'assistant_treasurer', 'chairperson', 'admin'] &&
+        data.firstJoinedAtIso is string && data.firstJoinedAtIso.size() <= 40 &&
+        data.lastJoinedAtIso is string && data.lastJoinedAtIso.size() <= 40 &&
+        data.lastLeftAtIso is string && data.lastLeftAtIso.size() <= 40 &&
+        data.totalDurationSeconds is number && data.totalDurationSeconds >= 0 && data.totalDurationSeconds <= 86400 &&
+        data.sessionCount is number && data.sessionCount >= 1 && data.sessionCount <= 500 &&
+        data.status in ['in_meeting', 'left', 'completed'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidConnectConsent(data) {
+      return data.keys().hasAll([
+          'meetingId', 'memberUid', 'memberName', 'recordingConsent',
+          'aiTranscriptionConsent', 'consentUpdatedAtIso', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'meetingId', 'memberUid', 'memberName', 'recordingConsent',
+          'aiTranscriptionConsent', 'consentUpdatedAtIso', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.meetingId) &&
+        isValidId(data.memberUid) &&
+        data.memberName is string && data.memberName.size() >= 2 && data.memberName.size() <= 80 &&
+        data.recordingConsent in ['pending', 'granted', 'declined', 'withdrawn'] &&
+        data.aiTranscriptionConsent in ['pending', 'granted', 'declined', 'withdrawn'] &&
+        data.consentUpdatedAtIso is string && data.consentUpdatedAtIso.size() <= 40 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidConnectChatMessage(data) {
+      return data.keys().hasAll([
+          'meetingId', 'senderUid', 'senderName', 'senderRole',
+          'message', 'messageType', 'sentAtIso', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'meetingId', 'senderUid', 'senderName', 'senderRole',
+          'message', 'messageType', 'sentAtIso', 'createdAt'
+        ]) &&
+        isValidId(data.meetingId) &&
+        isValidId(data.senderUid) &&
+        data.senderName is string && data.senderName.size() >= 2 && data.senderName.size() <= 80 &&
+        data.senderRole in ['member', 'secretary', 'treasurer', 'assistant_treasurer', 'chairperson', 'admin'] &&
+        data.message is string && data.message.size() >= 1 && data.message.size() <= 1000 &&
+        data.messageType in ['text', 'system', 'agenda_note'] &&
+        data.sentAtIso is string && data.sentAtIso.size() <= 40 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidConnectRecording(data) {
+      return data.keys().hasAll([
+          'recordingId', 'meetingId', 'meetingTitle', 'roomName', 'egressId',
+          'storageBucket', 'storageKey', 'format', 'status', 'durationSeconds',
+          'fileSizeBytes', 'startedByUid', 'startedByName', 'startedAtIso',
+          'endedAtIso', 'consentedMemberUids', 'deletedByUid', 'deletedAtIso',
+          'deleteReason', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'recordingId', 'meetingId', 'meetingTitle', 'roomName', 'egressId',
+          'storageBucket', 'storageKey', 'format', 'status', 'durationSeconds',
+          'fileSizeBytes', 'startedByUid', 'startedByName', 'startedAtIso',
+          'endedAtIso', 'consentedMemberUids', 'deletedByUid', 'deletedAtIso',
+          'deleteReason', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.recordingId) &&
+        isValidId(data.meetingId) &&
+        data.meetingTitle is string && data.meetingTitle.size() >= 2 && data.meetingTitle.size() <= 140 &&
+        isValidId(data.roomName) &&
+        data.egressId is string && data.egressId.size() <= 128 &&
+        data.storageBucket is string && data.storageBucket.size() <= 128 &&
+        data.storageKey is string && data.storageKey.size() <= 300 &&
+        data.format is string && data.format.size() <= 16 &&
+        data.status in ['starting', 'recording', 'completed', 'failed', 'deleted'] &&
+        data.durationSeconds is number && data.durationSeconds >= 0 && data.durationSeconds <= 86400 &&
+        data.fileSizeBytes is number && data.fileSizeBytes >= 0 &&
+        isValidId(data.startedByUid) &&
+        data.startedByName is string && data.startedByName.size() >= 2 && data.startedByName.size() <= 80 &&
+        data.startedAtIso is string && data.startedAtIso.size() <= 40 &&
+        data.endedAtIso is string && data.endedAtIso.size() <= 40 &&
+        data.consentedMemberUids is list && data.consentedMemberUids.size() <= 200 &&
+        data.deletedByUid is string && data.deletedByUid.size() <= 128 &&
+        data.deletedAtIso is string && data.deletedAtIso.size() <= 40 &&
+        data.deleteReason is string && data.deleteReason.size() <= 200 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidConnectTranscript(data) {
+      return data.keys().hasAll([
+          'meetingId', 'meetingTitle', 'transcriptText', 'source',
+          'aiConsentVerified', 'submittedByUid', 'submittedByName',
+          'savaModelUsed', 'generatedMinutesDraft', 'linkedMinutesId',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'meetingId', 'meetingTitle', 'transcriptText', 'source',
+          'aiConsentVerified', 'submittedByUid', 'submittedByName',
+          'savaModelUsed', 'generatedMinutesDraft', 'linkedMinutesId',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.meetingId) &&
+        data.meetingTitle is string && data.meetingTitle.size() >= 2 && data.meetingTitle.size() <= 140 &&
+        data.transcriptText is string && data.transcriptText.size() >= 10 && data.transcriptText.size() <= 30000 &&
+        data.source in ['secretary_upload', 'browser_captions', 'post_meeting_notes'] &&
+        data.aiConsentVerified is bool &&
+        isValidId(data.submittedByUid) &&
+        data.submittedByName is string && data.submittedByName.size() >= 2 && data.submittedByName.size() <= 80 &&
+        data.savaModelUsed is string && data.savaModelUsed.size() <= 64 &&
+        data.generatedMinutesDraft is string && data.generatedMinutesDraft.size() <= 30000 &&
+        data.linkedMinutesId is string && data.linkedMinutesId.size() <= 128 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection Match Blocks
+    // -------------------------------------------------------------------------
+
+    match /test/connection {
+      allow get: if true;
+    }
+
+    // 1. Users (Roles & Status) — No PII
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isOfficer());
+      allow list: if isOfficer();
+
+      allow create: if isSignedIn() &&
+        isValidId(userId) &&
+        isOwner(userId) &&
+        isValidUserAccount(incoming()) &&
+        incoming().uid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        incoming().role == 'pending' &&
+        incoming().status == 'pending' &&
+        incoming().memberCode == 'PENDING';
+
+      allow update: if isVerified() &&
+        isValidId(userId) &&
+        isValidUserAccount(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (isChairperson() &&
+            userId != request.auth.uid &&
+            existing().role != 'admin' &&
+            incoming().role in ['pending', 'member', 'secretary', 'treasurer', 'assistant_treasurer', 'chairperson'] &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['role', 'status', 'memberCode', 'joinedDate', 'updatedAt'])
+          ) ||
+          (isOwner(userId) &&
+            incoming().role == existing().role &&
+            incoming().status == existing().status &&
+            incoming().memberCode == existing().memberCode &&
+            incoming().joinedDate == existing().joinedDate &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'mpesaName', 'updatedAt'])
+          )
+        );
+
+      allow delete: if false;
+
+      // 1B. Isolated PII Subcollection (Preserved for profileId == 'info')
+      match /private/info {
+        allow get: if isValidId(userId) &&
+          (isOwner(userId) || isFinanceOfficer() || isSecretary());
+        allow list: if isOwner(userId) || isFinanceOfficer() || isSecretary();
+
+        allow create: if isSignedIn() &&
+          isValidId(userId) &&
+          isOwner(userId) &&
+          isValidUserPrivateProfile(incoming()) &&
+          incoming().uid == request.auth.uid &&
+          incoming().updatedAt == request.time;
+
+        allow update: if isVerified() &&
+          isValidId(userId) &&
+          isValidUserPrivateProfile(incoming()) &&
+          incoming().uid == existing().uid &&
+          incoming().updatedAt == request.time &&
+          (
+            isAdmin() ||
+            (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['phone', 'nextOfKin', 'mpesaName', 'updatedAt']))
+          );
+
+        allow delete: if false;
+      }
+
+      // 1C. Strictly Member-Only Loan Cashflow Assessment (Inaccessible to Admin, Chairperson, and Treasurer)
+      match /private/loanAssessment {
+        allow get, list, delete: if isValidId(userId) &&
+          isSignedIn() &&
+          request.auth.uid == userId &&
+          request.auth.token.email_verified == true;
+
+        allow create: if isValidId(userId) &&
+          isSignedIn() &&
+          request.auth.uid == userId &&
+          request.auth.token.email_verified == true &&
+          isValidLoanAssessment(incoming(), userId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time;
+
+        allow update: if isValidId(userId) &&
+          isSignedIn() &&
+          request.auth.uid == userId &&
+          request.auth.token.email_verified == true &&
+          isValidLoanAssessment(incoming(), userId) &&
+          incoming().userId == existing().userId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time;
+      }
+    }
+
+    // 2. Non-PII Approved Member Directory
+    match /directory/{memberId} {
+      allow get: if isValidId(memberId) && isApprovedUser();
+      allow list: if isApprovedUser() && existing().status in ['approved', 'suspended'];
+
+      allow create: if isVerified() && isValidId(memberId) &&
+        isValidDirectoryMember(incoming()) &&
+        (isChairperson() || isAdmin()) &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerified() && isValidId(memberId) &&
+        isValidDirectoryMember(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().updatedAt == request.time &&
+        (
+          (
+            (isChairperson() || isAdmin()) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'displayName', 'mpesaName', 'aliases', 'role', 'status', 'memberCode', 'joinedDate', 'updatedAt'
+            ])
+          ) ||
+          (
+            isTreasurer() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'mpesaName', 'aliases', 'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if false;
+    }
+
+    // 3. Configurable Group Rules
+    match /groupConfig/{configId} {
+      allow get: if isValidId(configId) && isApprovedUser();
+      allow list: if isApprovedUser() && existing().weeklyContributionKes > 0;
+
+      allow create: if isVerified() && isValidId(configId) && configId == 'settings' &&
+        isValidGroupConfig(incoming()) &&
+        (isChairperson() || isAdmin()) &&
+        incoming().updatedByUid == request.auth.uid &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerified() && isValidId(configId) && configId == 'settings' &&
+        isValidGroupConfig(incoming()) &&
+        (isChairperson() || isAdmin()) &&
+        incoming().updatedByUid == request.auth.uid &&
+        incoming().updatedAt == request.time;
+
+      allow delete: if false;
+    }
+
+    // 3B. Protected Official Support Contacts (Approved Verified Members Only)
+    match /officialContacts/{contactId} {
+      allow get: if isValidId(contactId) && isApprovedUser();
+      allow list: if isApprovedUser() && existing().technicalEmail is string;
+
+      allow create: if isVerified() && isValidId(contactId) && contactId == 'support' &&
+        (isChairperson() || isAdmin()) &&
+        isValidOfficialContacts(incoming()) &&
+        incoming().updatedByUid == request.auth.uid &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerified() && isValidId(contactId) && contactId == 'support' &&
+        (isChairperson() || isAdmin()) &&
+        isValidOfficialContacts(incoming()) &&
+        incoming().updatedByUid == request.auth.uid &&
+        incoming().updatedAt == request.time;
+
+      allow delete: if false;
+    }
+
+    // 4. Meetings Schedule & Attendance
+    match /meetings/{meetingId} {
+      allow get: if isValidId(meetingId) && isApprovedUser();
+      allow list: if isApprovedUser() && existing().status in ['scheduled', 'completed', 'archived'];
+
+      allow create: if isVerified() && isValidId(meetingId) &&
+        isValidMeetingRecord(incoming()) &&
+        (isSecretary() || isChairperson() || isAdmin()) &&
+        incoming().createdByUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerified() && isValidId(meetingId) &&
+        isValidMeetingRecord(incoming()) &&
+        (isSecretary() || isChairperson() || isAdmin()) &&
+        existing().status != 'archived' &&
+        incoming().createdByUid == existing().createdByUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'meetingNumber', 'title', 'date', 'time', 'venue', 'status',
+          'chairpersonName', 'secretaryName', 'openingPrayerBy', 'closingPrayerBy',
+          'agenda', 'attendeesCount', 'apologiesNote', 'meetLink', 'updatedAt'
+        ]);
+
+      allow delete: if false;
+    }
+
+    // 5. Meeting Minutes (Visibility Strictly Gated by Approval Status)
+    match /minutes/{minuteId} {
+      allow get: if isValidId(minuteId) && (
+        isSecretary() || isChairperson() || isAdmin() ||
+        (isApprovedUser() && resource != null && existing().status in ['approved', 'archived'])
+      );
+
+      allow list: if (isApprovedUser() && existing().status in ['approved', 'archived']) ||
+        isSecretary() || isChairperson() || isAdmin();
+
+      allow create: if isVerified() && isValidId(minuteId) &&
+        isValidMinutesRecord(incoming()) &&
+        (isSecretary() || isChairperson() || isAdmin()) &&
+        (
+          exists(/databases/$(database)/documents/meetings/$(incoming().meetingId)) ||
+          existsAfter(/databases/$(database)/documents/meetings/$(incoming().meetingId))
+        ) &&
+        incoming().status in ['draft', 'submitted'] &&
+        incoming().authoredByUid == request.auth.uid &&
+        incoming().approvedByUid == '' &&
+        incoming().approvedByName == '' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerified() && isValidId(minuteId) &&
+        isValidMinutesRecord(incoming()) &&
+        existing().status != 'archived' &&
+        incoming().meetingId == existing().meetingId &&
+        incoming().authoredByUid == existing().authoredByUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (isSecretary() &&
+            existing().status in ['draft', 'rejected', 'submitted'] &&
+            incoming().status in ['draft', 'submitted'] &&
+            incoming().approvedByUid == existing().approvedByUid &&
+            incoming().approvedByName == existing().approvedByName &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'meetingNumber', 'meetingTitle', 'meetingDate', 'meetingTime', 'venue',
+              'attendeesList', 'apologiesList', 'openingPrayerBy', 'agendaItems',
+              'discussionNotes', 'resolutions', 'aob', 'closingNote', 'closingPrayerBy',
+              'formattedDocument', 'status', 'rejectionReason', 'updatedAt'
+            ])
+          ) ||
+          (isChairperson() &&
+            existing().status in ['submitted', 'approved'] &&
+            incoming().status in ['approved', 'rejected', 'archived'] &&
+            incoming().approvedByUid == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'rejectionReason', 'approvedByUid', 'approvedByName', 'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if false;
+    }
+
+    // 6. Contributions (Strict Member Privacy + Treasurer Append-Only)
+    match /contributions/{contributionId} {
+      allow get: if isValidId(contributionId) && (
+        (isApprovedUser() && existing().memberUid == request.auth.uid) ||
+        isFinanceOfficer() ||
+        isSecretary()
+      );
+
+      allow list: if (isApprovedUser() && existing().memberUid == request.auth.uid) ||
+        isFinanceOfficer() ||
+        isSecretary();
+
+      allow create: if isVerified() && isValidId(contributionId) &&
+        isValidContributionRecord(incoming()) &&
+        isFinanceOfficer() &&
+        isApprovedMemberUid(incoming().memberUid) &&
+        incoming().status == 'posted' &&
+        incoming().recordedByUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerified() && isValidId(contributionId) &&
+        isValidContributionRecord(incoming()) &&
+        isFinanceOfficer() &&
+        existing().status == 'posted' &&
+        incoming().status == 'reversed' &&
+        incoming().memberUid == existing().memberUid &&
+        incoming().totalAmountKes == existing().totalAmountKes &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'notes', 'updatedAt']);
+
+      allow delete: if false;
+    }
+
+    // 7. Immutable Accounting Ledger Transactions
+    match /transactions/{transactionId} {
+      allow get: if isValidId(transactionId) && (
+        (isApprovedUser() && existing().memberUid == request.auth.uid) ||
+        isFinanceOfficer()
+      );
+
+      allow list: if (isApprovedUser() && existing().memberUid == request.auth.uid) ||
+        isFinanceOfficer();
+
+      allow create: if isVerified() && isValidId(transactionId) &&
+        isValidLedgerTransaction(incoming()) &&
+        (
+          (isTreasurer() &&
+            (incoming().memberUid == 'GROUP' || isApprovedMemberUid(incoming().memberUid))
+          ) ||
+          (isFinanceOfficer() &&
+            (incoming().memberUid == 'GROUP' || isApprovedMemberUid(incoming().memberUid)) &&
+            incoming().type in [
+              'contribution_savings', 'contribution_growth', 'loan_repayment',
+              'loan_interest', 'fine', 'penalty_late', 'penalty_absence', 'adjustment'
+            ]
+          ) ||
+          ((isSecretary() || isChairperson() || isAdmin()) &&
+            isApprovedMemberUid(incoming().memberUid) &&
+            incoming().type in ['penalty_absence', 'penalty_late'] &&
+            incoming().direction == 'debit' &&
+            incoming().fundCategory == 'penalty_income'
+          )
+        ) &&
+        incoming().status == 'posted' &&
+        incoming().actorUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerified() && isValidId(transactionId) &&
+        isValidLedgerTransaction(incoming()) &&
+        isFinanceOfficer() &&
+        existing().status == 'posted' &&
+        incoming().status == 'reversed' &&
+        incoming().memberUid == existing().memberUid &&
+        incoming().amountKes == existing().amountKes &&
+        incoming().type == existing().type &&
+        incoming().direction == existing().direction &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+
+      allow delete: if false;
+    }
+
+    // 8. Digital Receipts
+    match /receipts/{receiptId} {
+      allow get: if isValidId(receiptId) && (
+        (isApprovedUser() && existing().memberUid == request.auth.uid) ||
+        isFinanceOfficer()
+      );
+
+      allow list: if (isApprovedUser() && existing().memberUid == request.auth.uid) ||
+        isFinanceOfficer();
+
+      allow create: if isVerified() && isValidId(receiptId) &&
+        isValidDigitalReceipt(incoming()) &&
+        isFinanceOfficer() &&
+        incoming().status == 'valid' &&
+        incoming().issuedByUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerified() && isValidId(receiptId) &&
+        isValidDigitalReceipt(incoming()) &&
+        isFinanceOfficer() &&
+        existing().status == 'valid' &&
+        incoming().status == 'voided' &&
+        incoming().receiptNumber == existing().receiptNumber &&
+        incoming().amountKes == existing().amountKes &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+
+      allow delete: if false;
+    }
+
+    // 9. Loans (Private per member + Finance Officers; strict two-stage governance & anti-self-approval)
+    match /loans/{loanId} {
+      allow get: if isValidId(loanId) && (
+        (isApprovedUser() && existing().memberUid == request.auth.uid) ||
+        isFinanceOfficer() ||
+        isSecretary()
+      );
+
+      allow list: if (isApprovedUser() && existing().memberUid == request.auth.uid) ||
+        isFinanceOfficer() ||
+        isSecretary();
+
+      allow create: if isVerified() && isValidId(loanId) &&
+        isValidLoanRecord(incoming()) &&
+        (
+          (isApprovedUser() &&
+            incoming().memberUid == request.auth.uid &&
+            incoming().status in ['pending_treasurer_review', 'pending_review'] &&
+            incoming().reviewedByUid == '' &&
+            incoming().reviewedByName == '' &&
+            !('disbursedDate' in incoming()) &&
+            !('clearanceCertificateId' in incoming())
+          ) ||
+          (isTreasurer() &&
+            isApprovedMemberUid(incoming().memberUid) &&
+            incoming().status in ['pending_treasurer_review', 'pending_review']
+          )
+        ) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerified() && isValidId(loanId) &&
+        isValidLoanRecord(incoming()) &&
+        incoming().memberUid == existing().memberUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          // Member clarification resubmission (cannot review or self-approve)
+          (isApprovedUser() &&
+            existing().memberUid == request.auth.uid &&
+            existing().status == 'clarification_requested' &&
+            incoming().status == 'pending_treasurer_review' &&
+            incoming().principalKes == existing().principalKes &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'purpose', 'repaymentSourceCategory', 'declaredMonthlyCapacityKes',
+              'repaymentFrequency', 'proposedInstallmentKes', 'proposedDurationMonths',
+              'affordabilityFlag', 'status', 'updatedAt'
+            ])
+          ) ||
+          // Treasurer Stage 1 Review & Assessment (cannot finalize approval/rejection or self-review)
+          (isTreasurer() &&
+            existing().memberUid != request.auth.uid &&
+            existing().status in ['pending_treasurer_review', 'pending_review', 'clarification_requested'] &&
+            incoming().status in ['pending_chairperson_review', 'clarification_requested'] &&
+            (!('treasurerReviewedByUid' in incoming()) || incoming().treasurerReviewedByUid == request.auth.uid)
+          ) ||
+          // Chairperson Stage 2 Final Approval / Rejection (never self-approve own loan)
+          (isChairperson() &&
+            existing().memberUid != request.auth.uid &&
+            existing().status in ['pending_chairperson_review', 'pending_treasurer_review', 'pending_review', 'clarification_requested'] &&
+            incoming().status in ['approved', 'rejected', 'clarification_requested'] &&
+            incoming().reviewedByUid == request.auth.uid
+          ) ||
+          // Treasurer Disbursement (strictly once from 'approved' -> 'disbursed'; blocks double disbursement)
+          (isTreasurer() &&
+            existing().memberUid != request.auth.uid &&
+            existing().status == 'approved' &&
+            incoming().status == 'disbursed' &&
+            incoming().principalKes == existing().principalKes &&
+            (!('disbursedByUid' in incoming()) || incoming().disbursedByUid == request.auth.uid)
+          ) ||
+          // Treasurer Repayment / Overdue / Clearance status updates on active disbursed loans
+          (isTreasurer() &&
+            existing().memberUid != request.auth.uid &&
+            existing().status in ['disbursed', 'overdue', 'repaid_clearance_pending', 'repaid'] &&
+            incoming().status in ['disbursed', 'overdue', 'repaid_clearance_pending', 'repaid', 'cleared'] &&
+            incoming().principalKes == existing().principalKes &&
+            (
+              !('recoveryStatus' in incoming()) ||
+              incoming().recoveryStatus == existing().recoveryStatus ||
+              incoming().recoveryStatus == '' ||
+              incoming().recoveryStatus == 'none' ||
+              (incoming().recoveryStatus == 'requested_by_treasurer' &&
+                incoming().recoveryRequestedByUid == request.auth.uid &&
+                incoming().recoveryApprovedByUid == '') ||
+              (existing().recoveryStatus == 'requested_by_chairperson' &&
+                incoming().recoveryStatus == 'executed' &&
+                existing().recoveryRequestedByUid != request.auth.uid &&
+                incoming().recoveryApprovedByUid == request.auth.uid)
+            )
+          ) ||
+          // Chairperson Overdue Oversight & Dual-Officer Savings Recovery Counter-Approval
+          (isChairperson() &&
+            existing().memberUid != request.auth.uid &&
+            existing().status in ['disbursed', 'overdue'] &&
+            incoming().status in ['disbursed', 'overdue', 'repaid_clearance_pending', 'repaid'] &&
+            incoming().principalKes == existing().principalKes &&
+            (
+              (incoming().recoveryStatus == 'requested_by_chairperson' &&
+                incoming().recoveryRequestedByUid == request.auth.uid &&
+                incoming().recoveryApprovedByUid == '') ||
+              (existing().recoveryStatus == 'requested_by_treasurer' &&
+                incoming().recoveryStatus == 'executed' &&
+                existing().recoveryRequestedByUid != request.auth.uid &&
+                incoming().recoveryApprovedByUid == request.auth.uid) ||
+              (incoming().diff(existing()).affectedKeys().hasOnly(['followUpDecision', 'followUpUpdatedByName', 'status', 'updatedAt']))
+            )
+          )
+        );
+
+      allow delete: if false;
+    }
+
+    // 10. Loan Repayments
+    match /repayments/{repaymentId} {
+      allow get: if isValidId(repaymentId) && (
+        (isApprovedUser() && existing().memberUid == request.auth.uid) ||
+        isFinanceOfficer()
+      );
+
+      allow list: if (isApprovedUser() && existing().memberUid == request.auth.uid) ||
+        isFinanceOfficer();
+
+      allow create: if isVerified() && isValidId(repaymentId) &&
+        isValidRepaymentRecord(incoming()) &&
+        isFinanceOfficer() &&
+        exists(/databases/$(database)/documents/loans/$(incoming().loanId)) &&
+        incoming().recordedByUid == request.auth.uid &&
+        incoming().createdAt == request.time;
+
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // 11. Announcements (with Nairobi timestamp, audience isolation & archival control)
+    match /announcements/{announcementId} {
+      allow get: if isValidId(announcementId) && (
+        isOfficer() ||
+        (isApprovedUser() &&
+          (!('intendedAudience' in existing()) || existing().intendedAudience in ['all_approved', 'members_only']) &&
+          (!('recipientUids' in existing()) || existing().recipientUids.size() == 0 || request.auth.uid in existing().recipientUids))
+      );
+
+      allow list: if isOfficer() ||
+        (isApprovedUser() && existing().intendedAudience in ['all_approved', 'members_only']);
+
+      allow create: if isVerified() && isValidId(announcementId) &&
+        isValidAnnouncementRecord(incoming()) &&
+        isOfficer() &&
+        incoming().authorUid == request.auth.uid &&
+        (!('status' in incoming()) || incoming().status == 'active') &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerified() && isValidId(announcementId) &&
+        isValidAnnouncementRecord(incoming()) &&
+        incoming().authorUid == existing().authorUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          (
+            (isChairperson() || isAdmin() || (isOfficer() && existing().authorUid == request.auth.uid)) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['title', 'body', 'category', 'pinned', 'updatedAt'])
+          ) ||
+          (
+            isOfficer() &&
+            incoming().status == 'archived' &&
+            incoming().archivedByUid == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'archivedAtIso', 'archivedByUid', 'updatedAt'])
+          )
+        );
+
+      allow delete: if isChairperson() || isAdmin();
+    }
+
+    // 12. Immutable Audit Logs
+    match /auditLogs/{logId} {
+      allow get: if isValidId(logId) && isOfficer();
+      allow list: if isOfficer();
+
+      allow create: if isVerified() && isValidId(logId) &&
+        isValidAuditLogRecord(incoming()) &&
+        isOfficer() &&
+        incoming().actorUid == request.auth.uid &&
+        incoming().createdAt == request.time;
+
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // 13. Weekly Monday Meeting Attendance Check-Ins & Chairperson Penalty Confirmation
+    match /attendance/{attendanceId} {
+      allow get: if isValidId(attendanceId) && isVerified() && (
+        isOfficer() ||
+        attendanceId.matches('^20[0-9]{2}-[0-9]{2}-[0-9]{2}_' + request.auth.uid + '$') ||
+        (resource != null && existing().memberUid == request.auth.uid)
+      );
+
+      allow list: if isVerified() && (
+        (resource != null && existing().memberUid == request.auth.uid) ||
+        isOfficer()
+      );
+
+      allow create: if isVerified() && isValidId(attendanceId) &&
+        isValidAttendanceCheckIn(incoming()) &&
+        incoming().checkedInAt == request.time &&
+        incoming().updatedAt == request.time &&
+        incoming().recordedByUid == request.auth.uid &&
+        incoming().chairDecision == 'pending' &&
+        incoming().penaltyKes == 0 &&
+        incoming().penaltyTxId == '' &&
+        incoming().reviewedByUid == '' &&
+        incoming().reviewedByName == '' &&
+        incoming().reviewNote == '' &&
+        (
+          (
+            incoming().memberUid == request.auth.uid &&
+            attendanceId == (incoming().weekDate + '_' + request.auth.uid)
+          ) ||
+          (isSecretary() || isChairperson() || isAdmin())
+        );
+
+      allow update: if isVerified() && isValidId(attendanceId) &&
+        isValidAttendanceCheckIn(incoming()) &&
+        incoming().weekDate == existing().weekDate &&
+        incoming().memberUid == existing().memberUid &&
+        incoming().memberName == existing().memberName &&
+        incoming().recordedByUid == existing().recordedByUid &&
+        incoming().checkedInAt == existing().checkedInAt &&
+        incoming().updatedAt == request.time &&
+        (
+          (
+            isApprovedUser() &&
+            (!('chairDecision' in existing()) || existing().chairDecision == 'pending') &&
+            existing().penaltyTxId == '' &&
+            existing().memberUid == request.auth.uid &&
+            incoming().chairDecision == 'pending' &&
+            incoming().penaltyKes == 0 &&
+            incoming().penaltyTxId == '' &&
+            incoming().reviewedByUid == '' &&
+            incoming().reviewedByName == '' &&
+            incoming().reviewNote == '' &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'proposedPenaltyKes', 'chairDecision', 'notes', 'updatedAt'
+            ]) &&
+            (
+              (incoming().status == 'present' && incoming().proposedPenaltyKes == 0) ||
+              (incoming().status == 'absent_apology' && incoming().proposedPenaltyKes == 0 && incoming().notes.size() >= 3) ||
+              (incoming().status == 'late' && (isConfiguredLatePenalty(incoming().proposedPenaltyKes) || incoming().proposedPenaltyKes == 50))
+            )
+          ) ||
+          (
+            (isChairperson() || isAdmin()) &&
+            (!('chairDecision' in existing()) || existing().chairDecision == 'pending') &&
+            existing().penaltyTxId == '' &&
+            incoming().reviewedByUid == request.auth.uid &&
+            incoming().reviewedByName.size() >= 2 &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'penaltyKes', 'proposedPenaltyKes', 'penaltyTxId',
+              'chairDecision', 'reviewedByUid', 'reviewedByName', 'reviewNote',
+              'notes', 'updatedAt'
+            ]) &&
+            (
+              (incoming().chairDecision == 'confirmed_present' &&
+                incoming().status == 'present' &&
+                incoming().penaltyKes == 0 &&
+                incoming().penaltyTxId == ''
+              ) ||
+              (incoming().chairDecision == 'waived' &&
+                incoming().penaltyKes == 0 &&
+                incoming().penaltyTxId == ''
+              ) ||
+              (incoming().chairDecision == 'penalty_accepted' &&
+                incoming().status in ['late', 'absent_cutoff'] &&
+                (
+                  (incoming().status == 'late' && isConfiguredLatePenalty(incoming().penaltyKes)) ||
+                  (incoming().status == 'absent_cutoff' && isConfiguredAbsencePenalty(incoming().penaltyKes))
+                ) &&
+                (incoming().penaltyKes == 0 ||
+                  (incoming().penaltyTxId == ('att_' + attendanceId) &&
+                    existsAfter(/databases/$(database)/documents/transactions/$(incoming().penaltyTxId))))
+              )
+            )
+          ) ||
+          (
+            isFinanceOfficer() &&
+            (!('chairDecision' in existing()) || incoming().chairDecision == existing().chairDecision) &&
+            incoming().status == existing().status &&
+            incoming().penaltyKes == existing().penaltyKes &&
+            incoming().penaltyTxId == existing().penaltyTxId &&
+            incoming().reviewedByUid == existing().reviewedByUid &&
+            incoming().reviewedByName == existing().reviewedByName &&
+            incoming().reviewNote == existing().reviewNote &&
+            incoming().notes == existing().notes &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'finePaid', 'paid', 'fineStatus', 'paidReceiptNumber', 'paidReferenceCode', 'paidAt', 'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if false;
+    }
+
+    // 14. SAVA Approved Knowledge Base Documents (Strictly Web Admin Only)
+    match /kbDocuments/{docId} {
+      allow get: if isValidId(docId) && isAdmin();
+      allow list: if isAdmin() && existing().approvalStatus in ['draft', 'approved', 'archived'];
+
+      allow create: if isVerified() && isValidId(docId) &&
+        isAdmin() &&
+        isValidKbDocument(incoming()) &&
+        incoming().createdByUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerified() && isValidId(docId) &&
+        isAdmin() &&
+        isValidKbDocument(incoming()) &&
+        incoming().createdByUid == existing().createdByUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().version >= existing().version;
+
+      allow delete: if isVerified() && isValidId(docId) && isAdmin();
+    }
+
+    // 15. SAVA Indexed Knowledge Chunks (Admin Manages; Approved Members Read Approved Only)
+    match /kbChunks/{chunkId} {
+      allow get: if isValidId(chunkId) && (
+        isAdmin() ||
+        (isApprovedUser() && existing().approvalStatus == 'approved' && existing().visibility in ['public', 'member_approved'])
+      );
+
+      allow list: if isAdmin() ||
+        (isApprovedUser() && existing().approvalStatus == 'approved' && existing().visibility in ['public', 'member_approved']);
+
+      allow create: if isVerified() && isValidId(chunkId) &&
+        isAdmin() &&
+        isValidKbChunk(incoming()) &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerified() && isValidId(chunkId) &&
+        isAdmin() &&
+        isValidKbChunk(incoming()) &&
+        incoming().docId == existing().docId &&
+        incoming().updatedAt == request.time;
+
+      allow delete: if isVerified() && isValidId(chunkId) && isAdmin();
+    }
+
+    // 16. SAVA User Feedback & Unresolved Questions (Web Admin Manages Review)
+    match /savaFeedback/{feedbackId} {
+      allow get: if isValidId(feedbackId) && isAdmin();
+      allow list: if isAdmin() && existing().rating in ['helpful', 'not_helpful'];
+
+      allow create: if isVerified() && isValidId(feedbackId) &&
+        isApprovedUser() &&
+        isValidSavaFeedback(incoming()) &&
+        incoming().callerUid == request.auth.uid &&
+        incoming().resolvedByOfficial == false &&
+        incoming().createdAt == request.time;
+
+      allow update: if isVerified() && isValidId(feedbackId) &&
+        isAdmin() &&
+        isValidSavaFeedback(incoming()) &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['resolvedByOfficial']);
+
+      allow delete: if false;
+    }
+
+    // 17. SAVA Server-Only Rate Limits & Response Cache
+    match /savaRateLimits/{bucketId} {
+      allow read, write: if false;
+    }
+
+    match /savaCache/{cacheId} {
+      allow read, write: if false;
+    }
+
+    // 18. Official Loan Clearance Certificates (Immutable; Owner + Finance Officers)
+    match /loanClearanceCertificates/{certId} {
+      allow get: if isValidId(certId) && (
+        isFinanceOfficer() ||
+        (isApprovedUser() && resource != null && existing().memberUid == request.auth.uid)
+      );
+
+      allow list: if (isApprovedUser() && existing().memberUid == request.auth.uid) ||
+        isFinanceOfficer();
+
+      allow create: if isVerified() && isValidId(certId) &&
+        isTreasurer() &&
+        isValidLoanClearanceCertificate(incoming()) &&
+        exists(/databases/$(database)/documents/loans/$(incoming().loanId)) &&
+        incoming().memberUid != request.auth.uid &&
+        incoming().authorizedByUid == request.auth.uid &&
+        incoming().createdAt == request.time;
+
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // 19. Scoped In-App Notifications & Deduplicated Reminders
+    match /notifications/{notificationId} {
+      allow get: if isValidId(notificationId) && isApprovedUser() && (
+        resource == null ||
+        existing().targetUid == request.auth.uid ||
+        isFinanceOfficer()
+      );
+
+      allow list: if isApprovedUser() && (
+        existing().targetUid == request.auth.uid ||
+        isFinanceOfficer()
+      );
+
+      allow create: if isVerified() && isValidId(notificationId) &&
+        isApprovedUser() &&
+        isValidNotification(incoming()) &&
+        incoming().senderUid == request.auth.uid &&
+        incoming().read == false &&
+        incoming().createdAt == request.time &&
+        (
+          isOfficer() ||
+          incoming().targetUid == request.auth.uid ||
+          (exists(userDocPath(incoming().targetUid)) &&
+            get(userDocPath(incoming().targetUid)).data.role in ['treasurer', 'assistant_treasurer', 'chairperson', 'secretary', 'admin'])
+        );
+
+      allow update: if isVerified() && isValidId(notificationId) &&
+        isApprovedUser() &&
+        (existing().targetUid == request.auth.uid || isFinanceOfficer()) &&
+        incoming().targetUid == existing().targetUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['read']) &&
+        incoming().read is bool;
+
+      allow delete: if false;
+    }
+
+    // 20. Fraud & Anomaly Alerts (Officer Review Queue + Audit Resolution)
+    match /fraudAlerts/{alertId} {
+      allow get: if isValidId(alertId) && isFinanceOfficer();
+      allow list: if isFinanceOfficer();
+
+      allow create: if isVerified() && isValidId(alertId) &&
+        isApprovedUser() &&
+        isValidFraudAlert(incoming()) &&
+        incoming().detectedByUid == request.auth.uid &&
+        incoming().status in ['OPEN', 'UNDER_REVIEW'] &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerified() && isValidId(alertId) &&
+        isFinanceOfficer() &&
+        isValidFraudAlert(incoming()) &&
+        incoming().alertCode == existing().alertCode &&
+        incoming().anomalyType == existing().anomalyType &&
+        incoming().detectedByUid == existing().detectedByUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().resolvedByUid == request.auth.uid &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'resolutionNote', 'resolvedByUid', 'resolvedByName', 'updatedAt'
+        ]);
+
+      allow delete: if false;
+    }
+
+    // 21. Immutable Notice Read Receipts (Auto-Clear per User Upon Viewing)
+    match /noticeReceipts/{receiptId} {
+      allow get: if isValidId(receiptId) && isVerified() && (
+        isOfficer() ||
+        receiptId.matches('^[a-zA-Z0-9_\\-]+_' + request.auth.uid + '$') ||
+        (resource != null && existing().uid == request.auth.uid)
+      );
+
+      allow list: if isVerified() && (
+        (resource != null && existing().uid == request.auth.uid) ||
+        isOfficer()
+      );
+
+      allow create: if isVerified() && isValidId(receiptId) &&
+        isValidNoticeReceipt(incoming()) &&
+        receiptId == (incoming().noticeId + '_' + request.auth.uid) &&
+        incoming().uid == request.auth.uid &&
+        incoming().acknowledgedAt == request.time;
+
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // 22. Prospective Membership Applications (Public Submit -> Chairperson/Admin Screen Only)
+    match /membershipApplications/{applicationId} {
+      allow get: if isValidId(applicationId) && (isChairperson() || isSecretary() || isAdmin());
+      allow list: if isChairperson() || isSecretary() || isAdmin();
+
+      allow create: if isValidId(applicationId) &&
+        isValidMembershipApplication(incoming()) &&
+        incoming().status == 'pending_review' &&
+        incoming().referrerVerificationStatus == 'pending' &&
+        incoming().interviewStatus == 'not_scheduled' &&
+        incoming().interviewNotes == '' &&
+        incoming().decisionReason == '' &&
+        incoming().reviewedByUid == '' &&
+        incoming().reviewedByName == '' &&
+        incoming().reviewedAtIso == '' &&
+        incoming().acceptedRules == true &&
+        incoming().confirmedTruthfulness == true &&
+        incoming().acceptedPrivacyDraft == true &&
+        incoming().acknowledgedLoanTenureRule == true &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerified() && isValidId(applicationId) &&
+        (isChairperson() || isAdmin()) &&
+        isValidMembershipApplication(incoming()) &&
+        incoming().fullName == existing().fullName &&
+        incoming().phone == existing().phone &&
+        incoming().email == existing().email &&
+        incoming().reason == existing().reason &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().reviewedByUid == request.auth.uid &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'referrerVerificationStatus', 'interviewStatus',
+          'interviewNotes', 'decisionReason', 'reviewedByUid',
+          'reviewedByName', 'reviewedAtIso', 'updatedAt'
+        ]);
+
+      allow delete: if false;
+    }
+
+    // 23. Member Payment Initiation & Treasurer Verification Requests
+    match /paymentRequests/{requestId} {
+      allow get: if isValidId(requestId) && (
+        (isApprovedUser() && existing().memberUid == request.auth.uid) ||
+        isFinanceOfficer()
+      );
+
+      allow list: if (isApprovedUser() && existing().memberUid == request.auth.uid) ||
+        isFinanceOfficer();
+
+      allow create: if isVerified() && isValidId(requestId) &&
+        isApprovedUser() &&
+        isValidPaymentRequest(incoming()) &&
+        incoming().memberUid == request.auth.uid &&
+        incoming().status == 'initiated' &&
+        (!('ussdStatus' in incoming()) || incoming().ussdStatus in ['not_started', 'ussd_triggered']) &&
+        (!('reconciliationStatus' in incoming()) || incoming().reconciliationStatus == 'pending') &&
+        (!('mpesaCode' in incoming()) || incoming().mpesaCode == '') &&
+        (!('rejectionReason' in incoming()) || incoming().rejectionReason == '') &&
+        (!('submittedAt' in incoming()) || incoming().submittedAt == null) &&
+        (!('verifiedByUid' in incoming()) || incoming().verifiedByUid == '') &&
+        (!('verifiedByName' in incoming()) || incoming().verifiedByName == '') &&
+        (!('verifiedAt' in incoming()) || incoming().verifiedAt == null) &&
+        (!('postedEntityType' in incoming()) || incoming().postedEntityType == '') &&
+        (!('postedEntityId' in incoming()) || incoming().postedEntityId == '') &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerified() && isValidId(requestId) &&
+        (!('memberUid' in existing()) || incoming().memberUid == existing().memberUid) &&
+        (!('memberName' in existing()) || incoming().memberName == existing().memberName) &&
+        (!('memberCode' in existing()) || incoming().memberCode == existing().memberCode) &&
+        (!('category' in existing()) || incoming().category == existing().category) &&
+        (!('amountKes' in existing()) || incoming().amountKes == existing().amountKes) &&
+        (!('source' in existing()) || incoming().source == existing().source) &&
+        (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt) &&
+        incoming().updatedAt == request.time &&
+        (
+          (
+            isApprovedUser() &&
+            isValidPaymentRequest(incoming()) &&
+            existing().memberUid == request.auth.uid &&
+            existing().status in ['initiated', 'awaiting_verification'] &&
+            (!('treasurerName' in existing()) || incoming().treasurerName == existing().treasurerName) &&
+            (!('treasurerPhone' in existing()) || incoming().treasurerPhone == existing().treasurerPhone) &&
+            (!('notes' in existing()) || incoming().notes == existing().notes) &&
+            (!('relatedEntityType' in existing()) || incoming().relatedEntityType == existing().relatedEntityType) &&
+            (!('relatedEntityId' in existing()) || incoming().relatedEntityId == existing().relatedEntityId) &&
+            (!('selectedSimSlot' in existing()) || incoming().selectedSimSlot == existing().selectedSimSlot) &&
+            (!('rejectionReason' in existing()) || incoming().rejectionReason == existing().rejectionReason) &&
+            (!('verifiedByUid' in existing()) || incoming().verifiedByUid == existing().verifiedByUid) &&
+            (!('verifiedByName' in existing()) || incoming().verifiedByName == existing().verifiedByName) &&
+            (!('verifiedAt' in existing()) || incoming().verifiedAt == existing().verifiedAt) &&
+            (!('postedEntityType' in existing()) || incoming().postedEntityType == existing().postedEntityType) &&
+            (!('postedEntityId' in existing()) || incoming().postedEntityId == existing().postedEntityId) &&
+            (
+              (
+                incoming().status == 'awaiting_verification' &&
+                incoming().mpesaCode.size() >= 4 &&
+                incoming().submittedAt == request.time &&
+                (!('ussdStatus' in incoming()) || incoming().ussdStatus in ['not_started', 'ussd_triggered', 'member_confirmed']) &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'mpesaCode', 'submittedAt', 'status', 'ussdStatus', 'updatedAt'
+                ])
+              ) ||
+              (
+                incoming().status == existing().status &&
+                (!('mpesaCode' in existing()) || incoming().mpesaCode == existing().mpesaCode) &&
+                (!('submittedAt' in existing()) || incoming().submittedAt == existing().submittedAt) &&
+                incoming().ussdStatus in ['not_started', 'ussd_triggered', 'member_confirmed'] &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'ussdStatus', 'updatedAt'
+                ])
+              ) ||
+              (
+                incoming().status == 'cancelled' &&
+                (!('ussdStatus' in incoming()) || incoming().ussdStatus == 'cancelled') &&
+                (!('reconciliationStatus' in incoming()) || incoming().reconciliationStatus == 'rejected') &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'status', 'ussdStatus', 'reconciliationStatus', 'updatedAt'
+                ])
+              )
+            )
+          ) ||
+          (
+            isFinanceOfficer() &&
+            existing().status in ['initiated', 'awaiting_verification', 'under_review'] &&
+            (
+              (
+                incoming().status == 'under_review' &&
+                (!('reconciliationStatus' in incoming()) || incoming().reconciliationStatus in ['pending', 'sms_detected', 'matched_needs_review']) &&
+                (!('mpesaCode' in incoming()) || (incoming().mpesaCode is string && incoming().mpesaCode.size() <= 40)) &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'status', 'reconciliationStatus', 'mpesaCode', 'updatedAt'
+                ])
+              ) ||
+              (
+                incoming().status == 'rejected' &&
+                (!('reconciliationStatus' in incoming()) || incoming().reconciliationStatus == 'rejected') &&
+                incoming().rejectionReason is string &&
+                incoming().rejectionReason.size() >= 2 &&
+                incoming().rejectionReason.size() <= 300 &&
+                incoming().verifiedByUid == request.auth.uid &&
+                incoming().verifiedByName is string &&
+                incoming().verifiedByName.size() >= 2 &&
+                incoming().verifiedByName.size() <= 80 &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'status', 'reconciliationStatus', 'rejectionReason', 'verifiedByUid', 'verifiedByName', 'updatedAt'
+                ])
+              ) ||
+              (
+                incoming().status == 'verified' &&
+                (!('reconciliationStatus' in incoming()) || incoming().reconciliationStatus == 'verified_posted') &&
+                incoming().mpesaCode is string &&
+                incoming().mpesaCode.size() >= 4 &&
+                incoming().mpesaCode.size() <= 40 &&
+                incoming().verifiedByUid == request.auth.uid &&
+                incoming().verifiedByName is string &&
+                incoming().verifiedByName.size() >= 2 &&
+                incoming().verifiedByName.size() <= 80 &&
+                incoming().verifiedAt == request.time &&
+                incoming().postedEntityType in ['contribution', 'repayment', 'transaction'] &&
+                incoming().postedEntityId is string &&
+                incoming().postedEntityId.size() >= 1 &&
+                incoming().postedEntityId.size() <= 128 &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'status', 'reconciliationStatus', 'mpesaCode',
+                  'verifiedByUid', 'verifiedByName', 'verifiedAt',
+                  'postedEntityType', 'postedEntityId', 'updatedAt'
+                ])
+              )
+            )
+          )
+        );
+
+      allow delete: if false;
+    }
+
+    // 24. Allies Treasurer Detected M-Pesa Submissions (Finance Officers Read & Write)
+    match /treasurerSubmissions/{submissionId} {
+      allow get: if isValidId(submissionId) && isFinanceOfficer();
+      allow list: if isFinanceOfficer();
+
+      allow create: if isVerified() && isValidId(submissionId) &&
+        isFinanceOfficer() &&
+        isValidTreasurerSubmission(incoming()) &&
+        incoming().submittedByUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (
+          (
+            incoming().processingStatus in ['pending_review', 'auto_eligible', 'duplicate_blocked'] &&
+            (!('rejectionReason' in incoming()) || incoming().rejectionReason == '') &&
+            (!('verifiedByUid' in incoming()) || incoming().verifiedByUid == '') &&
+            (!('verifiedByName' in incoming()) || incoming().verifiedByName == '') &&
+            (!('verifiedAt' in incoming()) || incoming().verifiedAt == null) &&
+            (!('postedEntityType' in incoming()) || incoming().postedEntityType == '') &&
+            (!('postedEntityId' in incoming()) || incoming().postedEntityId == '') &&
+            (!('receiptNumber' in incoming()) || incoming().receiptNumber == '')
+          ) ||
+          (
+            incoming().processingStatus == 'verified' &&
+            incoming().verifiedByUid == request.auth.uid &&
+            incoming().verifiedByName.size() >= 2 &&
+            incoming().verifiedAt == request.time &&
+            incoming().postedEntityType in ['contribution', 'repayment', 'transaction'] &&
+            incoming().postedEntityId.size() >= 1 &&
+            incoming().receiptNumber.size() >= 1
+          )
+        );
+
+      allow update: if isVerified() && isValidId(submissionId) &&
+        isFinanceOfficer() &&
+        treasurerSubmissionImmutableFieldsUnchanged() &&
+        existing().processingStatus in ['pending_review', 'auto_eligible', 'duplicate_blocked'] &&
+        incoming().updatedAt == request.time &&
+        (
+          (
+            incoming().processingStatus in ['pending_review', 'auto_eligible'] &&
+            (!('verifiedByUid' in existing()) || incoming().verifiedByUid == existing().verifiedByUid) &&
+            (!('verifiedByName' in existing()) || incoming().verifiedByName == existing().verifiedByName) &&
+            (!('verifiedAt' in existing()) || incoming().verifiedAt == existing().verifiedAt) &&
+            (!('postedEntityType' in existing()) || incoming().postedEntityType == existing().postedEntityType) &&
+            (!('postedEntityId' in existing()) || incoming().postedEntityId == existing().postedEntityId) &&
+            (!('receiptNumber' in existing()) || incoming().receiptNumber == existing().receiptNumber) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'allocatedCategory', 'matchedRequestId', 'matchedMemberUid', 'matchedMemberName',
+              'matchingResult', 'matchingConfidence', 'matchingExplanation',
+              'candidateRequestIds', 'processingStatus', 'updatedAt'
+            ])
+          ) ||
+          (
+            incoming().processingStatus in ['rejected', 'duplicate_blocked'] &&
+            incoming().rejectionReason is string &&
+            incoming().rejectionReason.size() >= 2 &&
+            incoming().rejectionReason.size() <= 300 &&
+            incoming().verifiedByUid == request.auth.uid &&
+            incoming().verifiedByName is string &&
+            incoming().verifiedByName.size() >= 2 &&
+            incoming().verifiedByName.size() <= 80 &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'processingStatus', 'rejectionReason', 'verifiedByUid', 'verifiedByName', 'updatedAt'
+            ])
+          ) ||
+          (
+            incoming().processingStatus == 'verified' &&
+            (!('allocatedCategory' in incoming()) || incoming().allocatedCategory in ['', 'contribution', 'penalty_late', 'penalty_absence', 'loan_repayment', 'group_growth', 'individual_savings']) &&
+            (!('matchingResult' in incoming()) || incoming().matchingResult in ['', 'exact_match', 'ambiguous_review', 'unmatched', 'duplicate_reference', 'mismatch']) &&
+            incoming().verifiedByUid == request.auth.uid &&
+            incoming().verifiedByName is string &&
+            incoming().verifiedByName.size() >= 2 &&
+            incoming().verifiedByName.size() <= 80 &&
+            incoming().verifiedAt == request.time &&
+            incoming().postedEntityType in ['contribution', 'repayment', 'transaction'] &&
+            incoming().postedEntityId is string &&
+            incoming().postedEntityId.size() >= 1 &&
+            incoming().postedEntityId.size() <= 128 &&
+            incoming().receiptNumber is string &&
+            incoming().receiptNumber.size() >= 1 &&
+            incoming().receiptNumber.size() <= 40 &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'allocatedCategory', 'matchedRequestId', 'matchedMemberUid', 'matchedMemberName',
+              'matchingResult', 'matchingConfidence', 'matchingExplanation',
+              'processingStatus', 'verifiedByUid', 'verifiedByName', 'verifiedAt',
+              'postedEntityType', 'postedEntityId', 'receiptNumber', 'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if false;
+    }
+
+    // 25. Meeting RSVPs & Apologies (Website + AllyMember Sync)
+    match /meetingResponses/{responseId} {
+      allow get: if isValidId(responseId) && isVerified() && (
+        isOfficer() ||
+        responseId.matches('^[a-zA-Z0-9_\\-]+_' + request.auth.uid + '$') ||
+        (resource != null && existing().memberUid == request.auth.uid)
+      );
+
+      allow list: if isVerified() && (isOfficer() || (resource != null && existing().memberUid == request.auth.uid));
+
+      allow create: if isVerified() && isValidId(responseId) &&
+        isValidMeetingResponse(incoming()) &&
+        incoming().memberUid == request.auth.uid &&
+        responseId == (incoming().meetingId + '_' + request.auth.uid) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerified() && isValidId(responseId) &&
+        existing().memberUid == request.auth.uid &&
+        isValidMeetingResponse(incoming()) &&
+        incoming().meetingId == existing().meetingId &&
+        incoming().memberUid == existing().memberUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'meetingNumber', 'meetingDate', 'memberName', 'memberCode',
+          'responseStatus', 'apologyReason', 'source', 'updatedAt'
+        ]);
+
+      allow delete: if false;
+    }
+
+    // 26. SMS, Push & In-App Notification Delivery Audit Logs
+    match /notificationDeliveryLogs/{logId} {
+      allow get: if isValidId(logId) && isApprovedUser() && (
+        isOfficer() ||
+        (resource != null && existing().memberUid == request.auth.uid)
+      );
+
+      allow list: if isApprovedUser() && (
+        isOfficer() ||
+        existing().memberUid == request.auth.uid
+      );
+
+      allow create: if isVerified() && isValidId(logId) &&
+        isApprovedUser() &&
+        isOfficer() &&
+        isValidNotificationDeliveryLog(incoming()) &&
+        incoming().triggeredByUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerified() && isValidId(logId) &&
+        isApprovedUser() &&
+        isValidNotificationDeliveryLog(incoming()) &&
+        incoming().memberUid == existing().memberUid &&
+        incoming().triggeredByUid == existing().triggeredByUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          (isOfficer() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'recipientPhone', 'providerName', 'externalMessageId',
+              'failureReason', 'sentAtIso', 'deliveredAtIso', 'updatedAt'
+            ])
+          ) ||
+          (existing().memberUid == request.auth.uid &&
+            incoming().status == 'read' &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'deliveredAtIso', 'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if false;
+    }
+
+    // 27. Allies Dispatch & SAVA Automated SMS Queue / Deduplication Logs (Zero Phone Numbers Stored)
+    match /smsDispatchLogs/{dispatchId} {
+      allow get: if isValidId(dispatchId) && isOfficer();
+      allow list: if isOfficer();
+
+      allow create: if isVerified() && isValidId(dispatchId) &&
+        isOfficer() &&
+        isValidSmsDispatchLog(incoming()) &&
+        incoming().triggeredByUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerified() && isValidId(dispatchId) &&
+        isOfficer() &&
+        isValidSmsDispatchLog(incoming()) &&
+        incoming().eventKey == existing().eventKey &&
+        incoming().memberUid == existing().memberUid &&
+        incoming().source == existing().source &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'message', 'scheduledForIso', 'sentAtIso',
+          'failureReason', 'simSlot', 'recipientPhone', 'updatedAt'
+        ]);
+
+      allow delete: if false;
+    }
+
+    // 28. Success Allies Connect Video Meetings
+    match /connectMeetings/{meetingId} {
+      allow get: if isValidId(meetingId) && isApprovedUser();
+      allow list: if isApprovedUser();
+
+      allow create: if isVerified() && isValidId(meetingId) &&
+        (isChairperson() || isSecretary()) &&
+        isValidConnectMeeting(incoming()) &&
+        incoming().meetingId == meetingId &&
+        incoming().roomName == meetingId &&
+        incoming().createdByUid == request.auth.uid &&
+        incoming().recordingActive == false &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerified() && isValidId(meetingId) &&
+        isValidConnectMeeting(incoming()) &&
+        incoming().meetingId == existing().meetingId &&
+        incoming().roomName == existing().roomName &&
+        incoming().joinUrl == existing().joinUrl &&
+        incoming().createdByUid == existing().createdByUid &&
+        incoming().createdAtIso == existing().createdAtIso &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          (
+            isChairperson() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'title', 'description', 'agenda', 'scheduledDate', 'startTime',
+              'expectedDurationMinutes', 'status', 'admissionMode',
+              'allowMemberScreenShare', 'secretaryCanRecord', 'allowedPresenterUids',
+              'admittedUids', 'activeRecordingId', 'recordingActive', 'recordingCount',
+              'minutesGenerated', 'linkedMinutesId', 'linkedGroupMeetingId',
+              'startedAtIso', 'endedAtIso', 'endedByUid', 'endedByName', 'updatedAt'
+            ])
+          ) ||
+          (
+            isSecretary() &&
+            incoming().status in ['scheduled', 'live'] &&
+            incoming().admittedUids == existing().admittedUids &&
+            incoming().allowMemberScreenShare == existing().allowMemberScreenShare &&
+            incoming().allowedPresenterUids == existing().allowedPresenterUids &&
+            incoming().secretaryCanRecord == existing().secretaryCanRecord &&
+            incoming().endedByUid == existing().endedByUid &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'title', 'description', 'agenda', 'scheduledDate', 'startTime',
+              'expectedDurationMinutes', 'status', 'startedAtIso',
+              'activeRecordingId', 'recordingActive', 'recordingCount',
+              'minutesGenerated', 'linkedMinutesId', 'linkedGroupMeetingId', 'updatedAt'
+            ])
+          ) ||
+          (
+            isApprovedUser() &&
+            existing().recordingActive == true &&
+            incoming().recordingActive == false &&
+            incoming().activeRecordingId == '' &&
+            exists(/databases/$(database)/documents/connectConsents/$(meetingId + '_' + request.auth.uid)) &&
+            get(/databases/$(database)/documents/connectConsents/$(meetingId + '_' + request.auth.uid)).data.recordingConsent == 'withdrawn' &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'recordingActive', 'activeRecordingId', 'recordingCount', 'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if false;
+    }
+
+    // 29. Success Allies Connect Live Participants & Waiting Room Presence
+    match /connectParticipants/{participantId} {
+      allow get: if isValidId(participantId) && isApprovedUser();
+      allow list: if isApprovedUser();
+
+      allow create: if isVerified() && isValidId(participantId) &&
+        isApprovedUser() &&
+        isValidConnectParticipant(incoming()) &&
+        participantId == (incoming().meetingId + '_' + request.auth.uid) &&
+        incoming().memberUid == request.auth.uid &&
+        incoming().role == callerUser().role &&
+        exists(/databases/$(database)/documents/connectMeetings/$(incoming().meetingId)) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerified() && isValidId(participantId) &&
+        isApprovedUser() &&
+        isValidConnectParticipant(incoming()) &&
+        incoming().meetingId == existing().meetingId &&
+        incoming().memberUid == existing().memberUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          (
+            existing().memberUid == request.auth.uid &&
+            incoming().role == existing().role &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'memberName', 'memberCode', 'isConnected', 'audioEnabled', 'videoEnabled',
+              'screenSharing', 'waitingAdmission', 'admitted', 'lastJoinedAtIso',
+              'lastLeftAtIso', 'reconnectCount', 'updatedAt'
+            ])
+          ) ||
+          (
+            isChairperson() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'isConnected', 'audioEnabled', 'videoEnabled', 'screenSharing',
+              'waitingAdmission', 'admitted', 'lastLeftAtIso', 'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if false;
+    }
+
+    // 30. Success Allies Connect Meeting Attendance (Deduplicated Join/Leave & Duration)
+    match /connectAttendance/{attendanceId} {
+      allow get: if isValidId(attendanceId) && isApprovedUser() && (
+        isOfficer() ||
+        attendanceId.matches('^[a-zA-Z0-9_\\-]+_' + request.auth.uid + '$') ||
+        (resource != null && existing().memberUid == request.auth.uid)
+      );
+
+      allow list: if isApprovedUser() && (
+        isOfficer() ||
+        existing().memberUid == request.auth.uid
+      );
+
+      allow create: if isVerified() && isValidId(attendanceId) &&
+        isApprovedUser() &&
+        isValidConnectAttendance(incoming()) &&
+        attendanceId == (incoming().meetingId + '_' + request.auth.uid) &&
+        incoming().memberUid == request.auth.uid &&
+        incoming().memberRole == callerUser().role &&
+        exists(/databases/$(database)/documents/connectMeetings/$(incoming().meetingId)) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerified() && isValidId(attendanceId) &&
+        isApprovedUser() &&
+        isValidConnectAttendance(incoming()) &&
+        incoming().meetingId == existing().meetingId &&
+        incoming().memberUid == existing().memberUid &&
+        incoming().firstJoinedAtIso == existing().firstJoinedAtIso &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          (
+            existing().memberUid == request.auth.uid &&
+            incoming().memberRole == existing().memberRole &&
+            incoming().totalDurationSeconds >= existing().totalDurationSeconds &&
+            incoming().sessionCount >= existing().sessionCount &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'meetingTitle', 'meetingDate', 'memberName', 'memberCode',
+              'lastJoinedAtIso', 'lastLeftAtIso', 'totalDurationSeconds',
+              'sessionCount', 'status', 'updatedAt'
+            ])
+          ) ||
+          (
+            isOfficer() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'lastLeftAtIso', 'totalDurationSeconds', 'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if false;
+    }
+
+    // 31. Success Allies Connect Explicit Recording & AI/SAVA Transcription Consent
+    match /connectConsents/{consentId} {
+      allow get: if isValidId(consentId) && isApprovedUser();
+      allow list: if isApprovedUser();
+
+      allow create: if isVerified() && isValidId(consentId) &&
+        isApprovedUser() &&
+        isValidConnectConsent(incoming()) &&
+        consentId == (incoming().meetingId + '_' + request.auth.uid) &&
+        incoming().memberUid == request.auth.uid &&
+        exists(/databases/$(database)/documents/connectMeetings/$(incoming().meetingId)) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerified() && isValidId(consentId) &&
+        isApprovedUser() &&
+        existing().memberUid == request.auth.uid &&
+        isValidConnectConsent(incoming()) &&
+        incoming().meetingId == existing().meetingId &&
+        incoming().memberUid == existing().memberUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'memberName', 'recordingConsent', 'aiTranscriptionConsent',
+          'consentUpdatedAtIso', 'updatedAt'
+        ]);
+
+      allow delete: if false;
+    }
+
+    // 32. Success Allies Connect Meeting Chat (Stored Separately from Video & Recordings)
+    match /connectChat/{messageId} {
+      allow get: if isValidId(messageId) && isApprovedUser();
+      allow list: if isApprovedUser();
+
+      allow create: if isVerified() && isValidId(messageId) &&
+        isApprovedUser() &&
+        isValidConnectChatMessage(incoming()) &&
+        incoming().senderUid == request.auth.uid &&
+        incoming().senderRole == callerUser().role &&
+        exists(/databases/$(database)/documents/connectMeetings/$(incoming().meetingId)) &&
+        incoming().createdAt == request.time;
+
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // 33. Success Allies Connect Egress Recordings Metadata
+    match /connectRecordings/{recordingId} {
+      allow get: if isValidId(recordingId) && isApprovedUser();
+      allow list: if isApprovedUser();
+
+      allow create: if isVerified() && isValidId(recordingId) &&
+        (isChairperson() || isSecretary()) &&
+        isValidConnectRecording(incoming()) &&
+        incoming().recordingId == recordingId &&
+        incoming().startedByUid == request.auth.uid &&
+        exists(/databases/$(database)/documents/connectMeetings/$(incoming().meetingId)) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerified() && isValidId(recordingId) &&
+        isValidConnectRecording(incoming()) &&
+        incoming().recordingId == existing().recordingId &&
+        incoming().meetingId == existing().meetingId &&
+        incoming().startedByUid == existing().startedByUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          (
+            isChairperson() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'durationSeconds', 'fileSizeBytes', 'endedAtIso',
+              'deletedByUid', 'deletedAtIso', 'deleteReason', 'updatedAt'
+            ])
+          ) ||
+          (
+            isSecretary() &&
+            incoming().status in ['recording', 'completed', 'failed'] &&
+            incoming().deletedByUid == existing().deletedByUid &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'durationSeconds', 'fileSizeBytes', 'endedAtIso', 'updatedAt'
+            ])
+          ) ||
+          (
+            isApprovedUser() &&
+            existing().status == 'recording' &&
+            incoming().status in ['completed', 'failed'] &&
+            exists(/databases/$(database)/documents/connectConsents/$(existing().meetingId + '_' + request.auth.uid)) &&
+            get(/databases/$(database)/documents/connectConsents/$(existing().meetingId + '_' + request.auth.uid)).data.recordingConsent == 'withdrawn' &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'durationSeconds', 'fileSizeBytes', 'endedAtIso', 'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if false;
+    }
+
+    // 34. Success Allies Connect AI-Consented Transcripts & SAVA Draft Minutes
+    match /connectTranscripts/{transcriptId} {
+      allow get: if isValidId(transcriptId) && (isChairperson() || isSecretary());
+      allow list: if isChairperson() || isSecretary();
+
+      allow create: if isVerified() && isValidId(transcriptId) &&
+        (isChairperson() || isSecretary()) &&
+        isValidConnectTranscript(incoming()) &&
+        incoming().submittedByUid == request.auth.uid &&
+        incoming().aiConsentVerified == true &&
+        exists(/databases/$(database)/documents/connectMeetings/$(incoming().meetingId)) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerified() && isValidId(transcriptId) &&
+        (isChairperson() || isSecretary()) &&
+        isValidConnectTranscript(incoming()) &&
+        incoming().meetingId == existing().meetingId &&
+        incoming().submittedByUid == existing().submittedByUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'transcriptText', 'source', 'aiConsentVerified', 'savaModelUsed',
+          'generatedMinutesDraft', 'linkedMinutesId', 'updatedAt'
+        ]);
+
+      allow delete: if false;
+    }
+  }
+}

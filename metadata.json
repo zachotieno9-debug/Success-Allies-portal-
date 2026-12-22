@@ -1,0 +1,6 @@
+{
+  "name": "Success Allies — Group Management Portal",
+  "description": "Cooperative savings, meeting governance, digital receipts, and ledger accounting portal for Success Allies (KES).",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

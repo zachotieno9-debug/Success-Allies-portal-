@@ -1,0 +1,1190 @@
+{
+  "entities": {
+    "UserAccount": {
+      "title": "UserAccount",
+      "description": "Member authentication status and verified system role (no PII).",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "mpesaName": { "type": "string", "maxLength": 80 },
+        "role": { "type": "string", "enum": ["pending", "member", "secretary", "treasurer", "assistant_treasurer", "chairperson", "admin"] },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected", "suspended"] },
+        "memberCode": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "joinedDate": { "type": "string", "maxLength": 20 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "role", "status", "memberCode", "joinedDate", "createdAt", "updatedAt"]
+    },
+    "UserPrivateProfile": {
+      "title": "UserPrivateProfile",
+      "description": "Isolated PII for a member account (email, phone, next of kin, and M-Pesa registered name).",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "phone": { "type": "string", "maxLength": 32 },
+        "nextOfKin": { "type": "string", "maxLength": 120 },
+        "mpesaName": { "type": "string", "maxLength": 80 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "phone", "nextOfKin", "updatedAt"]
+    },
+    "DirectoryMember": {
+      "title": "DirectoryMember",
+      "description": "Approved group directory entry without PII or financial balances.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "mpesaName": { "type": "string", "maxLength": 80 },
+        "aliases": { "type": "array", "items": { "type": "string", "maxLength": 80 } },
+        "role": { "type": "string", "enum": ["member", "secretary", "treasurer", "assistant_treasurer", "chairperson", "admin"] },
+        "status": { "type": "string", "enum": ["approved", "suspended"] },
+        "memberCode": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "joinedDate": { "type": "string", "maxLength": 20 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "role", "status", "memberCode", "joinedDate", "updatedAt"]
+    },
+    "GroupConfig": {
+      "title": "GroupConfig",
+      "description": "Configurable Success Allies group rules and policy parameters.",
+      "type": "object",
+      "properties": {
+        "weeklyContributionKes": { "type": "number" },
+        "growthPercentage": { "type": "number" },
+        "savingsPercentage": { "type": "number" },
+        "loanEligibilityMonths": { "type": "number" },
+        "absencePenaltyKes": { "type": "number" },
+        "latePenaltyKes": { "type": "number" },
+        "meetingDay": { "type": "string", "minLength": 3, "maxLength": 24 },
+        "meetingTime": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "mshwariNote": { "type": "string", "maxLength": 300 },
+        "loanInterestConfigured": { "type": "boolean" },
+        "loanInterestRatePercent": { "type": "number" },
+        "loanInterestPolicyNote": { "type": "string", "maxLength": 300 },
+        "groupStartDate": { "type": "string", "maxLength": 20 },
+        "provisionalLoanSavingsMultiplier": { "type": "number" },
+        "formallyApprovedLoanCeilingKes": { "type": "number" },
+        "loanCalculationMethod": { "type": "string", "maxLength": 120 },
+        "mondayMeetLink": { "type": "string", "maxLength": 200 },
+        "updatedByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "updatedByName": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "weeklyContributionKes", "growthPercentage", "savingsPercentage",
+        "loanEligibilityMonths", "absencePenaltyKes", "latePenaltyKes",
+        "meetingDay", "meetingTime", "mshwariNote", "loanInterestConfigured",
+        "loanInterestRatePercent", "loanInterestPolicyNote", "groupStartDate",
+        "updatedByUid", "updatedByName", "updatedAt"
+      ]
+    },
+    "OfficialContactsSupportDoc": {
+      "title": "OfficialContactsSupportDoc",
+      "description": "Protected official support directory readable only by verified approved members and editable only by Chairperson/Admin.",
+      "type": "object",
+      "properties": {
+        "chairpersonName": { "type": "string", "maxLength": 80 },
+        "chairpersonPhone": { "type": "string", "maxLength": 32 },
+        "secretaryName": { "type": "string", "maxLength": 80 },
+        "secretaryPhone": { "type": "string", "maxLength": 32 },
+        "treasurerName": { "type": "string", "maxLength": 80 },
+        "treasurerPhone": { "type": "string", "maxLength": 32 },
+        "treasurerWhatsappEnabled": { "type": "boolean" },
+        "technicalEmail": { "type": "string", "maxLength": 160 },
+        "note": { "type": "string", "maxLength": 300 },
+        "updatedByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "updatedByName": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "chairpersonName", "chairpersonPhone", "secretaryName", "secretaryPhone",
+        "treasurerName", "treasurerPhone", "treasurerWhatsappEnabled",
+        "technicalEmail", "note", "updatedByUid", "updatedByName", "updatedAt"
+      ]
+    },
+    "MeetingRecord": {
+      "title": "MeetingRecord",
+      "description": "Group meeting schedule, attendance summary, and agenda.",
+      "type": "object",
+      "properties": {
+        "meetingNumber": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "title": { "type": "string", "minLength": 3, "maxLength": 140 },
+        "date": { "type": "string", "minLength": 4, "maxLength": 20 },
+        "time": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "venue": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "status": { "type": "string", "enum": ["scheduled", "completed", "archived"] },
+        "chairpersonName": { "type": "string", "maxLength": 80 },
+        "secretaryName": { "type": "string", "maxLength": 80 },
+        "openingPrayerBy": { "type": "string", "maxLength": 80 },
+        "closingPrayerBy": { "type": "string", "maxLength": 80 },
+        "agenda": { "type": "string", "maxLength": 2000 },
+        "attendeesCount": { "type": "number" },
+        "apologiesNote": { "type": "string", "maxLength": 500 },
+        "meetLink": { "type": "string", "maxLength": 200 },
+        "createdByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "meetingNumber", "title", "date", "time", "venue", "status",
+        "chairpersonName", "secretaryName", "openingPrayerBy", "closingPrayerBy",
+        "agenda", "attendeesCount", "apologiesNote", "createdByUid", "createdAt", "updatedAt"
+      ]
+    },
+    "MinutesRecord": {
+      "title": "MinutesRecord",
+      "description": "Structured and formatted meeting minutes with approval workflow.",
+      "type": "object",
+      "properties": {
+        "meetingId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "meetingNumber": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "meetingTitle": { "type": "string", "minLength": 3, "maxLength": 140 },
+        "meetingDate": { "type": "string", "minLength": 4, "maxLength": 20 },
+        "meetingTime": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "venue": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "attendeesList": { "type": "string", "maxLength": 600 },
+        "apologiesList": { "type": "string", "maxLength": 400 },
+        "openingPrayerBy": { "type": "string", "maxLength": 80 },
+        "agendaItems": { "type": "string", "maxLength": 2000 },
+        "discussionNotes": { "type": "string", "maxLength": 4000 },
+        "resolutions": { "type": "string", "maxLength": 2000 },
+        "aob": { "type": "string", "maxLength": 1500 },
+        "closingNote": { "type": "string", "maxLength": 500 },
+        "closingPrayerBy": { "type": "string", "maxLength": 80 },
+        "formattedDocument": { "type": "string", "maxLength": 8000 },
+        "status": { "type": "string", "enum": ["draft", "submitted", "approved", "rejected", "archived"] },
+        "rejectionReason": { "type": "string", "maxLength": 500 },
+        "authoredByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "authoredByName": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "approvedByUid": { "type": "string", "maxLength": 128 },
+        "approvedByName": { "type": "string", "maxLength": 80 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "meetingId", "meetingNumber", "meetingTitle", "meetingDate", "meetingTime",
+        "venue", "attendeesList", "apologiesList", "openingPrayerBy", "agendaItems",
+        "discussionNotes", "resolutions", "aob", "closingNote", "closingPrayerBy",
+        "formattedDocument", "status", "rejectionReason", "authoredByUid", "authoredByName",
+        "approvedByUid", "approvedByName", "createdAt", "updatedAt"
+      ]
+    },
+    "ContributionRecord": {
+      "title": "ContributionRecord",
+      "description": "Weekly contribution with automatic 25% growth and 75% savings split.",
+      "type": "object",
+      "properties": {
+        "memberUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "memberName": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "weekDate": { "type": "string", "minLength": 4, "maxLength": 20 },
+        "totalAmountKes": { "type": "number" },
+        "growthAllocationKes": { "type": "number" },
+        "savingsAllocationKes": { "type": "number" },
+        "storageAccountLabel": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "referenceCode": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "receiptNumber": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "status": { "type": "string", "enum": ["posted", "reversed"] },
+        "reversalOfId": { "type": "string", "maxLength": 128 },
+        "recordedByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "recordedByName": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "notes": { "type": "string", "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "memberUid", "memberName", "weekDate", "totalAmountKes",
+        "growthAllocationKes", "savingsAllocationKes", "storageAccountLabel",
+        "referenceCode", "receiptNumber", "status", "reversalOfId",
+        "recordedByUid", "recordedByName", "notes", "createdAt", "updatedAt"
+      ]
+    },
+    "LedgerTransaction": {
+      "title": "LedgerTransaction",
+      "description": "Immutable financial ledger entry; corrections occur via reversal transactions.",
+      "type": "object",
+      "properties": {
+        "memberUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "memberName": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "transactionDate": { "type": "string", "minLength": 4, "maxLength": 20 },
+        "type": {
+          "type": "string",
+          "enum": [
+            "contribution_savings", "contribution_growth", "mshwari_deposit",
+            "withdrawal", "group_expense", "loan_disbursement",
+            "loan_repayment", "loan_interest", "fine", "penalty_absence",
+            "penalty_late", "reversal", "adjustment"
+          ]
+        },
+        "direction": { "type": "string", "enum": ["credit", "debit"] },
+        "fundCategory": {
+          "type": "string",
+          "enum": [
+            "individual_savings", "group_growth", "mshwari_holding",
+            "loan_receivable", "penalty_income", "interest_income", "expense"
+          ]
+        },
+        "amountKes": { "type": "number" },
+        "referenceNumber": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "receiptNumber": { "type": "string", "maxLength": 40 },
+        "description": { "type": "string", "minLength": 2, "maxLength": 300 },
+        "manualEntryNotice": { "type": "string", "maxLength": 160 },
+        "status": { "type": "string", "enum": ["posted", "reversed"] },
+        "reversalOfId": { "type": "string", "maxLength": 128 },
+        "actorUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "actorName": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "memberUid", "memberName", "transactionDate", "type", "direction",
+        "fundCategory", "amountKes", "referenceNumber", "receiptNumber",
+        "description", "manualEntryNotice", "status", "reversalOfId",
+        "actorUid", "actorName", "createdAt", "updatedAt"
+      ]
+    },
+    "DigitalReceipt": {
+      "title": "DigitalReceipt",
+      "description": "Unique numbered digital receipt linked to a posted ledger transaction.",
+      "type": "object",
+      "properties": {
+        "receiptNumber": { "type": "string", "minLength": 3, "maxLength": 40 },
+        "transactionId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "memberUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "memberName": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "category": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "amountKes": { "type": "number" },
+        "growthSplitKes": { "type": "number" },
+        "savingsSplitKes": { "type": "number" },
+        "storageAccountLabel": { "type": "string", "maxLength": 80 },
+        "manualEntryNotice": { "type": "string", "maxLength": 160 },
+        "issuedByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "issuedByName": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "receiptDate": { "type": "string", "minLength": 4, "maxLength": 20 },
+        "status": { "type": "string", "enum": ["valid", "voided"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "receiptNumber", "transactionId", "memberUid", "memberName", "category",
+        "amountKes", "growthSplitKes", "savingsSplitKes", "storageAccountLabel",
+        "manualEntryNotice", "issuedByUid", "issuedByName", "receiptDate",
+        "status", "createdAt", "updatedAt"
+      ]
+    },
+    "LoanRecord": {
+      "title": "LoanRecord",
+      "description": "Member loan applications, SAVA assessment snapshot, two-stage Treasurer/Chairperson review, disbursement, overdue monitoring, recovery, and clearance.",
+      "type": "object",
+      "properties": {
+        "memberUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "memberName": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "principalKes": { "type": "number" },
+        "interestRatePercent": { "type": "number" },
+        "purpose": { "type": "string", "minLength": 3, "maxLength": 300 },
+        "eligibilityNote": { "type": "string", "maxLength": 240 },
+        "status": {
+          "type": "string",
+          "enum": [
+            "pending_review", "pending_treasurer_review", "clarification_requested",
+            "pending_chairperson_review", "approved", "disbursed", "overdue",
+            "repaid", "repaid_clearance_pending", "cleared", "rejected"
+          ]
+        },
+        "reviewedByUid": { "type": "string", "maxLength": 128 },
+        "reviewedByName": { "type": "string", "maxLength": 80 },
+        "dueDate": { "type": "string", "maxLength": 20 },
+        "repaymentSourceCategory": { "type": "string", "maxLength": 60 },
+        "declaredMonthlyCapacityKes": { "type": "number" },
+        "repaymentFrequency": { "type": "string", "enum": ["weekly", "biweekly", "monthly"] },
+        "proposedInstallmentKes": { "type": "number" },
+        "proposedDurationMonths": { "type": "number" },
+        "calculationMethod": { "type": "string", "maxLength": 120 },
+        "affordabilityFlag": { "type": "string", "enum": ["affordable", "tight", "unaffordable_review_required"] },
+        "savaRatingScore": { "type": "number" },
+        "savaRatingSummary": { "type": "string", "maxLength": 300 },
+        "recommendedCeilingKes": { "type": "number" },
+        "treasurerRecommendation": { "type": "string", "enum": ["", "recommend_approve", "clarification_requested", "recommend_reject"] },
+        "treasurerNote": { "type": "string", "maxLength": 400 },
+        "treasurerReviewedByUid": { "type": "string", "maxLength": 128 },
+        "treasurerReviewedByName": { "type": "string", "maxLength": 80 },
+        "treasurerReviewedAtIso": { "type": "string", "maxLength": 32 },
+        "chairNote": { "type": "string", "maxLength": 400 },
+        "disbursedDate": { "type": "string", "maxLength": 20 },
+        "disbursedAmountKes": { "type": "number" },
+        "disbursementRef": { "type": "string", "maxLength": 64 },
+        "disbursementReceiptNumber": { "type": "string", "maxLength": 40 },
+        "disbursedByUid": { "type": "string", "maxLength": 128 },
+        "disbursedByName": { "type": "string", "maxLength": 80 },
+        "nextDueDate": { "type": "string", "maxLength": 20 },
+        "nextInstallmentKes": { "type": "number" },
+        "followUpDecision": { "type": "string", "maxLength": 300 },
+        "followUpUpdatedByName": { "type": "string", "maxLength": 80 },
+        "recoveryStatus": { "type": "string", "enum": ["", "none", "requested_by_treasurer", "requested_by_chairperson", "executed"] },
+        "recoveryAmountKes": { "type": "number" },
+        "recoveryRequestedByUid": { "type": "string", "maxLength": 128 },
+        "recoveryRequestedByName": { "type": "string", "maxLength": 80 },
+        "recoveryApprovedByUid": { "type": "string", "maxLength": 128 },
+        "recoveryApprovedByName": { "type": "string", "maxLength": 80 },
+        "recoveryNote": { "type": "string", "maxLength": 300 },
+        "clearanceCertificateId": { "type": "string", "maxLength": 128 },
+        "clearanceDate": { "type": "string", "maxLength": 20 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "memberUid", "memberName", "principalKes", "interestRatePercent",
+        "purpose", "eligibilityNote", "status", "reviewedByUid",
+        "reviewedByName", "dueDate", "createdAt", "updatedAt"
+      ]
+    },
+    "LoanClearanceCertificateRecord": {
+      "title": "LoanClearanceCertificateRecord",
+      "description": "Immutable official loan clearance certificate issued when a loan reaches zero balance.",
+      "type": "object",
+      "properties": {
+        "certificateNumber": { "type": "string", "minLength": 4, "maxLength": 40 },
+        "loanId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "memberUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "memberName": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "memberCode": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "originalPrincipalKes": { "type": "number" },
+        "totalInterestPaidKes": { "type": "number" },
+        "totalAmountRepaidKes": { "type": "number" },
+        "disbursementDate": { "type": "string", "maxLength": 20 },
+        "finalRepaymentDate": { "type": "string", "maxLength": 20 },
+        "clearanceDate": { "type": "string", "minLength": 4, "maxLength": 20 },
+        "authorizedByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "authorizedByName": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "authorizedByRole": { "type": "string", "minLength": 2, "maxLength": 32 },
+        "isReissue": { "type": "boolean" },
+        "reissueReason": { "type": "string", "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "certificateNumber", "loanId", "memberUid", "memberName", "memberCode",
+        "originalPrincipalKes", "totalInterestPaidKes", "totalAmountRepaidKes",
+        "disbursementDate", "finalRepaymentDate", "clearanceDate",
+        "authorizedByUid", "authorizedByName", "authorizedByRole",
+        "isReissue", "reissueReason", "createdAt"
+      ]
+    },
+    "InAppNotificationRecord": {
+      "title": "InAppNotificationRecord",
+      "description": "Scoped in-app notifications and loan repayment reminders.",
+      "type": "object",
+      "properties": {
+        "targetUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "targetRole": { "type": "string", "maxLength": 32 },
+        "senderUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "senderName": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "category": {
+          "type": "string",
+          "enum": [
+            "loan_application", "loan_review", "loan_decision", "loan_disbursement",
+            "loan_repayment", "loan_reminder", "loan_overdue", "loan_clearance",
+            "fraud_alert", "compliance_alert", "system"
+          ]
+        },
+        "title": { "type": "string", "minLength": 2, "maxLength": 140 },
+        "message": { "type": "string", "minLength": 3, "maxLength": 600 },
+        "relatedEntityType": { "type": "string", "maxLength": 40 },
+        "relatedEntityId": { "type": "string", "maxLength": 128 },
+        "dedupeKey": { "type": "string", "maxLength": 128 },
+        "read": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "targetUid", "targetRole", "senderUid", "senderName", "category",
+        "title", "message", "relatedEntityType", "relatedEntityId",
+        "dedupeKey", "read", "createdAt"
+      ]
+    },
+    "NotificationDeliveryLogRecord": {
+      "title": "NotificationDeliveryLogRecord",
+      "description": "Audit log of SMS, Push, and In-App payment receipt and reminder alerts sent to members.",
+      "type": "object",
+      "properties": {
+        "memberUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "memberName": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "recipientPhone": { "type": "string", "maxLength": 32 },
+        "channel": { "type": "string", "enum": ["sms", "push", "in_app"] },
+        "status": { "type": "string", "enum": ["queued", "sent", "delivered", "read", "failed"] },
+        "receiptNumber": { "type": "string", "maxLength": 40 },
+        "mpesaCode": { "type": "string", "maxLength": 40 },
+        "amountKes": { "type": "number" },
+        "paymentCategory": { "type": "string", "maxLength": 40 },
+        "title": { "type": "string", "minLength": 2, "maxLength": 140 },
+        "messagePreview": { "type": "string", "minLength": 3, "maxLength": 600 },
+        "providerName": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "externalMessageId": { "type": "string", "maxLength": 128 },
+        "failureReason": { "type": "string", "maxLength": 300 },
+        "notificationId": { "type": "string", "maxLength": 128 },
+        "relatedEntityType": { "type": "string", "maxLength": 40 },
+        "relatedEntityId": { "type": "string", "maxLength": 128 },
+        "sourceApp": { "type": "string", "enum": ["website", "allies_treasurer", "ally_member"] },
+        "triggeredByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "triggeredByName": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "sentAtIso": { "type": "string", "maxLength": 40 },
+        "deliveredAtIso": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "memberUid", "memberName", "recipientPhone", "channel", "status",
+        "receiptNumber", "mpesaCode", "amountKes", "paymentCategory", "title",
+        "messagePreview", "providerName", "externalMessageId", "failureReason",
+        "notificationId", "relatedEntityType", "relatedEntityId", "sourceApp",
+        "triggeredByUid", "triggeredByName", "sentAtIso", "deliveredAtIso",
+        "createdAt", "updatedAt"
+      ]
+    },
+    "FraudAlertRecord": {
+      "title": "FraudAlertRecord",
+      "description": "Risk & anomaly detection alerts for Finance Officers with resolution audit trail.",
+      "type": "object",
+      "properties": {
+        "alertCode": { "type": "string", "minLength": 4, "maxLength": 40 },
+        "relatedEntityType": { "type": "string", "maxLength": 40 },
+        "relatedEntityId": { "type": "string", "maxLength": 128 },
+        "memberUid": { "type": "string", "maxLength": 128 },
+        "memberName": { "type": "string", "maxLength": 80 },
+        "anomalyType": { "type": "string", "minLength": 2, "maxLength": 64 },
+        "severity": { "type": "string", "enum": ["low", "medium", "high", "critical"] },
+        "title": { "type": "string", "minLength": 3, "maxLength": 140 },
+        "explanation": { "type": "string", "minLength": 5, "maxLength": 600 },
+        "recommendedAction": { "type": "string", "maxLength": 300 },
+        "status": { "type": "string", "enum": ["OPEN", "UNDER_REVIEW", "RESOLVED", "FALSE_POSITIVE"] },
+        "resolutionNote": { "type": "string", "maxLength": 400 },
+        "detectedByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "detectedByName": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "resolvedByUid": { "type": "string", "maxLength": 128 },
+        "resolvedByName": { "type": "string", "maxLength": 80 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "alertCode", "relatedEntityType", "relatedEntityId", "memberUid", "memberName",
+        "anomalyType", "severity", "title", "explanation", "recommendedAction",
+        "status", "resolutionNote", "detectedByUid", "detectedByName",
+        "resolvedByUid", "resolvedByName", "createdAt", "updatedAt"
+      ]
+    },
+    "RepaymentRecord": {
+      "title": "RepaymentRecord",
+      "description": "Loan repayment entries recorded against approved/disbursed loans.",
+      "type": "object",
+      "properties": {
+        "loanId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "memberUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "memberName": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "amountKes": { "type": "number" },
+        "principalPortionKes": { "type": "number" },
+        "interestPortionKes": { "type": "number" },
+        "receiptNumber": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "repaymentDate": { "type": "string", "minLength": 4, "maxLength": 20 },
+        "recordedByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "recordedByName": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "notes": { "type": "string", "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "loanId", "memberUid", "memberName", "amountKes", "principalPortionKes",
+        "interestPortionKes", "receiptNumber", "repaymentDate", "recordedByUid",
+        "recordedByName", "notes", "createdAt"
+      ]
+    },
+    "AnnouncementRecord": {
+      "title": "AnnouncementRecord",
+      "description": "Official group announcements and notices with Nairobi timestamps, audience targeting, and archival metadata.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "minLength": 3, "maxLength": 140 },
+        "body": { "type": "string", "minLength": 3, "maxLength": 2000 },
+        "category": { "type": "string", "enum": ["general", "finance", "meeting", "policy"] },
+        "pinned": { "type": "boolean" },
+        "authorUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "authorName": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "authorRole": { "type": "string", "minLength": 2, "maxLength": 32 },
+        "intendedAudience": { "type": "string", "enum": ["all_approved", "members_only", "officers_only"] },
+        "recipientUids": { "type": "array", "items": { "type": "string" } },
+        "publishedAtIso": { "type": "string", "maxLength": 40 },
+        "publishedAtEatLabel": { "type": "string", "maxLength": 64 },
+        "status": { "type": "string", "enum": ["active", "archived"] },
+        "archivedAtIso": { "type": "string", "maxLength": 40 },
+        "archivedByUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "title", "body", "category", "pinned", "authorUid",
+        "authorName", "authorRole", "createdAt", "updatedAt"
+      ]
+    },
+    "NoticeReceiptRecord": {
+      "title": "NoticeReceiptRecord",
+      "description": "Immutable per-user read/acknowledgment receipt for an official group notice.",
+      "type": "object",
+      "properties": {
+        "noticeId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "readerName": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "acknowledgedAtIso": { "type": "string", "maxLength": 40 },
+        "acknowledgedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["noticeId", "uid", "readerName", "acknowledgedAtIso", "acknowledgedAt"]
+    },
+    "MembershipApplicationRecord": {
+      "title": "MembershipApplicationRecord",
+      "description": "Prospective member public application queued for Chairperson/Admin screening.",
+      "type": "object",
+      "properties": {
+        "fullName": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "phone": { "type": "string", "minLength": 7, "maxLength": 32 },
+        "email": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "reason": { "type": "string", "minLength": 10, "maxLength": 600 },
+        "referrerName": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "referrerPhone": { "type": "string", "maxLength": 32 },
+        "occupationOrStatus": { "type": "string", "maxLength": 100 },
+        "monthlySavingsCommitmentKes": { "type": "number" },
+        "acceptedRules": { "type": "boolean" },
+        "confirmedTruthfulness": { "type": "boolean" },
+        "acceptedPrivacyDraft": { "type": "boolean" },
+        "acknowledgedLoanTenureRule": { "type": "boolean" },
+        "status": {
+          "type": "string",
+          "enum": ["pending_review", "clarification_requested", "approved_for_onboarding", "rejected"]
+        },
+        "referrerVerificationStatus": { "type": "string", "enum": ["pending", "verified", "unconfirmed"] },
+        "interviewStatus": { "type": "string", "enum": ["not_scheduled", "scheduled", "completed"] },
+        "interviewNotes": { "type": "string", "maxLength": 500 },
+        "decisionReason": { "type": "string", "maxLength": 400 },
+        "reviewedByUid": { "type": "string", "maxLength": 128 },
+        "reviewedByName": { "type": "string", "maxLength": 80 },
+        "reviewedAtIso": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "fullName", "phone", "email", "reason", "referrerName", "referrerPhone",
+        "occupationOrStatus", "monthlySavingsCommitmentKes",
+        "acceptedRules", "confirmedTruthfulness", "acceptedPrivacyDraft", "acknowledgedLoanTenureRule",
+        "status", "referrerVerificationStatus", "interviewStatus",
+        "interviewNotes", "decisionReason", "reviewedByUid", "reviewedByName", "reviewedAtIso",
+        "createdAt", "updatedAt"
+      ]
+    },
+    "AuditLogRecord": {
+      "title": "AuditLogRecord",
+      "description": "Append-only audit trail of administrative and financial actions.",
+      "type": "object",
+      "properties": {
+        "action": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "entityType": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "entityId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "summary": { "type": "string", "minLength": 3, "maxLength": 400 },
+        "actorUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "actorName": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "actorRole": { "type": "string", "minLength": 2, "maxLength": 32 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "action", "entityType", "entityId", "summary",
+        "actorUid", "actorName", "actorRole", "createdAt"
+      ]
+    },
+    "AttendanceCheckInRecord": {
+      "title": "AttendanceCheckInRecord",
+      "description": "Monday weekly meeting attendance check-in with Chairperson verification and penalty confirmation.",
+      "type": "object",
+      "properties": {
+        "weekDate": { "type": "string", "minLength": 4, "maxLength": 20 },
+        "memberUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "memberName": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "status": { "type": "string", "enum": ["present", "late", "absent_cutoff", "absent_apology"] },
+        "penaltyKes": { "type": "number" },
+        "proposedPenaltyKes": { "type": "number" },
+        "penaltyTxId": { "type": "string", "maxLength": 128 },
+        "chairDecision": { "type": "string", "enum": ["pending", "confirmed_present", "penalty_accepted", "waived"] },
+        "reviewedByUid": { "type": "string", "maxLength": 128 },
+        "reviewedByName": { "type": "string", "maxLength": 80 },
+        "reviewNote": { "type": "string", "maxLength": 200 },
+        "recordedByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "notes": { "type": "string", "maxLength": 200 },
+        "finePaid": { "type": "boolean" },
+        "paid": { "type": "boolean" },
+        "fineStatus": { "type": "string", "enum": ["unpaid", "paid", "waived"] },
+        "paidReceiptNumber": { "type": "string", "maxLength": 40 },
+        "paidReferenceCode": { "type": "string", "maxLength": 64 },
+        "paidAt": { "type": "string", "format": "date-time" },
+        "checkedInAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "weekDate", "memberUid", "memberName", "status",
+        "penaltyKes", "proposedPenaltyKes", "penaltyTxId",
+        "chairDecision", "reviewedByUid", "reviewedByName", "reviewNote",
+        "recordedByUid", "notes", "checkedInAt", "updatedAt"
+      ]
+    },
+    "KbDocumentRecord": {
+      "title": "KbDocumentRecord",
+      "description": "Approved Success Allies Knowledge Base document metadata and source text for SAVA.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "minLength": 3, "maxLength": 140 },
+        "category": { "type": "string", "enum": ["general", "governance", "contributions", "loans", "meetings", "portal_guide", "faq"] },
+        "approvalStatus": { "type": "string", "enum": ["draft", "approved", "archived"] },
+        "dateApproved": { "type": "string", "maxLength": 20 },
+        "version": { "type": "number" },
+        "visibility": { "type": "string", "enum": ["public", "member_approved", "restricted"] },
+        "sourceType": { "type": "string", "enum": ["text", "pdf"] },
+        "fileName": { "type": "string", "maxLength": 160 },
+        "summary": { "type": "string", "maxLength": 400 },
+        "rawText": { "type": "string", "minLength": 10, "maxLength": 24000 },
+        "chunkCount": { "type": "number" },
+        "createdByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdByName": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "approvedByUid": { "type": "string", "maxLength": 128 },
+        "approvedByName": { "type": "string", "maxLength": 80 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "title", "category", "approvalStatus", "dateApproved", "version",
+        "visibility", "sourceType", "fileName", "summary", "rawText",
+        "chunkCount", "createdByUid", "createdByName", "approvedByUid",
+        "approvedByName", "createdAt", "updatedAt"
+      ]
+    },
+    "KbChunkRecord": {
+      "title": "KbChunkRecord",
+      "description": "Indexed searchable section chunk belonging to an approved Knowledge Base document.",
+      "type": "object",
+      "properties": {
+        "docId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "docTitle": { "type": "string", "minLength": 3, "maxLength": 140 },
+        "sectionTitle": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "category": { "type": "string", "enum": ["general", "governance", "contributions", "loans", "meetings", "portal_guide", "faq"] },
+        "visibility": { "type": "string", "enum": ["public", "member_approved", "restricted"] },
+        "approvalStatus": { "type": "string", "enum": ["draft", "approved", "archived"] },
+        "version": { "type": "number" },
+        "chunkIndex": { "type": "number" },
+        "content": { "type": "string", "minLength": 5, "maxLength": 1500 },
+        "keywords": { "type": "string", "maxLength": 500 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "docId", "docTitle", "sectionTitle", "category", "visibility",
+        "approvalStatus", "version", "chunkIndex", "content", "keywords", "updatedAt"
+      ]
+    },
+    "SavaFeedbackRecord": {
+      "title": "SavaFeedbackRecord",
+      "description": "User Helpful/Not Helpful feedback and unresolved inquiry logs for SAVA.",
+      "type": "object",
+      "properties": {
+        "rating": { "type": "string", "enum": ["helpful", "not_helpful"] },
+        "questionSummary": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "responseExcerpt": { "type": "string", "minLength": 1, "maxLength": 400 },
+        "citedDocs": { "type": "string", "maxLength": 300 },
+        "routedContact": { "type": "string", "maxLength": 80 },
+        "callerRole": { "type": "string", "minLength": 2, "maxLength": 32 },
+        "callerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "resolvedByOfficial": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "rating", "questionSummary", "responseExcerpt", "citedDocs",
+        "routedContact", "callerRole", "callerUid", "resolvedByOfficial", "createdAt"
+      ]
+    },
+    "LoanAssessmentRecord": {
+      "title": "LoanAssessmentRecord",
+      "description": "Strictly member-owned cashflow stability & pre-application self-assessment record under users/{userId}/private/loanAssessment.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "consentGranted": { "type": "boolean" },
+        "cashflowStabilityScore": { "type": "number" },
+        "declaredIncomeBand": { "type": "string", "maxLength": 80 },
+        "monthlyObligationsKes": { "type": "number" },
+        "notes": { "type": "string", "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "consentGranted", "cashflowStabilityScore", "createdAt", "updatedAt"]
+    },
+    "PaymentRequestRecord": {
+      "title": "PaymentRequestRecord",
+      "description": "Member-initiated payment intent awaiting M-Pesa confirmation and Treasurer ledger verification.",
+      "type": "object",
+      "properties": {
+        "memberUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "memberName": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "memberCode": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "category": { "type": "string", "enum": ["contribution", "fine", "loan_repayment", "other"] },
+        "categoryId": { "type": "string", "enum": ["WEEKLY_CONTRIBUTION", "MEETING_PENALTY", "LOAN_REPAYMENT", "OTHER_GROUP_PAYMENT"] },
+        "categoryName": { "type": "string", "maxLength": 80 },
+        "amountKes": { "type": "number" },
+        "currency": { "type": "string", "maxLength": 8 },
+        "memberMpesaName": { "type": "string", "maxLength": 80 },
+        "targetAccount": { "type": "string", "maxLength": 80 },
+        "expiresAtIso": { "type": "string", "maxLength": 40 },
+        "schemaVersion": { "type": "string", "maxLength": 16 },
+        "ussdStatus": { "type": "string", "enum": ["not_started", "ussd_triggered", "member_confirmed", "cancelled"] },
+        "reconciliationStatus": { "type": "string", "enum": ["pending", "sms_detected", "matched_needs_review", "verified_posted", "rejected", "expired"] },
+        "notes": { "type": "string", "maxLength": 300 },
+        "relatedEntityType": { "type": "string", "enum": ["", "loan", "attendance", "contribution"] },
+        "relatedEntityId": { "type": "string", "maxLength": 128 },
+        "treasurerName": { "type": "string", "maxLength": 80 },
+        "treasurerPhone": { "type": "string", "maxLength": 32 },
+        "source": { "type": "string", "enum": ["website", "ally_member"] },
+        "selectedSimSlot": { "type": "number" },
+        "status": { "type": "string", "enum": ["initiated", "awaiting_verification", "under_review", "verified", "rejected", "cancelled"] },
+        "mpesaCode": { "type": "string", "maxLength": 40 },
+        "rejectionReason": { "type": "string", "maxLength": 300 },
+        "submittedAt": { "type": "string", "format": "date-time" },
+        "verifiedByUid": { "type": "string", "maxLength": 128 },
+        "verifiedByName": { "type": "string", "maxLength": 80 },
+        "verifiedAt": { "type": "string", "format": "date-time" },
+        "postedEntityType": { "type": "string", "maxLength": 40 },
+        "postedEntityId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "memberUid", "memberName", "category", "amountKes", "status", "createdAt", "updatedAt"
+      ]
+    },
+    "TreasurerSubmissionRecord": {
+      "title": "TreasurerSubmissionRecord",
+      "description": "M-Pesa confirmation candidate detected and submitted by Allies Treasurer Android app or Website SMS intake for verification against paymentRequests.",
+      "type": "object",
+      "properties": {
+        "mpesaCode": { "type": "string", "minLength": 4, "maxLength": 40 },
+        "senderName": { "type": "string", "maxLength": 80 },
+        "senderPhone": { "type": "string", "maxLength": 32 },
+        "amountKes": { "type": "number" },
+        "recipientPhone": { "type": "string", "maxLength": 32 },
+        "recipientName": { "type": "string", "maxLength": 80 },
+        "txDate": { "type": "string", "minLength": 0, "maxLength": 32 },
+        "txTime": { "type": "string", "maxLength": 40 },
+        "smsReceivedAtIso": { "type": "string", "maxLength": 40 },
+        "rawSummary": { "type": "string", "maxLength": 600 },
+        "autoCategory": { "type": "string", "enum": ["", "contribution", "penalty_late", "penalty_absence", "unclassified_partial"] },
+        "allocatedCategory": { "type": "string", "enum": ["", "contribution", "penalty_late", "penalty_absence", "loan_repayment", "group_growth", "individual_savings"] },
+        "matchedRequestId": { "type": "string", "maxLength": 128 },
+        "matchedMemberUid": { "type": "string", "maxLength": 128 },
+        "matchedMemberName": { "type": "string", "maxLength": 80 },
+        "matchingResult": { "type": "string", "enum": ["", "exact_match", "ambiguous_review", "unmatched", "duplicate_reference", "mismatch"] },
+        "matchingConfidence": { "type": "number" },
+        "matchingExplanation": { "type": "string", "maxLength": 400 },
+        "candidateRequestIds": { "type": "array", "items": { "type": "string" } },
+        "processingStatus": { "type": "string", "enum": ["pending_review", "auto_eligible", "verified", "rejected", "duplicate_blocked"] },
+        "sourceApp": { "type": "string", "enum": ["allies_treasurer", "website_sms_import"] },
+        "sourceDeviceId": { "type": "string", "maxLength": 128 },
+        "rejectionReason": { "type": "string", "maxLength": 300 },
+        "verifiedByUid": { "type": "string", "maxLength": 128 },
+        "verifiedByName": { "type": "string", "maxLength": 80 },
+        "verifiedAt": { "type": "string", "format": "date-time" },
+        "postedEntityType": { "type": "string", "maxLength": 40 },
+        "postedEntityId": { "type": "string", "maxLength": 128 },
+        "receiptNumber": { "type": "string", "maxLength": 40 },
+        "submittedByUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "mpesaCode", "amountKes", "processingStatus", "sourceApp",
+        "submittedByUid", "createdAt", "updatedAt"
+      ]
+    },
+    "MeetingResponseRecord": {
+      "title": "MeetingResponseRecord",
+      "description": "Member RSVP confirmation or apology for a scheduled meeting synced between Website and AllyMember.",
+      "type": "object",
+      "properties": {
+        "meetingId": { "type": "string", "maxLength": 128 },
+        "meetingNumber": { "type": "string", "maxLength": 24 },
+        "meetingDate": { "type": "string", "minLength": 4, "maxLength": 20 },
+        "memberUid": { "type": "string", "maxLength": 128 },
+        "memberName": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "memberCode": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "responseStatus": { "type": "string", "enum": ["attending", "apology", "tentative"] },
+        "apologyReason": { "type": "string", "maxLength": 300 },
+        "source": { "type": "string", "enum": ["website", "ally_member"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "meetingId", "meetingNumber", "meetingDate", "memberUid", "memberName", "memberCode",
+        "responseStatus", "apologyReason", "source", "createdAt", "updatedAt"
+      ]
+    },
+    "SmsDispatchLogRecord": {
+      "title": "SmsDispatchLogRecord",
+      "description": "Queued and dispatched SMS records shared between SAVA on the web portal and the Allies Dispatch Android app (recipientPhone is always masked).",
+      "type": "object",
+      "properties": {
+        "eventKey": { "type": "string", "minLength": 3, "maxLength": 128 },
+        "memberUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "memberName": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "memberCode": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "category": {
+          "type": "string",
+          "enum": [
+            "meeting_reminder_910pm", "contribution_overdue", "penalty_overdue",
+            "loan_overdue", "consistency_praise", "onboarding_interview_link",
+            "onboarding_submitted", "onboarding_approved", "sava_encouragement",
+            "sava_congratulation", "manual_broadcast"
+          ]
+        },
+        "message": { "type": "string", "minLength": 3, "maxLength": 640 },
+        "source": {
+          "type": "string",
+          "enum": ["allies_dispatch", "sava_web", "secretary_web", "treasurer_web", "chairperson_web"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["queued", "sent", "delivered", "failed", "skipped"]
+        },
+        "triggeredByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "triggeredByName": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "scheduledForIso": { "type": "string", "maxLength": 40 },
+        "sentAtIso": { "type": "string", "maxLength": 40 },
+        "failureReason": { "type": "string", "maxLength": 300 },
+        "relatedEntityType": { "type": "string", "maxLength": 40 },
+        "relatedEntityId": { "type": "string", "maxLength": 128 },
+        "simSlot": { "type": "number" },
+        "recipientPhone": { "type": "string", "enum": ["", "PROTECTED"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "eventKey", "memberUid", "memberName", "memberCode", "category",
+        "message", "source", "status", "triggeredByUid", "triggeredByName",
+        "scheduledForIso", "sentAtIso", "failureReason", "createdAt", "updatedAt"
+      ]
+    },
+    "ConnectMeetingRecord": {
+      "title": "ConnectMeetingRecord",
+      "description": "Scheduled or live Success Allies Connect video meeting session with unpredictable ID and role controls.",
+      "type": "object",
+      "properties": {
+        "meetingId": { "type": "string", "minLength": 8, "maxLength": 128 },
+        "roomName": { "type": "string", "minLength": 8, "maxLength": 128 },
+        "joinUrl": { "type": "string", "maxLength": 300 },
+        "title": { "type": "string", "minLength": 3, "maxLength": 140 },
+        "description": { "type": "string", "maxLength": 600 },
+        "agenda": { "type": "string", "maxLength": 2000 },
+        "scheduledDate": { "type": "string", "maxLength": 20 },
+        "startTime": { "type": "string", "maxLength": 32 },
+        "expectedDurationMinutes": { "type": "number" },
+        "status": { "type": "string", "enum": ["scheduled", "live", "ended", "cancelled"] },
+        "admissionMode": { "type": "string", "enum": ["approved_members", "chairperson_approval"] },
+        "allowMemberScreenShare": { "type": "boolean" },
+        "secretaryCanRecord": { "type": "boolean" },
+        "allowedPresenterUids": { "type": "array", "items": { "type": "string" } },
+        "admittedUids": { "type": "array", "items": { "type": "string" } },
+        "activeRecordingId": { "type": "string", "maxLength": 128 },
+        "recordingActive": { "type": "boolean" },
+        "recordingCount": { "type": "number" },
+        "minutesGenerated": { "type": "boolean" },
+        "linkedMinutesId": { "type": "string", "maxLength": 128 },
+        "linkedGroupMeetingId": { "type": "string", "maxLength": 128 },
+        "createdByUid": { "type": "string", "maxLength": 128 },
+        "createdByName": { "type": "string", "maxLength": 80 },
+        "createdByRole": { "type": "string", "maxLength": 32 },
+        "createdAtIso": { "type": "string", "maxLength": 40 },
+        "startedAtIso": { "type": "string", "maxLength": 40 },
+        "endedAtIso": { "type": "string", "maxLength": 40 },
+        "endedByUid": { "type": "string", "maxLength": 128 },
+        "endedByName": { "type": "string", "maxLength": 80 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "meetingId", "roomName", "joinUrl", "title", "scheduledDate", "startTime",
+        "expectedDurationMinutes", "status", "admissionMode", "createdByUid", "createdAt", "updatedAt"
+      ]
+    },
+    "ConnectParticipantRecord": {
+      "title": "ConnectParticipantRecord",
+      "description": "Live room presence, waiting room state, and media status per participant.",
+      "type": "object",
+      "properties": {
+        "meetingId": { "type": "string", "maxLength": 128 },
+        "memberUid": { "type": "string", "maxLength": 128 },
+        "memberName": { "type": "string", "maxLength": 80 },
+        "memberCode": { "type": "string", "maxLength": 24 },
+        "role": { "type": "string", "maxLength": 32 },
+        "isConnected": { "type": "boolean" },
+        "audioEnabled": { "type": "boolean" },
+        "videoEnabled": { "type": "boolean" },
+        "screenSharing": { "type": "boolean" },
+        "waitingAdmission": { "type": "boolean" },
+        "admitted": { "type": "boolean" },
+        "lastJoinedAtIso": { "type": "string", "maxLength": 40 },
+        "lastLeftAtIso": { "type": "string", "maxLength": 40 },
+        "reconnectCount": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["meetingId", "memberUid", "memberName", "role", "isConnected", "createdAt", "updatedAt"]
+    },
+    "ConnectAttendanceRecord": {
+      "title": "ConnectAttendanceRecord",
+      "description": "Deduplicated online meeting attendance and duration record per member per meeting.",
+      "type": "object",
+      "properties": {
+        "meetingId": { "type": "string", "maxLength": 128 },
+        "meetingTitle": { "type": "string", "maxLength": 140 },
+        "meetingDate": { "type": "string", "maxLength": 20 },
+        "memberUid": { "type": "string", "maxLength": 128 },
+        "memberName": { "type": "string", "maxLength": 80 },
+        "memberCode": { "type": "string", "maxLength": 24 },
+        "memberRole": { "type": "string", "maxLength": 32 },
+        "firstJoinedAtIso": { "type": "string", "maxLength": 40 },
+        "lastJoinedAtIso": { "type": "string", "maxLength": 40 },
+        "lastLeftAtIso": { "type": "string", "maxLength": 40 },
+        "totalDurationSeconds": { "type": "number" },
+        "sessionCount": { "type": "number" },
+        "status": { "type": "string", "enum": ["in_meeting", "left", "completed"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["meetingId", "memberUid", "memberName", "totalDurationSeconds", "sessionCount", "status", "createdAt", "updatedAt"]
+    },
+    "ConnectConsentRecord": {
+      "title": "ConnectConsentRecord",
+      "description": "Explicit, revocable recording consent and AI/SAVA transcription consent per participant per meeting.",
+      "type": "object",
+      "properties": {
+        "meetingId": { "type": "string", "maxLength": 128 },
+        "memberUid": { "type": "string", "maxLength": 128 },
+        "memberName": { "type": "string", "maxLength": 80 },
+        "recordingConsent": { "type": "string", "enum": ["pending", "granted", "declined", "withdrawn"] },
+        "aiTranscriptionConsent": { "type": "string", "enum": ["pending", "granted", "declined", "withdrawn"] },
+        "consentUpdatedAtIso": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["meetingId", "memberUid", "memberName", "recordingConsent", "aiTranscriptionConsent", "createdAt", "updatedAt"]
+    },
+    "ConnectChatMessageRecord": {
+      "title": "ConnectChatMessageRecord",
+      "description": "Real-time meeting chat message stored separately from video/recording streams.",
+      "type": "object",
+      "properties": {
+        "meetingId": { "type": "string", "maxLength": 128 },
+        "senderUid": { "type": "string", "maxLength": 128 },
+        "senderName": { "type": "string", "maxLength": 80 },
+        "senderRole": { "type": "string", "maxLength": 32 },
+        "message": { "type": "string", "maxLength": 1000 },
+        "messageType": { "type": "string", "enum": ["text", "system", "agenda_note"] },
+        "sentAtIso": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["meetingId", "senderUid", "senderName", "message", "messageType", "sentAtIso", "createdAt"]
+    },
+    "ConnectRecordingRecord": {
+      "title": "ConnectRecordingRecord",
+      "description": "LiveKit Egress composite recording metadata with storage size, consent snapshot, and deletion audit.",
+      "type": "object",
+      "properties": {
+        "recordingId": { "type": "string", "maxLength": 128 },
+        "meetingId": { "type": "string", "maxLength": 128 },
+        "meetingTitle": { "type": "string", "maxLength": 140 },
+        "roomName": { "type": "string", "maxLength": 128 },
+        "egressId": { "type": "string", "maxLength": 128 },
+        "storageBucket": { "type": "string", "maxLength": 128 },
+        "storageKey": { "type": "string", "maxLength": 300 },
+        "format": { "type": "string", "maxLength": 16 },
+        "status": { "type": "string", "enum": ["starting", "recording", "completed", "failed", "deleted"] },
+        "durationSeconds": { "type": "number" },
+        "fileSizeBytes": { "type": "number" },
+        "startedByUid": { "type": "string", "maxLength": 128 },
+        "startedByName": { "type": "string", "maxLength": 80 },
+        "startedAtIso": { "type": "string", "maxLength": 40 },
+        "endedAtIso": { "type": "string", "maxLength": 40 },
+        "consentedMemberUids": { "type": "array", "items": { "type": "string" } },
+        "deletedByUid": { "type": "string", "maxLength": 128 },
+        "deletedAtIso": { "type": "string", "maxLength": 40 },
+        "deleteReason": { "type": "string", "maxLength": 200 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["recordingId", "meetingId", "meetingTitle", "status", "startedByUid", "createdAt", "updatedAt"]
+    },
+    "ConnectTranscriptRecord": {
+      "title": "ConnectTranscriptRecord",
+      "description": "AI-consented meeting transcript and Secretary-editable SAVA draft minutes.",
+      "type": "object",
+      "properties": {
+        "meetingId": { "type": "string", "maxLength": 128 },
+        "meetingTitle": { "type": "string", "maxLength": 140 },
+        "transcriptText": { "type": "string", "maxLength": 30000 },
+        "source": { "type": "string", "enum": ["secretary_upload", "browser_captions", "post_meeting_notes"] },
+        "aiConsentVerified": { "type": "boolean" },
+        "submittedByUid": { "type": "string", "maxLength": 128 },
+        "submittedByName": { "type": "string", "maxLength": 80 },
+        "savaModelUsed": { "type": "string", "maxLength": 64 },
+        "generatedMinutesDraft": { "type": "string", "maxLength": 30000 },
+        "linkedMinutesId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["meetingId", "transcriptText", "aiConsentVerified", "submittedByUid", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserAccount" },
+      "description": "User role and approval status documents."
+    },
+    "/users/{userId}/private/info": {
+      "schema": { "$ref": "#/entities/UserPrivateProfile" },
+      "description": "Private PII subcollection isolated per member."
+    },
+    "/users/{userId}/private/loanAssessment": {
+      "schema": { "$ref": "#/entities/LoanAssessmentRecord" },
+      "description": "Strictly verified-owner-only loan cashflow assessment document."
+    },
+    "/directory/{memberId}": {
+      "schema": { "$ref": "#/entities/DirectoryMember" },
+      "description": "Approved non-PII member directory."
+    },
+    "/groupConfig/{configId}": {
+      "schema": { "$ref": "#/entities/GroupConfig" },
+      "description": "Configurable group rules and meeting schedule."
+    },
+    "/officialContacts/{contactId}": {
+      "schema": { "$ref": "#/entities/OfficialContactsSupportDoc" },
+      "description": "Protected official support contacts (support doc) readable by approved users only."
+    },
+    "/meetings/{meetingId}": {
+      "schema": { "$ref": "#/entities/MeetingRecord" },
+      "description": "Meeting calendar, attendance, and apologies."
+    },
+    "/minutes/{minuteId}": {
+      "schema": { "$ref": "#/entities/MinutesRecord" },
+      "description": "Draft, submitted, approved, and archived meeting minutes."
+    },
+    "/contributions/{contributionId}": {
+      "schema": { "$ref": "#/entities/ContributionRecord" },
+      "description": "Weekly contribution records with 25%/75% split."
+    },
+    "/transactions/{transactionId}": {
+      "schema": { "$ref": "#/entities/LedgerTransaction" },
+      "description": "Immutable financial ledger entries."
+    },
+    "/receipts/{receiptId}": {
+      "schema": { "$ref": "#/entities/DigitalReceipt" },
+      "description": "Numbered digital receipts."
+    },
+    "/loans/{loanId}": {
+      "schema": { "$ref": "#/entities/LoanRecord" },
+      "description": "Member loan applications and status."
+    },
+    "/repayments/{repaymentId}": {
+      "schema": { "$ref": "#/entities/RepaymentRecord" },
+      "description": "Loan repayment entries."
+    },
+    "/announcements/{announcementId}": {
+      "schema": { "$ref": "#/entities/AnnouncementRecord" },
+      "description": "Official group announcements."
+    },
+    "/auditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLogRecord" },
+      "description": "Immutable administrative and financial audit log."
+    },
+    "/attendance/{attendanceId}": {
+      "schema": { "$ref": "#/entities/AttendanceCheckInRecord" },
+      "description": "Weekly Monday meeting attendance check-ins and automatic cutoff penalty tracking."
+    },
+    "/kbDocuments/{docId}": {
+      "schema": { "$ref": "#/entities/KbDocumentRecord" },
+      "description": "Web Admin-managed Knowledge Base documents for SAVA."
+    },
+    "/kbChunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/KbChunkRecord" },
+      "description": "Indexed searchable section chunks for grounded SAVA retrieval."
+    },
+    "/savaFeedback/{feedbackId}": {
+      "schema": { "$ref": "#/entities/SavaFeedbackRecord" },
+      "description": "Helpful / Not Helpful chatbot response feedback reviewed strictly by Web Admin."
+    },
+    "/loanClearanceCertificates/{certId}": {
+      "schema": { "$ref": "#/entities/LoanClearanceCertificateRecord" },
+      "description": "Official numbered loan clearance certificates."
+    },
+    "/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/InAppNotificationRecord" },
+      "description": "Scoped in-app notifications and deduplicated loan reminders."
+    },
+    "/fraudAlerts/{alertId}": {
+      "schema": { "$ref": "#/entities/FraudAlertRecord" },
+      "description": "Risk & anomaly detection alerts reviewed by Finance Officers."
+    },
+    "/noticeReceipts/{receiptId}": {
+      "schema": { "$ref": "#/entities/NoticeReceiptRecord" },
+      "description": "Immutable read/acknowledgment receipts for official group notices."
+    },
+    "/membershipApplications/{applicationId}": {
+      "schema": { "$ref": "#/entities/MembershipApplicationRecord" },
+      "description": "Public prospective membership applications reviewed strictly by Chairperson or Admin."
+    },
+    "/paymentRequests/{requestId}": {
+      "schema": { "$ref": "#/entities/PaymentRequestRecord" },
+      "description": "Member-initiated payment intents awaiting M-Pesa confirmation and Treasurer ledger verification."
+    },
+    "/treasurerSubmissions/{submissionId}": {
+      "schema": { "$ref": "#/entities/TreasurerSubmissionRecord" },
+      "description": "M-Pesa payment confirmations detected by Allies Treasurer or Website SMS triage awaiting verification and posting."
+    },
+    "/meetingResponses/{responseId}": {
+      "schema": { "$ref": "#/entities/MeetingResponseRecord" },
+      "description": "Pre-meeting attendance confirmations and apologies keyed by meetingId_memberUid."
+    },
+    "/notificationDeliveryLogs/{logId}": {
+      "schema": { "$ref": "#/entities/NotificationDeliveryLogRecord" },
+      "description": "Audit log of SMS, push, and in-app payment receipt alerts sent to members."
+    },
+    "/smsDispatchLogs/{dispatchId}": {
+      "schema": { "$ref": "#/entities/SmsDispatchLogRecord" },
+      "description": "Queued and sent SMS records shared between SAVA on the website and the Allies Dispatch Android app with zero phone number exposure."
+    },
+    "/connectMeetings/{meetingId}": {
+      "schema": { "$ref": "#/entities/ConnectMeetingRecord" },
+      "description": "Success Allies Connect video meetings."
+    },
+    "/connectParticipants/{participantId}": {
+      "schema": { "$ref": "#/entities/ConnectParticipantRecord" },
+      "description": "Live room participant states and waiting room records."
+    },
+    "/connectAttendance/{attendanceId}": {
+      "schema": { "$ref": "#/entities/ConnectAttendanceRecord" },
+      "description": "Deduplicated online meeting attendance and duration records."
+    },
+    "/connectConsents/{consentId}": {
+      "schema": { "$ref": "#/entities/ConnectConsentRecord" },
+      "description": "Per-member recording consent and AI/SAVA transcription consent records."
+    },
+    "/connectChat/{messageId}": {
+      "schema": { "$ref": "#/entities/ConnectChatMessageRecord" },
+      "description": "Separate meeting chat messages stored independently from video/recording streams."
+    },
+    "/connectRecordings/{recordingId}": {
+      "schema": { "$ref": "#/entities/ConnectRecordingRecord" },
+      "description": "LiveKit Egress cloud recording metadata and audit status."
+    },
+    "/connectTranscripts/{transcriptId}": {
+      "schema": { "$ref": "#/entities/ConnectTranscriptRecord" },
+      "description": "AI-consented meeting transcripts and Secretary-reviewed SAVA minute drafts."
+    }
+  }
+}
