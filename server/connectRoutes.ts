@@ -526,7 +526,7 @@ async function requireApprovedMember(
       return;
     }
     const idToken = match[1].trim();
-    const decoded: DecodedIdToken = await getFirebaseAdminAuth().verifyIdToken(idToken, true);
+    const decoded: DecodedIdToken = await getFirebaseAdminAuth().verifyIdToken(idToken, false);
     if (!decoded.email_verified) {
       res.status(403).json({
         error: 'Email verification is required before accessing Success Allies Connect.',
