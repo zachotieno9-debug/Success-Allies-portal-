@@ -476,12 +476,13 @@ function buildAllowedOrigins(): Set<string> {
     CONNECT_CANONICAL_ORIGIN,
     'https://success-allies-2026-za.firebaseapp.com',
   ]);
-  const appUrl = cleanEnv(process.env.APP_URL);
-  if (appUrl) {
-    try {
-      allowed.add(new URL(appUrl).origin);
-    } catch {
-      // Ignore invalid APP_URL
+  for (const candidateUrl of [cleanEnv(process.env.APP_URL), cleanEnv(process.env.RENDER_EXTERNAL_URL)]) {
+    if (candidateUrl) {
+      try {
+        allowed.add(new URL(candidateUrl).origin);
+      } catch {
+        // Ignore invalid URL
+      }
     }
   }
   const extra = cleanEnv(process.env.CONNECT_ALLOWED_ORIGINS);
