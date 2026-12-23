@@ -28,6 +28,7 @@ import {
   type FraudAlertStatus,
   type GroupConfig,
   type LedgerTransaction,
+  type LoanAssessmentRecord,
   type LoanClearanceCertificateRecord,
   type LoanRecord,
   type MeetingRecord,
@@ -96,6 +97,9 @@ import {
   parseAndNormalizeGoogleMeetInput,
 } from './attendanceSchedule';
 import { generateNextMeetingCode } from './minutesGenerator';
+import { stampReceiptSecurityFields } from './receiptSecurity';
+import { APPROVED_2027_MEETINGS } from './fortnightly2027Calendar';
+import { GROUP_ONE_YEAR_ANNIVERSARY_ISO, SMS_COLLECTION_START_ISO } from './loanScoringEngine';
 
 function clamp(val: string, max: number): string {
   return val.trim().slice(0, max);
@@ -1396,24 +1400,27 @@ export async function postContributionWithLedger(params: {
       });
     }
 
-    batch.set(receiptRef, {
-      receiptNumber,
-      transactionId: contribRef.id,
-      memberUid: params.memberUid,
-      memberName: safeMemberName,
-      category: 'Weekly Contribution',
-      amountKes: params.totalAmountKes,
-      growthSplitKes: growthAllocationKes,
-      savingsSplitKes: savingsAllocationKes,
-      storageAccountLabel: clamp(params.storageAccountLabel || 'M-Shwari (Temporary Storage)', 80),
-      manualEntryNotice: manualNotice,
-      issuedByUid: params.actor.uid,
-      issuedByName: safeActorName,
-      receiptDate: clamp(params.weekDate, SCHEMA_LIMITS.DATE_MAX),
-      status: 'valid',
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
+    batch.set(
+      receiptRef,
+      stampReceiptSecurityFields({
+        receiptNumber,
+        transactionId: contribRef.id,
+        memberUid: params.memberUid,
+        memberName: safeMemberName,
+        category: 'Weekly Contribution',
+        amountKes: params.totalAmountKes,
+        growthSplitKes: growthAllocationKes,
+        savingsSplitKes: savingsAllocationKes,
+        storageAccountLabel: clamp(params.storageAccountLabel || 'M-Shwari (Temporary Storage)', 80),
+        manualEntryNotice: manualNotice,
+        issuedByUid: params.actor.uid,
+        issuedByName: safeActorName,
+        receiptDate: clamp(params.weekDate, SCHEMA_LIMITS.DATE_MAX),
+        status: 'valid' as const,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      })
+    );
 
     batch.set(auditRef, {
       action: 'CONTRIBUTION_POSTED',
@@ -1504,25 +1511,28 @@ export async function postStandaloneTransaction(params: {
 
     if (params.issueReceipt && params.memberUid !== 'GROUP') {
       const receiptRef = doc(collection(db, 'receipts'));
-      batch.set(receiptRef, {
-        receiptNumber,
-        transactionId: txRef.id,
-        memberUid: params.memberUid,
-        memberName: safeMemberName,
-        category: params.type.replace(/_/g, ' '),
-        amountKes: params.amountKes,
-        growthSplitKes: params.fundCategory === 'group_growth' ? params.amountKes : 0,
-        savingsSplitKes: params.fundCategory === 'individual_savings' ? params.amountKes : 0,
-        storageAccountLabel:
-          params.fundCategory === 'mshwari_holding' ? 'M-Shwari Holding Account' : 'Internal Group Ledger',
-        manualEntryNotice: manualNotice,
-        issuedByUid: params.actor.uid,
-        issuedByName: safeActorName,
-        receiptDate: clamp(params.transactionDate, SCHEMA_LIMITS.DATE_MAX),
-        status: 'valid',
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+      batch.set(
+        receiptRef,
+        stampReceiptSecurityFields({
+          receiptNumber,
+          transactionId: txRef.id,
+          memberUid: params.memberUid,
+          memberName: safeMemberName,
+          category: params.type.replace(/_/g, ' '),
+          amountKes: params.amountKes,
+          growthSplitKes: params.fundCategory === 'group_growth' ? params.amountKes : 0,
+          savingsSplitKes: params.fundCategory === 'individual_savings' ? params.amountKes : 0,
+          storageAccountLabel:
+            params.fundCategory === 'mshwari_holding' ? 'M-Shwari Holding Account' : 'Internal Group Ledger',
+          manualEntryNotice: manualNotice,
+          issuedByUid: params.actor.uid,
+          issuedByName: safeActorName,
+          receiptDate: clamp(params.transactionDate, SCHEMA_LIMITS.DATE_MAX),
+          status: 'valid' as const,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
     }
 
     batch.set(auditRef, {
@@ -2128,24 +2138,27 @@ export async function disburseApprovedLoan(params: {
         updatedAt: serverTimestamp(),
       });
 
-      tx.set(receiptRef, {
-        receiptNumber,
-        transactionId: txRef.id,
-        memberUid: cur.memberUid,
-        memberName: cur.memberName,
-        category: 'Loan Disbursement',
-        amountKes: cur.principalKes,
-        growthSplitKes: 0,
-        savingsSplitKes: 0,
-        storageAccountLabel: clamp(`Payout Ref: ${params.referenceCode}`, 80),
-        manualEntryNotice: 'Official Loan Disbursement Receipt recorded by Treasurer.',
-        issuedByUid: params.actor.uid,
-        issuedByName: clamp(params.actor.displayName, SCHEMA_LIMITS.DISPLAY_NAME_MAX),
-        receiptDate: clamp(params.disburseDate, SCHEMA_LIMITS.DATE_MAX),
-        status: 'valid',
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+      tx.set(
+        receiptRef,
+        stampReceiptSecurityFields({
+          receiptNumber,
+          transactionId: txRef.id,
+          memberUid: cur.memberUid,
+          memberName: cur.memberName,
+          category: 'Loan Disbursement',
+          amountKes: cur.principalKes,
+          growthSplitKes: 0,
+          savingsSplitKes: 0,
+          storageAccountLabel: clamp(`Payout Ref: ${params.referenceCode}`, 80),
+          manualEntryNotice: 'Official Loan Disbursement Receipt recorded by Treasurer.',
+          issuedByUid: params.actor.uid,
+          issuedByName: clamp(params.actor.displayName, SCHEMA_LIMITS.DISPLAY_NAME_MAX),
+          receiptDate: clamp(params.disburseDate, SCHEMA_LIMITS.DATE_MAX),
+          status: 'valid' as const,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
 
       tx.set(auditRef, {
         action: 'LOAN_DISBURSED',
@@ -2328,24 +2341,27 @@ export async function recordLoanRepayment(params: {
         });
       }
 
-      tx.set(receiptRef, {
-        receiptNumber,
-        transactionId: repayRef.id,
-        memberUid: cur.memberUid,
-        memberName: cur.memberName,
-        category: 'Loan Repayment',
-        amountKes: total,
-        growthSplitKes: params.interestPortionKes,
-        savingsSplitKes: 0,
-        storageAccountLabel: 'Internal Group Ledger',
-        manualEntryNotice: 'Manually recorded loan repayment by Treasurer.',
-        issuedByUid: params.actor.uid,
-        issuedByName: clamp(params.actor.displayName, SCHEMA_LIMITS.DISPLAY_NAME_MAX),
-        receiptDate: clamp(params.repaymentDate, SCHEMA_LIMITS.DATE_MAX),
-        status: 'valid',
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+      tx.set(
+        receiptRef,
+        stampReceiptSecurityFields({
+          receiptNumber,
+          transactionId: repayRef.id,
+          memberUid: cur.memberUid,
+          memberName: cur.memberName,
+          category: 'Loan Repayment',
+          amountKes: total,
+          growthSplitKes: params.interestPortionKes,
+          savingsSplitKes: 0,
+          storageAccountLabel: 'Internal Group Ledger',
+          manualEntryNotice: 'Manually recorded loan repayment by Treasurer.',
+          issuedByUid: params.actor.uid,
+          issuedByName: clamp(params.actor.displayName, SCHEMA_LIMITS.DISPLAY_NAME_MAX),
+          receiptDate: clamp(params.repaymentDate, SCHEMA_LIMITS.DATE_MAX),
+          status: 'valid' as const,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
 
       if (shouldMarkClearancePending) {
         tx.update(loanRef, {
@@ -5658,6 +5674,226 @@ export async function updateSmsDispatchStatus(params: {
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, `smsDispatchLogs/${params.dispatchId}`);
   }
+}
+
+export async function queuePendingPaymentPatienceSms(params: {
+  request: PaymentRequestRecord;
+  actor: UserAccount;
+}): Promise<string> {
+  if (!params.request.id || !params.request.memberUid) return '';
+  if (params.request.status !== 'initiated' && params.request.status !== 'awaiting_verification') {
+    return '';
+  }
+
+  const safeId = `patience_${params.request.id}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
+  const ref = doc(db, 'smsDispatchLogs', safeId);
+
+  try {
+    // Check idempotency so Allies Dispatch only queues one patience SMS per payment request
+    const existing = await getDoc(ref);
+    if (existing.exists()) {
+      return safeId;
+    }
+
+    const isMemberSelf = params.actor.uid === params.request.memberUid;
+    const isOfficerActor = ['treasurer', 'assistant_treasurer', 'secretary', 'chairperson', 'admin'].includes(
+      params.actor.role
+    );
+    const source: SmsDispatchSource = isOfficerActor && !isMemberSelf ? 'treasurer_web' : 'member_web';
+
+    const refPart = params.request.mpesaCode
+      ? ` (Ref ${params.request.mpesaCode})`
+      : '';
+    const msg = `Success Allies: Hello ${params.request.memberName}, your ${formatKes(
+      params.request.amountKes
+    )} payment${refPart} has been received and queued. Please be patient while our Treasurer finishes verification so your dashboard & digital receipt update automatically.`;
+
+    await setDoc(ref, {
+      eventKey: safeId,
+      memberUid: clamp(params.request.memberUid, 128),
+      memberName: ensureSafeMemberName(params.request.memberName),
+      memberCode: clamp(params.request.memberCode || 'MEMBER', SCHEMA_LIMITS.MEMBER_CODE_MAX) || 'MEMBER',
+      category: 'payment_pending_patience' as SmsDispatchCategory,
+      message: clamp(msg, 640),
+      source,
+      status: 'queued' as SmsDispatchStatus,
+      triggeredByUid: clamp(params.actor.uid, 128),
+      triggeredByName: ensureSafeActorName(params.actor.displayName),
+      scheduledForIso: getTodayNairobiIso(),
+      sentAtIso: '',
+      failureReason: '',
+      relatedEntityType: 'payment_request',
+      relatedEntityId: clamp(params.request.id, 128),
+      simSlot: params.request.selectedSimSlot ?? 0,
+      recipientPhone: 'PROTECTED',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return safeId;
+  } catch {
+    // Best-effort auto patience queueing: never fail payment flow
+    return '';
+  }
+}
+
+export async function getOwnPrivateLoanAssessment(
+  uid: string
+): Promise<LoanAssessmentRecord | null> {
+  if (!uid) return null;
+  try {
+    const snap = await getDoc(doc(db, 'users', uid, 'private', 'loanAssessment'));
+    if (!snap.exists()) return null;
+    return { id: snap.id, ...(snap.data() as Omit<LoanAssessmentRecord, 'id'>) };
+  } catch {
+    return null;
+  }
+}
+
+export async function saveOwnPrivateLoanAssessment(params: {
+  uid: string;
+  existing?: LoanAssessmentRecord | null;
+  consentGranted: boolean;
+  cashflowStabilityScore: number;
+  declaredIncomeBand?: string;
+  monthlyObligationsKes?: number;
+  notes?: string;
+  mpesaMonthlyInflowKes?: number;
+  fulizaUsageCount6m?: number;
+  fulizaRepaidOnTimeRatio?: number;
+  hustlerFundRepaymentScore?: number;
+  bankCashflowConsistencyScore?: number;
+  savaCombinedLoanRating?: number;
+  recommendedLoanLimitKes?: number;
+  savaReasoningSummary?: string;
+  sourceApp?: 'ally_member' | 'website';
+}): Promise<void> {
+  if (!params.uid) throw new Error('User ID is required.');
+  const ref = doc(db, 'users', params.uid, 'private', 'loanAssessment');
+  const existing = params.existing ?? (await getOwnPrivateLoanAssessment(params.uid));
+
+  const payload = {
+    userId: params.uid,
+    consentGranted: Boolean(params.consentGranted),
+    cashflowStabilityScore: Math.max(0, Math.min(100, Math.round(params.cashflowStabilityScore))),
+    ...(params.declaredIncomeBand !== undefined
+      ? { declaredIncomeBand: clamp(params.declaredIncomeBand, 80) }
+      : {}),
+    ...(params.monthlyObligationsKes !== undefined
+      ? { monthlyObligationsKes: Math.max(0, Math.round(params.monthlyObligationsKes)) }
+      : {}),
+    ...(params.notes !== undefined ? { notes: clamp(params.notes, 400) } : {}),
+    smsCollectionStartDate: existing?.smsCollectionStartDate || SMS_COLLECTION_START_ISO,
+    analysisWindowMonths: 6,
+    ...(params.mpesaMonthlyInflowKes !== undefined
+      ? { mpesaMonthlyInflowKes: Math.max(0, Math.round(params.mpesaMonthlyInflowKes)) }
+      : {}),
+    ...(params.fulizaUsageCount6m !== undefined
+      ? { fulizaUsageCount6m: Math.max(0, Math.round(params.fulizaUsageCount6m)) }
+      : {}),
+    ...(params.fulizaRepaidOnTimeRatio !== undefined
+      ? { fulizaRepaidOnTimeRatio: Math.max(0, Math.min(100, Math.round(params.fulizaRepaidOnTimeRatio))) }
+      : {}),
+    ...(params.hustlerFundRepaymentScore !== undefined
+      ? { hustlerFundRepaymentScore: Math.max(0, Math.min(100, Math.round(params.hustlerFundRepaymentScore))) }
+      : {}),
+    ...(params.bankCashflowConsistencyScore !== undefined
+      ? { bankCashflowConsistencyScore: Math.max(0, Math.min(100, Math.round(params.bankCashflowConsistencyScore))) }
+      : {}),
+    ...(params.savaCombinedLoanRating !== undefined
+      ? { savaCombinedLoanRating: Math.max(0, Math.min(100, Math.round(params.savaCombinedLoanRating))) }
+      : {}),
+    ...(params.recommendedLoanLimitKes !== undefined
+      ? { recommendedLoanLimitKes: Math.max(0, Math.round(params.recommendedLoanLimitKes)) }
+      : {}),
+    anniversaryUnlockDate: GROUP_ONE_YEAR_ANNIVERSARY_ISO,
+    ...(params.savaReasoningSummary !== undefined
+      ? { savaReasoningSummary: clamp(params.savaReasoningSummary, 1500) }
+      : {}),
+    lastSmsSyncAtIso: new Date().toISOString(),
+    sourceApp: params.sourceApp || existing?.sourceApp || 'website',
+    updatedAt: serverTimestamp(),
+  };
+
+  try {
+    if (existing) {
+      await setDoc(ref, { ...payload, createdAt: existing.createdAt || serverTimestamp() });
+    } else {
+      await setDoc(ref, { ...payload, createdAt: serverTimestamp() });
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `users/${params.uid}/private/loanAssessment`);
+  }
+}
+
+export async function seedApproved2027FortnightlyMeetings(params: {
+  existingMeetings: MeetingRecord[];
+  directory: DirectoryMember[];
+  meetLink?: string;
+  actor: UserAccount;
+}): Promise<{ createdCount: number; skippedCount: number }> {
+  const cleanMeetLink = parseAndNormalizeGoogleMeetInput(params.meetLink);
+  const existingByDate = new Set(params.existingMeetings.map((m) => m.date));
+  const chairName =
+    params.directory.find((d) => d.status === 'approved' && d.role === 'chairperson')
+      ?.displayName || 'Chairperson';
+  const secName =
+    params.directory.find((d) => d.status === 'approved' && d.role === 'secretary')?.displayName ||
+    ensureSafeActorName(params.actor.displayName);
+
+  const batch = writeBatch(db);
+  let createdCount = 0;
+  let skippedCount = 0;
+
+  for (const slot of APPROVED_2027_MEETINGS) {
+    if (existingByDate.has(slot.date)) {
+      skippedCount += 1;
+      continue;
+    }
+    const ref = doc(db, 'meetings', `monday_2027_${slot.date}`);
+    batch.set(ref, {
+      meetingNumber: clamp(slot.meetingNumber, 24),
+      title: clamp(slot.title, SCHEMA_LIMITS.TITLE_MAX),
+      date: slot.date,
+      time: '9:00 PM EAT',
+      venue: cleanMeetLink ? 'Success Allies Connect / Google Meet' : 'Success Allies Connect (Online)',
+      status: 'scheduled' as const,
+      chairpersonName: clamp(chairName, 80),
+      secretaryName: clamp(secName, 80),
+      openingPrayerBy: '',
+      closingPrayerBy: '',
+      agenda: clamp(slot.defaultAgenda, SCHEMA_LIMITS.AGENDA_MAX),
+      attendeesCount: 0,
+      apologiesNote: '',
+      meetLink: clamp(cleanMeetLink, 200),
+      createdByUid: params.actor.uid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    createdCount += 1;
+  }
+
+  if (createdCount > 0) {
+    batch.set(makeAuditRef(), {
+      action: 'MEETINGS_2027_CALENDAR_SYNCED',
+      entityType: 'meeting',
+      entityId: 'calendar_2027',
+      summary: clamp(
+        `Seeded ${createdCount} approved 2027 fortnightly meeting(s) (skipped ${skippedCount} already scheduled).`,
+        SCHEMA_LIMITS.AUDIT_SUMMARY_MAX
+      ),
+      actorUid: params.actor.uid,
+      actorName: ensureSafeActorName(params.actor.displayName),
+      actorRole: params.actor.role,
+      createdAt: serverTimestamp(),
+    });
+    try {
+      await batch.commit();
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, 'meetings');
+    }
+  }
+
+  return { createdCount, skippedCount };
 }
 
 export type { AttendanceCheckInRecord, AuditLogRecord };

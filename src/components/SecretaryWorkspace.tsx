@@ -61,6 +61,7 @@ import {
   broadcastNineTenMeetBellNotifications,
   saveMeeting,
   saveMinutes,
+  seedApproved2027FortnightlyMeetings,
 } from '../lib/portalService';
 import { exportMinutesPdf } from '../lib/pdfExport';
 import { importHistoricalMinutesArchive } from '../lib/historicalMinutesImport';
@@ -135,6 +136,7 @@ export function SecretaryWorkspace({
   const [mMeetLink, setMMeetLink] = useState(() => normalizeGoogleMeetUrl(groupConfig.mondayMeetLink));
   const [meetingBusy, setMeetingBusy] = useState(false);
   const [scheduleNextFourBusy, setScheduleNextFourBusy] = useState(false);
+  const [seed2027Busy, setSeed2027Busy] = useState(false);
   const [meetingMsg, setMeetingMsg] = useState('');
   const [meetBroadcastBusy, setMeetBroadcastBusy] = useState(false);
   const [meetBellBusy, setMeetBellBusy] = useState(false);
@@ -393,6 +395,30 @@ export function SecretaryWorkspace({
       );
     } finally {
       setScheduleNextFourBusy(false);
+    }
+  };
+
+  const handleSeed2027Fortnightly = async () => {
+    setMeetingMsg('');
+    setSeed2027Busy(true);
+    try {
+      const effectiveLink =
+        parseAndNormalizeGoogleMeetInput(mMeetLink) || activeMondayMeetLink || '';
+      const result = await seedApproved2027FortnightlyMeetings({
+        existingMeetings: meetings,
+        directory,
+        meetLink: effectiveLink,
+        actor: currentUser,
+      });
+      setMeetingMsg(
+        `Approved 2027 Fortnightly Calendar synced: created ${result.createdCount} meeting(s), preserved ${result.skippedCount} existing meeting(s) (27 total slots including Dec 27 Annual Review).`
+      );
+    } catch (err) {
+      setMeetingMsg(
+        err instanceof Error ? err.message : 'Unable to sync approved 2027 fortnightly meetings.'
+      );
+    } finally {
+      setSeed2027Busy(false);
     }
   };
 
@@ -1069,6 +1095,17 @@ export function SecretaryWorkspace({
                 {scheduleNextFourBusy ? 'Scheduling...' : 'Auto-Schedule Next 4 Mondays'}
               </button>
             </div>
+            <button
+              type="button"
+              disabled={seed2027Busy}
+              onClick={() => void handleSeed2027Fortnightly()}
+              className="w-full inline-flex items-center justify-center gap-1.5 py-2.5 px-3 min-h-[42px] rounded-lg bg-emerald-50 dark:bg-emerald-950/30 border border-[#0E6B38]/40 dark:border-[#6EE7A0]/40 text-[#0E6B38] dark:text-[#6EE7A0] text-xs font-semibold hover:bg-emerald-100 dark:hover:bg-emerald-950/50 disabled:opacity-60 cursor-pointer"
+            >
+              <CalendarPlus className="w-3.5 h-3.5" />
+              {seed2027Busy
+                ? 'Syncing 2027 Schedule...'
+                : 'Sync All 27 Approved 2027 Fortnightly Meetings'}
+            </button>
           </form>
 
           <div className="lg:col-span-7 space-y-6">

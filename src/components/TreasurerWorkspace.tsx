@@ -6,16 +6,20 @@ import {
   Bell,
   CheckCircle2,
   Clock,
+  Copy,
   Download,
   FileCheck2,
   FileSpreadsheet,
   Landmark,
+  QrCode,
   RotateCcw,
   Search,
   Share2,
   ShieldAlert,
+  ShieldCheck,
   Smartphone,
   Users,
+  X,
   XCircle,
   Zap,
 } from 'lucide-react';
@@ -84,8 +88,9 @@ import {
   evaluateAutoReconcilableSubmission,
   matchTransactionToPaymentRequests,
 } from '../lib/integrationMatching';
-import { resolveOfficialTreasurerPhone } from '../lib/savaDirectory';
+import { OFFICIAL_WHATSAPP_GROUP_URL, resolveOfficialTreasurerPhone } from '../lib/savaDirectory';
 import { scanLivePortfolioAnomalies } from '../lib/fraudMonitor';
+import { verifyDigitalReceiptAuthenticity } from '../lib/receiptSecurity';
 import {
   exportContributionStandingsPdf,
   exportLoanClearanceCertificatePdf,
@@ -94,6 +99,7 @@ import {
   exportStatementPdf,
 } from '../lib/pdfExport';
 import { LedgerTrendsChart } from './LedgerTrendsChart';
+import { ReceiptPreviewCard } from './ReceiptPreviewCard';
 
 interface TreasurerWorkspaceProps {
   currentUser: UserAccount;
@@ -121,6 +127,7 @@ interface TreasurerWorkspaceProps {
   };
   pendingSharedMpesaText?: string;
   onClearSharedMpesaText?: () => void;
+  initialVerifyReceiptQuery?: string;
   isOnline?: boolean;
 }
 
@@ -147,6 +154,7 @@ export function TreasurerWorkspace({
   focusSubTab,
   pendingSharedMpesaText = '',
   onClearSharedMpesaText,
+  initialVerifyReceiptQuery = '',
   isOnline = true,
 }: TreasurerWorkspaceProps) {
   const [subTab, setSubTab] = useState<
@@ -285,8 +293,29 @@ export function TreasurerWorkspace({
   const [subErr, setSubErr] = useState('');
   const [autoReconcileAllBusy, setAutoReconcileAllBusy] = useState(false);
 
-  // Live Weekly Contributions & Penalty Analytics View
+  // Live Weekly Contributions & Penalty Analytics View + Paid/Unpaid WhatsApp Share
   const [weeklyAnalyticsView, setWeeklyAnalyticsView] = useState<'all' | 'paid' | 'not_paid' | 'penalties'>('all');
+  const [shareThresholdKes, setShareThresholdKes] = useState<string>(() =>
+    String(groupConfig.weeklyContributionKes || 50)
+  );
+  const [shareCopyConfirm, setShareCopyConfirm] = useState('');
+
+  // Receipt Fraud Verifier & QR Preview Modal
+  const [receiptVerifyInput, setReceiptVerifyInput] = useState<string>(
+    initialVerifyReceiptQuery || ''
+  );
+  const [activeVerifiedInput, setActiveVerifiedInput] = useState<string>(
+    initialVerifyReceiptQuery || ''
+  );
+  const [previewReceiptModal, setPreviewReceiptModal] = useState<DigitalReceipt | null>(null);
+
+  useEffect(() => {
+    if (initialVerifyReceiptQuery) {
+      setReceiptVerifyInput(initialVerifyReceiptQuery);
+      setActiveVerifiedInput(initialVerifyReceiptQuery);
+      setSubTab('contribute');
+    }
+  }, [initialVerifyReceiptQuery]);
 
   // Member M-Pesa Names & Aliases Manager State
   const [aliasSearchQuery, setAliasSearchQuery] = useState('');
@@ -548,6 +577,89 @@ export function TreasurerWorkspace({
       totalUnpaidPenaltiesKes,
     };
   }, [approvedMembers, contributions, groupConfig, memberStandings, transactions]);
+
+  const customPaymentShareData = useMemo(() => {
+    const threshold = Math.max(1, Number(shareThresholdKes) || groupConfig.weeklyContributionKes || 50);
+    const paidList: Array<{ name: string; code: string; amountKes: number }> = [];
+    const partialList: Array<{ name: string; code: string; amountKes: number }> = [];
+    const unpaidList: Array<{ name: string; code: string }> = [];
+
+    for (const p of currentWeekInfo.paidMembers) {
+      if (p.amountKes >= threshold) {
+        paidList.push({
+          name: p.member.displayName,
+          code: p.member.memberCode,
+          amountKes: p.amountKes,
+        });
+      } else {
+        partialList.push({
+          name: p.member.displayName,
+          code: p.member.memberCode,
+          amountKes: p.amountKes,
+        });
+      }
+    }
+    for (const m of currentWeekInfo.notPaidMembers) {
+      unpaidList.push({ name: m.displayName, code: m.memberCode });
+    }
+
+    const weekTitle =
+      currentWeekInfo.weekNumber > 0
+        ? `Week ${currentWeekInfo.weekNumber} (${currentWeekInfo.weekMonday})`
+        : `Cycle Starting ${currentWeekInfo.weekMonday}`;
+
+    const lines: string[] = [
+      `*SUCCESS ALLIES — CONTRIBUTION STATUS*`,
+      `${weekTitle} · Target Amount: *${formatKes(threshold)}*`,
+      `Summary: *${paidList.length}/${approvedMembers.length}* paid >= ${formatKes(threshold)} · Total Collected: *${formatKes(currentWeekInfo.totalCollectedKes)}*`,
+      '',
+      `*PAID (${paidList.length}):*`,
+      paidList.length > 0
+        ? paidList.map((m, idx) => `${idx + 1}. ${m.name} (${m.code}) — ${formatKes(m.amountKes)}`).join('\n')
+        : 'None yet',
+    ];
+
+    if (partialList.length > 0) {
+      lines.push(
+        '',
+        `*PARTIAL / BELOW ${formatKes(threshold)} (${partialList.length}):*`,
+        partialList.map((m, idx) => `${idx + 1}. ${m.name} (${m.code}) — ${formatKes(m.amountKes)}`).join('\n')
+      );
+    }
+
+    lines.push(
+      '',
+      `*NOT YET PAID (${unpaidList.length}):*`,
+      unpaidList.length > 0
+        ? unpaidList.map((m, idx) => `${idx + 1}. ${m.name} (${m.code})`).join('\n')
+        : 'All approved members have contributed!',
+      '',
+      `Pay via Official Treasurer / AllyMember app · Portal: https://success-allies-2026-za.web.app`
+    );
+
+    return {
+      threshold,
+      paidList,
+      partialList,
+      unpaidList,
+      whatsAppText: lines.join('\n'),
+    };
+  }, [
+    approvedMembers.length,
+    currentWeekInfo,
+    groupConfig.weeklyContributionKes,
+    shareThresholdKes,
+  ]);
+
+  const receiptVerificationResult = useMemo(() => {
+    if (!activeVerifiedInput.trim()) return null;
+    return verifyDigitalReceiptAuthenticity({
+      queryInput: activeVerifiedInput,
+      receipts,
+      transactions,
+      contributions,
+    });
+  }, [activeVerifiedInput, contributions, receipts, transactions]);
 
   const handleSaveMemberAliases = async (member: DirectoryMember) => {
     setAliasMsg('');
@@ -1999,6 +2111,83 @@ export function TreasurerWorkspace({
                 )}
               </div>
             )}
+            {/* 1-Tap Treasurer WhatsApp Paid & Unpaid Standings Publisher */}
+            <div className="pt-3 border-t border-[#DCE5DC] dark:border-[#2A3D30] flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <span className="font-semibold text-[#14231B] dark:text-[#EAF2EC]">
+                  Share Paid &amp; Unpaid List to WhatsApp (Threshold KES):
+                </span>
+                <input
+                  type="number"
+                  min={1}
+                  value={shareThresholdKes}
+                  onChange={(e) => setShareThresholdKes(e.target.value)}
+                  aria-label="Paid threshold amount in KES"
+                  className="w-24 px-2.5 py-1.5 min-h-[36px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-[#FAFAF8] dark:bg-[#132018] text-[#14231B] dark:text-[#EAF2EC] font-mono-num text-xs font-semibold"
+                />
+                <span className="text-[11px] text-[#4B5E52] dark:text-[#9DB0A2]">
+                  Paid ≥ {formatKes(customPaymentShareData.threshold)}:{' '}
+                  <strong className="text-[#0E6B38] dark:text-[#6EE7A0]">
+                    {customPaymentShareData.paidList.length}
+                  </strong>{' '}
+                  · Not Paid:{' '}
+                  <strong className="text-[#A56D0A] dark:text-[#FBBF24]">
+                    {customPaymentShareData.unpaidList.length}
+                  </strong>
+                </span>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <a
+                  href={getWhatsAppShareUrl(customPaymentShareData.whatsAppText)}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[38px] rounded-lg bg-[#0E6B38] hover:bg-[#0B572D] text-white text-xs font-semibold"
+                >
+                  <Share2 className="w-3.5 h-3.5" />
+                  Share Paid/Unpaid on WhatsApp
+                </a>
+                <a
+                  href={OFFICIAL_WHATSAPP_GROUP_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={() => {
+                    void navigator.clipboard
+                      ?.writeText(customPaymentShareData.whatsAppText)
+                      .then(() => {
+                        setShareCopyConfirm('Copied Paid & Unpaid list! Paste in WhatsApp Group.');
+                        window.setTimeout(() => setShareCopyConfirm(''), 4000);
+                      })
+                      .catch(() => {});
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[38px] rounded-lg border border-[#0E6B38] dark:border-[#6EE7A0] text-[#0E6B38] dark:text-[#6EE7A0] text-xs font-semibold hover:bg-emerald-50 dark:hover:bg-emerald-950/30"
+                >
+                  <Copy className="w-3.5 h-3.5" />
+                  {shareCopyConfirm ? 'Copied! Group Opened' : 'Copy & Open WhatsApp Group'}
+                </a>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void navigator.clipboard
+                      ?.writeText(customPaymentShareData.whatsAppText)
+                      .then(() => {
+                        setShareCopyConfirm('Copied formatted Paid & Unpaid summary.');
+                        window.setTimeout(() => setShareCopyConfirm(''), 3500);
+                      })
+                      .catch(() => {});
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[38px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] text-xs font-semibold text-[#14231B] dark:text-[#EAF2EC] hover:bg-[#F3F6F3] dark:hover:bg-[#1E3125] cursor-pointer"
+                >
+                  <Copy className="w-3.5 h-3.5" />
+                  Copy List
+                </button>
+              </div>
+            </div>
+            {shareCopyConfirm && (
+              <div className="text-[11px] font-semibold text-[#0E6B38] dark:text-[#6EE7A0]">
+                {shareCopyConfirm}
+              </div>
+            )}
           </div>
 
           {/* Member Payment Requests Verification Queue */}
@@ -2928,14 +3117,24 @@ export function TreasurerWorkspace({
                           <td className="py-2.5 text-right whitespace-nowrap">
                             <div className="inline-flex items-center gap-3">
                               {rcp && (
-                                <button
-                                  type="button"
-                                  onClick={() => exportReceiptPdf(rcp)}
-                                  className="inline-flex items-center gap-1 text-[#0E6B38] dark:text-[#6EE7A0] font-semibold hover:underline cursor-pointer"
-                                >
-                                  <Download className="w-3.5 h-3.5" />
-                                  PDF
-                                </button>
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => setPreviewReceiptModal(rcp)}
+                                    className="inline-flex items-center gap-1 text-[#0E6B38] dark:text-[#6EE7A0] font-semibold hover:underline cursor-pointer"
+                                  >
+                                    <QrCode className="w-3.5 h-3.5" />
+                                    QR / Seal
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => void exportReceiptPdf(rcp)}
+                                    className="inline-flex items-center gap-1 text-[#0E6B38] dark:text-[#6EE7A0] font-semibold hover:underline cursor-pointer"
+                                  >
+                                    <Download className="w-3.5 h-3.5" />
+                                    PDF
+                                  </button>
+                                </>
                               )}
                               <a
                                 href={getWhatsAppShareUrl(waText)}
@@ -2956,6 +3155,137 @@ export function TreasurerWorkspace({
               </div>
             )}
           </div>
+          </div>
+
+          {/* Tamper-Evident Receipt Fraud Verification Desk */}
+          <div className="bg-white dark:bg-[#18271D] border border-[#DCE5DC] dark:border-[#2A3D30] rounded-xl p-5 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h2 className="font-display text-base font-bold flex items-center gap-2 text-[#14231B] dark:text-[#EAF2EC]">
+                  <ShieldCheck className="w-4 h-4 text-[#0E6B38] dark:text-[#6EE7A0]" />
+                  Digital Receipt Fraud Verification Desk
+                </h2>
+                <p className="text-xs text-[#4B5E52] dark:text-[#9DB0A2] mt-0.5">
+                  Verify any receipt number (e.g. RCP-20270104-1234) or paste a scanned QR verification URL to detect altered amounts, voided receipts, or AI-forged documents.
+                </p>
+              </div>
+            </div>
+
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                setActiveVerifiedInput(receiptVerifyInput);
+              }}
+              className="flex flex-col sm:flex-row gap-2.5"
+            >
+              <div className="relative flex-1">
+                <Search className="w-4 h-4 text-[#4B5E52] dark:text-[#9DB0A2] absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={receiptVerifyInput}
+                  onChange={(e) => setReceiptVerifyInput(e.target.value)}
+                  placeholder="Enter Receipt Number (RCP-...) or paste scanned QR link..."
+                  className="w-full pl-9 pr-3 py-2.5 min-h-[42px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-[#FAFAF8] dark:bg-[#132018] text-xs font-mono-num text-[#14231B] dark:text-[#EAF2EC]"
+                />
+              </div>
+              <button
+                type="submit"
+                className="px-4 py-2.5 min-h-[42px] rounded-lg bg-[#0E6B38] hover:bg-[#0B572D] text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer shrink-0"
+              >
+                <ShieldCheck className="w-4 h-4" />
+                Verify Receipt Authenticity
+              </button>
+              {activeVerifiedInput && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setReceiptVerifyInput('');
+                    setActiveVerifiedInput('');
+                  }}
+                  className="px-3.5 py-2.5 min-h-[42px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] text-xs font-semibold text-[#4B5E52] dark:text-[#9DB0A2] cursor-pointer"
+                >
+                  Clear
+                </button>
+              )}
+            </form>
+
+            {receiptVerificationResult && (
+              <div
+                className={`rounded-xl border p-4 space-y-3 ${
+                  receiptVerificationResult.verdict === 'authentic'
+                    ? 'bg-emerald-50/70 dark:bg-emerald-950/30 border-[#0E6B38]/50 dark:border-emerald-700'
+                    : receiptVerificationResult.verdict === 'voided'
+                      ? 'bg-amber-50 dark:bg-amber-950/30 border-amber-400 dark:border-amber-700'
+                      : 'bg-red-50 dark:bg-red-950/30 border-red-400 dark:border-red-700'
+                }`}
+              >
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div>
+                    <div
+                      className={`text-sm font-bold flex items-center gap-1.5 ${
+                        receiptVerificationResult.verdict === 'authentic'
+                          ? 'text-[#0E6B38] dark:text-[#6EE7A0]'
+                          : receiptVerificationResult.verdict === 'voided'
+                            ? 'text-[#A56D0A] dark:text-[#FBBF24]'
+                            : 'text-red-700 dark:text-red-400'
+                      }`}
+                    >
+                      {receiptVerificationResult.verdict === 'authentic' ? (
+                        <CheckCircle2 className="w-4 h-4" />
+                      ) : receiptVerificationResult.verdict === 'voided' ? (
+                        <AlertTriangle className="w-4 h-4" />
+                      ) : (
+                        <XCircle className="w-4 h-4" />
+                      )}
+                      {receiptVerificationResult.headline}
+                    </div>
+                    <p className="text-xs text-[#14231B] dark:text-[#EAF2EC] mt-0.5">
+                      {receiptVerificationResult.summary}
+                    </p>
+                  </div>
+                  {receiptVerificationResult.expectedShortSeal && (
+                    <span className="px-2.5 py-1 rounded bg-white dark:bg-[#18271D] border border-[#DCE5DC] dark:border-[#2A3D30] font-mono-num text-[11px] font-bold text-[#14231B] dark:text-[#EAF2EC]">
+                      Official Seal: {receiptVerificationResult.expectedShortSeal}
+                    </span>
+                  )}
+                </div>
+
+                {receiptVerificationResult.checks.length > 0 && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+                    {receiptVerificationResult.checks.map((chk) => (
+                      <div
+                        key={chk.label}
+                        className="p-2.5 rounded-lg bg-white/90 dark:bg-[#18271D] border border-[#DCE5DC] dark:border-[#2A3D30] flex items-start gap-2"
+                      >
+                        {chk.passed ? (
+                          <CheckCircle2 className="w-3.5 h-3.5 text-[#0E6B38] dark:text-[#6EE7A0] shrink-0 mt-0.5" />
+                        ) : (
+                          <XCircle className="w-3.5 h-3.5 text-red-700 dark:text-red-400 shrink-0 mt-0.5" />
+                        )}
+                        <div>
+                          <div className="font-semibold text-[#14231B] dark:text-[#EAF2EC]">
+                            {chk.label}
+                          </div>
+                          <div className="text-[11px] text-[#4B5E52] dark:text-[#9DB0A2]">
+                            {chk.detail}
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {receiptVerificationResult.matchedReceipt && (
+                  <div className="max-w-lg pt-1">
+                    <ReceiptPreviewCard
+                      receipt={receiptVerificationResult.matchedReceipt}
+                      groupConfig={groupConfig}
+                      compact={true}
+                    />
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Multi-SMS M-Pesa Screening & Queueing Table */}
@@ -4982,6 +5312,41 @@ export function TreasurerWorkspace({
           deliveryLogs={notificationDeliveryLogs}
           memberPhonesByUid={memberPhonesByUid}
         />
+      )}
+
+      {previewReceiptModal && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Tamper-evident receipt ${previewReceiptModal.receiptNumber}`}
+          className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4"
+        >
+          <div className="w-full max-w-lg bg-white dark:bg-[#18271D] border border-[#DCE5DC] dark:border-[#2A3D30] rounded-2xl p-5 space-y-4 shadow-2xl">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="font-display font-bold text-sm text-[#14231B] dark:text-[#EAF2EC]">
+                Tamper-Evident Receipt Preview
+              </h3>
+              <button
+                type="button"
+                onClick={() => setPreviewReceiptModal(null)}
+                aria-label="Close receipt preview"
+                className="p-1.5 rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] text-[#4B5E52] dark:text-[#9DB0A2] hover:text-[#14231B] cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <ReceiptPreviewCard
+              receipt={previewReceiptModal}
+              groupConfig={groupConfig}
+              onInspectSeal={(r) => {
+                const payload = r.qrPayload || r.receiptNumber;
+                setReceiptVerifyInput(payload);
+                setActiveVerifiedInput(payload);
+                setPreviewReceiptModal(null);
+              }}
+            />
+          </div>
+        </div>
       )}
     </div>
   );

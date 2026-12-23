@@ -265,6 +265,9 @@
         "issuedByName": { "type": "string", "minLength": 2, "maxLength": 80 },
         "receiptDate": { "type": "string", "minLength": 4, "maxLength": 20 },
         "status": { "type": "string", "enum": ["valid", "voided"] },
+        "securityVersion": { "type": "string", "maxLength": 16 },
+        "verificationHash": { "type": "string", "maxLength": 128 },
+        "qrPayload": { "type": "string", "maxLength": 320 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -704,7 +707,7 @@
     },
     "LoanAssessmentRecord": {
       "title": "LoanAssessmentRecord",
-      "description": "Strictly member-owned cashflow stability & pre-application self-assessment record under users/{userId}/private/loanAssessment.",
+      "description": "Strictly member-owned cashflow stability & 6-month private financial SMS credit assessment record under users/{userId}/private/loanAssessment.",
       "type": "object",
       "properties": {
         "userId": { "type": "string", "minLength": 1, "maxLength": 128 },
@@ -713,6 +716,19 @@
         "declaredIncomeBand": { "type": "string", "maxLength": 80 },
         "monthlyObligationsKes": { "type": "number" },
         "notes": { "type": "string", "maxLength": 400 },
+        "smsCollectionStartDate": { "type": "string", "maxLength": 20 },
+        "analysisWindowMonths": { "type": "number" },
+        "mpesaMonthlyInflowKes": { "type": "number" },
+        "fulizaUsageCount6m": { "type": "number" },
+        "fulizaRepaidOnTimeRatio": { "type": "number" },
+        "hustlerFundRepaymentScore": { "type": "number" },
+        "bankCashflowConsistencyScore": { "type": "number" },
+        "savaCombinedLoanRating": { "type": "number" },
+        "recommendedLoanLimitKes": { "type": "number" },
+        "anniversaryUnlockDate": { "type": "string", "maxLength": 20 },
+        "savaReasoningSummary": { "type": "string", "maxLength": 1500 },
+        "lastSmsSyncAtIso": { "type": "string", "maxLength": 40 },
+        "sourceApp": { "type": "string", "enum": ["ally_member", "website"] },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -840,13 +856,13 @@
             "meeting_reminder_910pm", "contribution_overdue", "penalty_overdue",
             "loan_overdue", "consistency_praise", "onboarding_interview_link",
             "onboarding_submitted", "onboarding_approved", "sava_encouragement",
-            "sava_congratulation", "manual_broadcast"
+            "sava_congratulation", "payment_pending_patience", "manual_broadcast"
           ]
         },
         "message": { "type": "string", "minLength": 3, "maxLength": 640 },
         "source": {
           "type": "string",
-          "enum": ["allies_dispatch", "sava_web", "secretary_web", "treasurer_web", "chairperson_web"]
+          "enum": ["allies_dispatch", "sava_web", "secretary_web", "treasurer_web", "chairperson_web", "member_web"]
         },
         "status": {
           "type": "string",

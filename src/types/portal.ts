@@ -218,6 +218,9 @@ export interface DigitalReceipt {
   issuedByName: string;
   receiptDate: string;
   status: 'valid' | 'voided';
+  securityVersion?: string;
+  verificationHash?: string;
+  qrPayload?: string;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
 }
@@ -377,6 +380,7 @@ export type SmsDispatchCategory =
   | 'onboarding_approved'
   | 'sava_encouragement'
   | 'sava_congratulation'
+  | 'payment_pending_patience'
   | 'manual_broadcast';
 
 export type SmsDispatchSource =
@@ -384,7 +388,8 @@ export type SmsDispatchSource =
   | 'sava_web'
   | 'secretary_web'
   | 'treasurer_web'
-  | 'chairperson_web';
+  | 'chairperson_web'
+  | 'member_web';
 
 export type SmsDispatchStatus = 'queued' | 'sent' | 'delivered' | 'failed' | 'skipped';
 
@@ -876,6 +881,19 @@ export interface LoanAssessmentRecord {
   declaredIncomeBand?: string;
   monthlyObligationsKes?: number;
   notes?: string;
+  smsCollectionStartDate?: string;
+  analysisWindowMonths?: number;
+  mpesaMonthlyInflowKes?: number;
+  fulizaUsageCount6m?: number;
+  fulizaRepaidOnTimeRatio?: number;
+  hustlerFundRepaymentScore?: number;
+  bankCashflowConsistencyScore?: number;
+  savaCombinedLoanRating?: number;
+  recommendedLoanLimitKes?: number;
+  anniversaryUnlockDate?: string;
+  savaReasoningSummary?: string;
+  lastSmsSyncAtIso?: string;
+  sourceApp?: 'ally_member' | 'website';
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
 }

@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   Lock,
   Mail,
+  MessageCircle,
   Receipt,
   ShieldCheck,
   TrendingUp,
@@ -12,6 +13,18 @@ import {
 } from 'lucide-react';
 import { BrandLogo } from './BrandLogo';
 import { PWAInstallButton } from './PWAControls';
+
+const DEFAULT_SAVA_WHATSAPP_URL =
+  'https://wa.me/254185615779?text=' +
+  encodeURIComponent(
+    'Hello SAVA, I am new to Success Allies and I would like guidance on joining, meetings, or contributions.'
+  );
+
+const SAVA_WHATSAPP_SUPPORT_URL =
+  (typeof import.meta !== 'undefined' &&
+    typeof import.meta.env?.VITE_WHATSAPP_SUPPORT_LINK === 'string' &&
+    import.meta.env.VITE_WHATSAPP_SUPPORT_LINK.trim()) ||
+  DEFAULT_SAVA_WHATSAPP_URL;
 
 interface LandingPageProps {
   onOpenAuth: (mode: 'login' | 'signup') => void;
@@ -343,18 +356,29 @@ export function LandingPage({ onOpenAuth, onOpenPublicPage, onPreloadAuth }: Lan
               </h2>
               <p className="text-sm text-[#4B5E52] dark:text-[#9DB0A2] leading-relaxed">
                 Whether you need assistance with registration, account verification, password access,
-                or general inquiries about Success Allies 2026, reach our support desk directly by
-                email.
+                or general inquiries about Success Allies 2026, chat with SAVA on WhatsApp or reach
+                our support desk directly by email.
               </p>
             </div>
 
-            <a
-              href="mailto:help.successallies2026@gmail.com?subject=Success%20Allies%202026%20Portal%20Support"
-              className="inline-flex items-center justify-center gap-2 px-5 py-3 min-h-[44px] rounded-lg bg-[#0E6B38] text-white text-sm font-semibold hover:bg-[#0B572D] transition-colors shrink-0"
-            >
-              <Mail className="w-4 h-4" />
-              help.successallies2026@gmail.com
-            </a>
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3 shrink-0">
+              <a
+                href={SAVA_WHATSAPP_SUPPORT_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center justify-center gap-2 px-5 py-3 min-h-[44px] rounded-lg bg-[#0E6B38] text-white text-sm font-semibold hover:bg-[#0B572D] transition-colors whitespace-nowrap"
+              >
+                <MessageCircle className="w-4 h-4" />
+                Chat with SAVA on WhatsApp
+              </a>
+              <a
+                href="mailto:help.successallies2026@gmail.com?subject=Success%20Allies%202026%20Portal%20Support"
+                className="inline-flex items-center justify-center gap-2 px-5 py-3 min-h-[44px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-[#FAFAF8] dark:bg-[#132018] text-[#14231B] dark:text-[#EAF2EC] text-sm font-semibold hover:border-[#0E6B38] hover:text-[#0E6B38] dark:hover:text-[#6EE7A0] transition-colors whitespace-nowrap"
+              >
+                <Mail className="w-4 h-4" />
+                help.successallies2026@gmail.com
+              </a>
+            </div>
           </div>
         </section>
       </main>
@@ -387,6 +411,15 @@ export function LandingPage({ onOpenAuth, onOpenPublicPage, onPreloadAuth }: Lan
             >
               Privacy Policy
             </button>
+            <a
+              href={SAVA_WHATSAPP_SUPPORT_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 text-[#0E6B38] dark:text-[#6EE7A0] font-semibold hover:underline"
+            >
+              <MessageCircle className="w-3.5 h-3.5" />
+              SAVA WhatsApp (0185615779)
+            </a>
             <a
               href="mailto:help.successallies2026@gmail.com"
               className="inline-flex items-center gap-1.5 hover:text-[#0E6B38] dark:hover:text-[#6EE7A0]"

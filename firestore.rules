@@ -341,7 +341,8 @@ service cloud.firestore {
           'receiptNumber', 'transactionId', 'memberUid', 'memberName', 'category',
           'amountKes', 'growthSplitKes', 'savingsSplitKes', 'storageAccountLabel',
           'manualEntryNotice', 'issuedByUid', 'issuedByName', 'receiptDate',
-          'status', 'createdAt', 'updatedAt'
+          'status', 'securityVersion', 'verificationHash', 'qrPayload',
+          'createdAt', 'updatedAt'
         ]) &&
         data.receiptNumber is string && data.receiptNumber.size() >= 3 && data.receiptNumber.size() <= 40 &&
         isValidId(data.transactionId) &&
@@ -357,6 +358,9 @@ service cloud.firestore {
         data.issuedByName is string && data.issuedByName.size() >= 2 && data.issuedByName.size() <= 80 &&
         isValidDateString(data.receiptDate, 4, 20) &&
         data.status in ['valid', 'voided'] &&
+        (!('securityVersion' in data) || (data.securityVersion is string && data.securityVersion.size() <= 16)) &&
+        (!('verificationHash' in data) || (data.verificationHash is string && data.verificationHash.size() <= 128)) &&
+        (!('qrPayload' in data) || (data.qrPayload is string && data.qrPayload.size() <= 320)) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -809,6 +813,10 @@ service cloud.firestore {
         data.keys().hasOnly([
           'userId', 'consentGranted', 'cashflowStabilityScore',
           'declaredIncomeBand', 'monthlyObligationsKes', 'notes',
+          'smsCollectionStartDate', 'analysisWindowMonths', 'mpesaMonthlyInflowKes',
+          'fulizaUsageCount6m', 'fulizaRepaidOnTimeRatio', 'hustlerFundRepaymentScore',
+          'bankCashflowConsistencyScore', 'savaCombinedLoanRating', 'recommendedLoanLimitKes',
+          'anniversaryUnlockDate', 'savaReasoningSummary', 'lastSmsSyncAtIso', 'sourceApp',
           'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.userId) &&
@@ -820,6 +828,19 @@ service cloud.firestore {
         (!('declaredIncomeBand' in data) || (data.declaredIncomeBand is string && data.declaredIncomeBand.size() <= 80)) &&
         (!('monthlyObligationsKes' in data) || (data.monthlyObligationsKes is number && data.monthlyObligationsKes >= 0 && data.monthlyObligationsKes <= 10000000)) &&
         (!('notes' in data) || (data.notes is string && data.notes.size() <= 400)) &&
+        (!('smsCollectionStartDate' in data) || (data.smsCollectionStartDate is string && data.smsCollectionStartDate.size() <= 20)) &&
+        (!('analysisWindowMonths' in data) || (data.analysisWindowMonths is number && data.analysisWindowMonths >= 1 && data.analysisWindowMonths <= 24)) &&
+        (!('mpesaMonthlyInflowKes' in data) || (data.mpesaMonthlyInflowKes is number && data.mpesaMonthlyInflowKes >= 0 && data.mpesaMonthlyInflowKes <= 10000000)) &&
+        (!('fulizaUsageCount6m' in data) || (data.fulizaUsageCount6m is number && data.fulizaUsageCount6m >= 0 && data.fulizaUsageCount6m <= 5000)) &&
+        (!('fulizaRepaidOnTimeRatio' in data) || (data.fulizaRepaidOnTimeRatio is number && data.fulizaRepaidOnTimeRatio >= 0 && data.fulizaRepaidOnTimeRatio <= 100)) &&
+        (!('hustlerFundRepaymentScore' in data) || (data.hustlerFundRepaymentScore is number && data.hustlerFundRepaymentScore >= 0 && data.hustlerFundRepaymentScore <= 100)) &&
+        (!('bankCashflowConsistencyScore' in data) || (data.bankCashflowConsistencyScore is number && data.bankCashflowConsistencyScore >= 0 && data.bankCashflowConsistencyScore <= 100)) &&
+        (!('savaCombinedLoanRating' in data) || (data.savaCombinedLoanRating is number && data.savaCombinedLoanRating >= 0 && data.savaCombinedLoanRating <= 100)) &&
+        (!('recommendedLoanLimitKes' in data) || (data.recommendedLoanLimitKes is number && data.recommendedLoanLimitKes >= 0 && data.recommendedLoanLimitKes <= 10000000)) &&
+        (!('anniversaryUnlockDate' in data) || (data.anniversaryUnlockDate is string && data.anniversaryUnlockDate.size() <= 20)) &&
+        (!('savaReasoningSummary' in data) || (data.savaReasoningSummary is string && data.savaReasoningSummary.size() <= 1500)) &&
+        (!('lastSmsSyncAtIso' in data) || (data.lastSmsSyncAtIso is string && data.lastSmsSyncAtIso.size() <= 40)) &&
+        (!('sourceApp' in data) || data.sourceApp in ['ally_member', 'website']) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -1027,10 +1048,10 @@ service cloud.firestore {
           'meeting_reminder_910pm', 'contribution_overdue', 'penalty_overdue',
           'loan_overdue', 'consistency_praise', 'onboarding_interview_link',
           'onboarding_submitted', 'onboarding_approved', 'sava_encouragement',
-          'sava_congratulation', 'manual_broadcast'
+          'sava_congratulation', 'payment_pending_patience', 'manual_broadcast'
         ] &&
         data.message is string && data.message.size() >= 3 && data.message.size() <= 640 &&
-        data.source in ['allies_dispatch', 'sava_web', 'secretary_web', 'treasurer_web', 'chairperson_web'] &&
+        data.source in ['allies_dispatch', 'sava_web', 'secretary_web', 'treasurer_web', 'chairperson_web', 'member_web'] &&
         data.status in ['queued', 'sent', 'delivered', 'failed', 'skipped'] &&
         isValidId(data.triggeredByUid) &&
         data.triggeredByName is string && data.triggeredByName.size() >= 2 && data.triggeredByName.size() <= 80 &&
@@ -2481,15 +2502,33 @@ service cloud.firestore {
 
     // 27. Allies Dispatch & SAVA Automated SMS Queue / Deduplication Logs (Zero Phone Numbers Stored)
     match /smsDispatchLogs/{dispatchId} {
-      allow get: if isValidId(dispatchId) && isOfficer();
+      allow get: if isValidId(dispatchId) && (
+        isOfficer() ||
+        (isApprovedUser() && existing().memberUid == request.auth.uid)
+      );
       allow list: if isOfficer();
 
       allow create: if isVerified() && isValidId(dispatchId) &&
-        isOfficer() &&
         isValidSmsDispatchLog(incoming()) &&
         incoming().triggeredByUid == request.auth.uid &&
         incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
+        incoming().updatedAt == request.time &&
+        (
+          isOfficer() ||
+          (
+            isApprovedUser() &&
+            incoming().category == 'payment_pending_patience' &&
+            incoming().source == 'member_web' &&
+            incoming().status == 'queued' &&
+            incoming().memberUid == request.auth.uid &&
+            incoming().recipientPhone == 'PROTECTED' &&
+            incoming().relatedEntityType == 'payment_request' &&
+            incoming().relatedEntityId is string &&
+            incoming().relatedEntityId.size() >= 3 &&
+            exists(/databases/$(database)/documents/paymentRequests/$(incoming().relatedEntityId)) &&
+            get(/databases/$(database)/documents/paymentRequests/$(incoming().relatedEntityId)).data.memberUid == request.auth.uid
+          )
+        );
 
       allow update: if isVerified() && isValidId(dispatchId) &&
         isOfficer() &&

@@ -16,7 +16,6 @@ import {
   BookOpen,
   Calculator,
   CheckCircle2,
-  ClipboardCheck,
   Clock,
   Copy,
   CreditCard,
@@ -65,15 +64,18 @@ import {
   isWithinExternalAppLaunchWindow,
   markExternalAppLaunchWindow,
   markNotificationRead,
+  queuePendingPaymentPatienceSms,
   submitSelfAttendanceCheckIn,
   verifyAndPostPaymentRequest,
   verifyAndPostTreasurerSubmissionDirect,
 } from '../lib/portalService';
 import { isConnectMeetingKeepAliveActive } from '../lib/connectHelpers';
+import { isScheduledMeetingMonday } from '../lib/fortnightly2027Calendar';
 import {
   buildRequestAutoCloseSignature,
   buildSubmissionAutoReconcileSignature,
   evaluateAutoReconcilableSubmission,
+  shouldShowPaymentPatienceNotice,
 } from '../lib/integrationMatching';
 import { OFFICIAL_WHATSAPP_GROUP_URL, resolveOfficialTreasurerPhone } from '../lib/savaDirectory';
 import {
@@ -128,9 +130,6 @@ const TreasurerWorkspace = lazyWithRetry(() =>
 const ChairpersonWorkspace = lazyWithRetry(() =>
   import('./ChairpersonWorkspace').then((m) => ({ default: m.ChairpersonWorkspace }))
 );
-const SetupChecklistView = lazyWithRetry(() =>
-  import('./SetupChecklistView').then((m) => ({ default: m.SetupChecklistView }))
-);
 const AnnouncementsAndCalendarView = lazyWithRetry(() =>
   import('./SharedViews').then((m) => ({ default: m.AnnouncementsAndCalendarView }))
 );
@@ -164,7 +163,6 @@ type PortalNavKey =
   | 'directory'
   | 'loan_calc'
   | 'profile'
-  | 'checklist'
   | 'sava';
 
 interface AuthenticatedPortalProps {
@@ -214,16 +212,33 @@ export function AuthenticatedPortal({
   onClearPendingConnectMeetingId,
   isOnline = true,
 }: AuthenticatedPortalProps) {
+  const [verifyReceiptQuery] = useState<string>(() => {
+    if (typeof window === 'undefined') return '';
+    try {
+      const search = window.location.search || '';
+      if (!search.includes('verifyReceipt=')) return '';
+      return window.location.href;
+    } catch {
+      return '';
+    }
+  });
   const [userAccount, setUserAccount] = useState<UserAccount>(initialUserAccount);
-  const [activeNav, setActiveNav] = useState<PortalNavKey>(() =>
-    pendingConnectMeetingId ? 'connect' : getDefaultNavForRole(initialUserAccount.role)
-  );
+  const [activeNav, setActiveNav] = useState<PortalNavKey>(() => {
+    if (pendingConnectMeetingId) return 'connect';
+    if (verifyReceiptQuery) {
+      if (['treasurer', 'assistant_treasurer', 'admin'].includes(initialUserAccount.role)) {
+        return 'treasurer';
+      }
+      return 'member';
+    }
+    return getDefaultNavForRole(initialUserAccount.role);
+  });
   const [connectMeetingDeepLink, setConnectMeetingDeepLink] = useState<string | null>(
     pendingConnectMeetingId
   );
   const [memberSubTab, setMemberSubTab] = useState<
     'overview' | 'statement' | 'receipts' | 'loans' | 'minutes'
-  >('overview');
+  >(() => (verifyReceiptQuery ? 'receipts' : 'overview'));
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [nairobiNowMs, setNairobiNowMs] = useState<number>(() => Date.now());
   const [alertsEnabled, setAlertsEnabled] = useState<boolean>(() => {
@@ -299,6 +314,7 @@ export function AuthenticatedPortal({
   const meetBroadcastKeyRef = useRef<string>('');
   const meetBellBroadcastKeyRef = useRef<string>('');
   const weeklyScheduleKeyRef = useRef<string>('');
+  const patienceSmsAttemptedRef = useRef<Set<string>>(new Set());
   const [meetBellMuted, setMeetBellMuted] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
     try {
@@ -1184,8 +1200,43 @@ export function AuthenticatedPortal({
     return count;
   }, [attendanceRecords, meetingResponses]);
 
+  const isActiveMeetingMonday = useMemo(
+    () => isScheduledMeetingMonday(clockState.mondayIso, meetings),
+    [clockState.mondayIso, meetings]
+  );
+
+  // Auto-queue a friendly patience SMS in Allies Dispatch if a member's payment sits unverified >= 40s (e.g. Treasurer offline)
   useEffect(() => {
-    if (!clockState.isReminderActive || myCurrentAttendance) return;
+    if (userAccount.status !== 'approved' || !isOnline || paymentRequests.length === 0) return;
+    const isFinanceOfficer = ['treasurer', 'assistant_treasurer', 'admin'].includes(userAccount.role);
+
+    for (const req of paymentRequests) {
+      if (!req.id) continue;
+      if (req.status !== 'initiated' && req.status !== 'awaiting_verification') continue;
+      if (!isFinanceOfficer && req.memberUid !== userAccount.uid) continue;
+      if (patienceSmsAttemptedRef.current.has(req.id)) continue;
+
+      const createdMs = req.createdAt?.toMillis?.() ?? null;
+      const submittedMs = req.submittedAt?.toMillis?.() ?? null;
+      const elapsedReady = shouldShowPaymentPatienceNotice({
+        status: req.status,
+        startedAtMs: createdMs,
+        submittedAtMs: submittedMs,
+        createdAtMs: createdMs,
+        nowMs: nairobiNowMs,
+      });
+      if (!elapsedReady) continue;
+
+      patienceSmsAttemptedRef.current.add(req.id);
+      void queuePendingPaymentPatienceSms({
+        request: req,
+        actor: userAccount,
+      });
+    }
+  }, [isOnline, nairobiNowMs, paymentRequests, userAccount]);
+
+  useEffect(() => {
+    if (!isActiveMeetingMonday || !clockState.isReminderActive || myCurrentAttendance) return;
     if (!alertsEnabled || typeof Notification === 'undefined' || Notification.permission !== 'granted') {
       return;
     }
@@ -1201,10 +1252,10 @@ export function AuthenticatedPortal({
     } catch {
       // Ignore browser notification errors in restricted contexts
     }
-  }, [alertsEnabled, clockState.isReminderActive, clockState.mondayIso, myCurrentAttendance]);
+  }, [alertsEnabled, clockState.isReminderActive, clockState.mondayIso, isActiveMeetingMonday, myCurrentAttendance]);
 
   useEffect(() => {
-    if (!attendanceLoaded) return;
+    if (!attendanceLoaded || !isActiveMeetingMonday) return;
     const weekDate = clockState.mondayIso;
     if (weekDate < AUTO_CUTOFF_ACTIVE_FROM_MONDAY) return;
     const pastCutoffWindow = !clockState.isMonday || clockState.phase === 'past_cutoff';
@@ -1278,6 +1329,7 @@ export function AuthenticatedPortal({
     directory,
     directoryLoaded,
     effectiveGroupConfig.absencePenaltyKes,
+    isActiveMeetingMonday,
     meetingResponses,
     myCurrentAttendance,
     userAccount,
@@ -1691,13 +1743,13 @@ export function AuthenticatedPortal({
     userAccount,
   ]);
 
-  // Automatic Weekly Monday Meeting Scheduler:
-  // Ensures upcoming Monday's meeting document exists in Firestore with the standing Google Meet link.
+  // Automatic Scheduled Meeting Ensuring:
+  // Ensures upcoming active meeting Monday exists in Firestore with the standing Google Meet link (respects 2027 fortnightly calendar).
   useEffect(() => {
     const canSchedule =
       userAccount.status === 'approved' &&
       ['secretary', 'chairperson', 'admin'].includes(userAccount.role);
-    if (!canSchedule || !meetingsLoaded || !directoryLoaded) return;
+    if (!canSchedule || !meetingsLoaded || !directoryLoaded || !isActiveMeetingMonday) return;
     const standingLink = normalizeGoogleMeetUrl(effectiveGroupConfig.mondayMeetLink);
     if (!standingLink) return;
 
@@ -1724,6 +1776,7 @@ export function AuthenticatedPortal({
     directory,
     directoryLoaded,
     effectiveGroupConfig.mondayMeetLink,
+    isActiveMeetingMonday,
     meetings,
     meetingsLoaded,
     userAccount,
@@ -1733,6 +1786,7 @@ export function AuthenticatedPortal({
   useEffect(() => {
     if (
       userAccount.status !== 'approved' ||
+      !isActiveMeetingMonday ||
       !clockState.isNinePmMeetWindow ||
       !activeMondayMeetLink
     ) {
@@ -1840,6 +1894,7 @@ export function AuthenticatedPortal({
     clockState.mondayIso,
     directory,
     directoryLoaded,
+    isActiveMeetingMonday,
     meetBellMuted,
     notifications,
     userAccount,
@@ -1849,6 +1904,7 @@ export function AuthenticatedPortal({
   useEffect(() => {
     if (
       userAccount.status !== 'approved' ||
+      !isActiveMeetingMonday ||
       !clockState.isNineTenMeetStartWindow ||
       clockState.secondsOfDay > 21 * 3600 + 20 * 60 ||
       !activeMondayMeetLink
@@ -1927,6 +1983,7 @@ export function AuthenticatedPortal({
     clockState.secondsOfDay,
     directory,
     directoryLoaded,
+    isActiveMeetingMonday,
     meetBellMuted,
     notifications,
     userAccount,
@@ -1937,7 +1994,7 @@ export function AuthenticatedPortal({
   const canSecretary = ['secretary', 'admin'].includes(role);
   const canTreasurer = ['treasurer', 'assistant_treasurer', 'admin'].includes(role);
   const canChairperson = ['chairperson', 'admin'].includes(role);
-  const canViewChecklist = canSecretary || canTreasurer || canChairperson;
+  const isAnyOfficer = canSecretary || canTreasurer || canChairperson;
 
   const myAcknowledgedNoticeIds = useMemo(() => {
     const set = new Set<string>();
@@ -1954,7 +2011,7 @@ export function AuthenticatedPortal({
       const id = a.id || '';
       if (a.status === 'archived') return false;
       if (id && myAcknowledgedNoticeIds.has(id)) return false;
-      if (canViewChecklist) return true;
+      if (isAnyOfficer) return true;
       if (a.recipientUids && a.recipientUids.length > 0) {
         return a.recipientUids.includes(userAccount.uid);
       }
@@ -1962,11 +2019,11 @@ export function AuthenticatedPortal({
       if (a.intendedAudience === 'members_only') return userAccount.role === 'member';
       return true;
     });
-  }, [announcements, canViewChecklist, myAcknowledgedNoticeIds, userAccount.role, userAccount.uid]);
+  }, [announcements, isAnyOfficer, myAcknowledgedNoticeIds, userAccount.role, userAccount.uid]);
 
   // Officer client idempotent archival when all snapshotted recipients have acknowledged
   useEffect(() => {
-    if (!canViewChecklist || !isOnline || announcements.length === 0) return;
+    if (!isAnyOfficer || !isOnline || announcements.length === 0) return;
     const unattemptedReady = announcements.filter(
       (a) => a.id && a.status !== 'archived' && !archiveAttemptedRef.current.has(a.id)
     );
@@ -1986,7 +2043,7 @@ export function AuthenticatedPortal({
       receipts: noticeReceipts,
       actor: userAccount,
     });
-  }, [announcements, canViewChecklist, isOnline, noticeReceipts, userAccount]);
+  }, [announcements, isAnyOfficer, isOnline, noticeReceipts, userAccount]);
 
   useEffect(() => {
     if (pendingConnectMeetingId) {
@@ -2015,7 +2072,6 @@ export function AuthenticatedPortal({
     { key: 'directory', label: 'Member Directory', icon: Users, visible: true },
     { key: 'loan_calc', label: 'Loan Calculator', icon: Calculator, visible: true },
     { key: 'profile', label: 'Profile & Security', icon: UserCheck, visible: true },
-    { key: 'checklist', label: 'Setup & Test Checklist', icon: ClipboardCheck, visible: canViewChecklist },
   ];
 
   const handleSavaNavigate = useCallback((target: SavaNavigationTarget) => {
@@ -2140,14 +2196,6 @@ export function AuthenticatedPortal({
   );
 
   const visibleNav = navItems.filter((n) => n.visible);
-
-  if (activeNav === 'checklist' && canViewChecklist) {
-    return (
-      <Suspense fallback={<WorkspaceLoadingFallback />}>
-        <SetupChecklistView onBack={() => setActiveNav('member')} />
-      </Suspense>
-    );
-  }
 
   const mobilePrimaryNav = visibleNav.slice(0, 5);
 
@@ -2420,7 +2468,8 @@ export function AuthenticatedPortal({
         )}
 
         <main className="flex-1 p-4 sm:p-6 pb-24 lg:pb-6 max-w-6xl w-full mx-auto space-y-5">
-          {clockState.isNinePmMeetWindow &&
+          {isActiveMeetingMonday &&
+            clockState.isNinePmMeetWindow &&
             !activeMondayMeetLink &&
             ['chairperson', 'secretary', 'admin'].includes(userAccount.role) && (
               <div
@@ -2453,7 +2502,7 @@ export function AuthenticatedPortal({
               </div>
             )}
 
-          {clockState.isNinePmMeetWindow && activeMondayMeetLink && (
+          {isActiveMeetingMonday && clockState.isNinePmMeetWindow && activeMondayMeetLink && (
             <div
               role="status"
               className="rounded-xl border border-[#0E6B38] dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/50 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
@@ -2576,7 +2625,8 @@ export function AuthenticatedPortal({
             </div>
           )}
 
-          {clockState.isMonday &&
+          {isActiveMeetingMonday &&
+            clockState.isMonday &&
             !myCurrentAttendance &&
             bannerDismissedWeek !== clockState.mondayIso && (
               <div
@@ -2866,6 +2916,7 @@ export function AuthenticatedPortal({
                 focusSubTab={treasFocusSubTab}
                 pendingSharedMpesaText={pendingSharedMpesaText}
                 onClearSharedMpesaText={onClearSharedMpesaText}
+                initialVerifyReceiptQuery={verifyReceiptQuery}
                 isOnline={isOnline}
               />
             )}

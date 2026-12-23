@@ -8,6 +8,49 @@ import type {
   MinutesRecord,
 } from '../types/portal';
 import { formatKes } from './accounting';
+import {
+  buildReceiptQrPayload,
+  generateReceiptQrDataUrl,
+  getReceiptVerificationSeal,
+} from './receiptSecurity';
+
+async function loadTranslucentLogoDataUrl(alpha: number = 0.09): Promise<string | null> {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return null;
+  return new Promise((resolve) => {
+    try {
+      const img = new Image();
+      img.crossOrigin = 'anonymous';
+      const timer = window.setTimeout(() => resolve(null), 2500);
+      img.onload = () => {
+        window.clearTimeout(timer);
+        try {
+          const size = 320;
+          const canvas = document.createElement('canvas');
+          canvas.width = size;
+          canvas.height = size;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            resolve(null);
+            return;
+          }
+          ctx.clearRect(0, 0, size, size);
+          ctx.globalAlpha = Math.max(0.04, Math.min(0.25, alpha));
+          ctx.drawImage(img, 0, 0, size, size);
+          resolve(canvas.toDataURL('image/png'));
+        } catch {
+          resolve(null);
+        }
+      };
+      img.onerror = () => {
+        window.clearTimeout(timer);
+        resolve(null);
+      };
+      img.src = '/success-allies-logo.jpg';
+    } catch {
+      resolve(null);
+    }
+  });
+}
 
 function addBrandHeader(doc: JsPdfType, title: string, subtitle: string): number {
   doc.setFillColor(14, 107, 56);
@@ -85,15 +128,41 @@ export async function exportMinutesPdf(minute: MinutesRecord): Promise<void> {
 
 export async function exportReceiptPdf(receipt: DigitalReceipt): Promise<void> {
   const { jsPDF } = await import('jspdf');
-  const doc = new jsPDF({ unit: 'mm', format: 'a5' });
+  const doc = new jsPDF({ unit: 'mm', format: 'a5' }); // 148 x 210 mm
+  const { shortSeal } = getReceiptVerificationSeal(receipt);
+  const qrPayload = receipt.qrPayload || buildReceiptQrPayload(receipt);
+
+  const [watermarkUrl, qrDataUrl] = await Promise.all([
+    loadTranslucentLogoDataUrl(0.09),
+    generateReceiptQrDataUrl(qrPayload).catch(() => null),
+  ]);
+
   let y = addBrandHeader(
     doc,
-    'OFFICIAL DIGITAL RECEIPT',
+    'OFFICIAL TAMPER-EVIDENT DIGITAL RECEIPT',
     `Receipt No: ${receipt.receiptNumber}  |  Date: ${receipt.receiptDate}  |  Status: ${receipt.status.toUpperCase()}`
   );
 
-  doc.setDrawColor(220, 229, 220);
-  doc.rect(14, y, 120, 74);
+  // Security double-frame around receipt body
+  doc.setDrawColor(14, 107, 56);
+  doc.setLineWidth(0.5);
+  doc.rect(12, y - 2, 124, 144);
+  doc.setDrawColor(200, 138, 20);
+  doc.setLineWidth(0.25);
+  doc.rect(13.5, y - 0.5, 121, 141);
+
+  // Centered translucent Success Allies watermark behind text
+  if (watermarkUrl) {
+    doc.addImage(watermarkUrl, 'PNG', 44, y + 18, 60, 60);
+  }
+
+  // Void watermark banner if voided
+  if (receipt.status === 'voided') {
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(18);
+    doc.setTextColor(185, 28, 28);
+    doc.text('VOIDED / REVERSED', 74, y + 48, { align: 'center' });
+  }
 
   const rows: Array<[string, string]> = [
     ['Member Name', receipt.memberName],
@@ -104,30 +173,55 @@ export async function exportReceiptPdf(receipt: DigitalReceipt): Promise<void> {
     ['Storage Reference', receipt.storageAccountLabel || 'M-Shwari (Manual Record)'],
     ['Issued By (Treasurer)', receipt.issuedByName],
     ['Transaction Ref', receipt.transactionId],
+    ['Security Seal (SA-V2)', shortSeal],
   ];
 
   let ry = y + 8;
   for (const [label, val] of rows) {
     doc.setFont('helvetica', 'bold');
-    doc.setFontSize(8.5);
+    doc.setFontSize(8.3);
     doc.setTextColor(75, 94, 82);
-    doc.text(label, 18, ry);
-    doc.setFont('helvetica', 'normal');
+    doc.text(label, 17, ry);
+    doc.setFont('helvetica', label === 'Security Seal (SA-V2)' ? 'bold' : 'normal');
     doc.setTextColor(20, 35, 27);
-    doc.text(String(val).slice(0, 48), 64, ry);
+    doc.text(String(val).slice(0, 44), 63, ry);
     ry += 8;
   }
 
-  y += 82;
+  // Anti-forgery QR verification zone at bottom of receipt card
+  const qrBoxY = y + 84;
+  doc.setDrawColor(220, 229, 220);
+  doc.line(16, qrBoxY - 3, 132, qrBoxY - 3);
+
+  if (qrDataUrl) {
+    doc.setDrawColor(14, 107, 56);
+    doc.rect(101, qrBoxY, 30, 30);
+    doc.addImage(qrDataUrl, 'PNG', 102, qrBoxY + 1, 28, 28);
+  }
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(7.8);
+  doc.setTextColor(14, 107, 56);
+  doc.text('ANTI-FORGERY VERIFICATION CHECK', 17, qrBoxY + 4);
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(7.4);
+  doc.setTextColor(65, 82, 72);
+  const verifyInstructions = doc.splitTextToSize(
+    `Scan this unique QR code or enter Receipt ${receipt.receiptNumber} inside the Treasurer Verification Desk at success-allies-2026-za.web.app. Any altered amount, date, or forged seal fails verification immediately.`,
+    80
+  );
+  doc.text(verifyInstructions, 17, qrBoxY + 9);
+
   doc.setFont('helvetica', 'italic');
-  doc.setFontSize(8);
+  doc.setFontSize(7.2);
   doc.setTextColor(95, 108, 100);
   const notice = doc.splitTextToSize(
     receipt.manualEntryNotice ||
-      'Manually recorded by Success Allies Treasurer. Verify against official group ledger.',
-    120
+      'Official Success Allies digital ledger receipt. Verify online against immutable Firestore records.',
+    114
   );
-  doc.text(notice, 14, y);
+  doc.text(notice, 17, qrBoxY + 38);
 
   doc.save(`Success-Allies-Receipt-${receipt.receiptNumber}.pdf`);
 }
@@ -465,7 +559,7 @@ const USER_MANUAL_BLOCKS: ManualBlock[] = [
   {
     type: 'bullet',
     roles: ['treasurer', 'secretary', 'chairperson', 'admin'],
-    text: 'Officers additionally see their dedicated desk: Treasurer Finance (Treasurer), Secretary Desk (Secretary), Chairperson Oversight (Chairperson), plus Setup & Test Checklist. SAVA Knowledge Base Management is restricted exclusively to the Web Admin.',
+    text: 'Officers additionally see their dedicated desk: Treasurer Finance (Treasurer), Secretary Desk (Secretary), and Chairperson Oversight (Chairperson). SAVA Knowledge Base Management is restricted exclusively to the Web Admin.',
   },
   {
     type: 'bullet',

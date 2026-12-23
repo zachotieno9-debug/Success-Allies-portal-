@@ -29,7 +29,12 @@ import type {
 } from '../types/portal';
 import { auth, sendPortalPasswordResetEmail } from '../lib/firebase';
 import { buildMondayReminderIcs, getGoogleCalendarReminderUrl } from '../lib/attendanceSchedule';
-import { formatKes } from '../lib/accounting';
+import {
+  APPROVED_2027_MEETINGS,
+  build2027FortnightlyMeetingsIcs,
+  getNextApproved2027Meeting,
+} from '../lib/fortnightly2027Calendar';
+import { formatKes, getTodayNairobiIso } from '../lib/accounting';
 import {
   acknowledgeNoticeRead,
   archiveNoticeManually,
@@ -75,6 +80,12 @@ export function AnnouncementsAndCalendarView({
   const [noticeSubTab, setNoticeSubTab] = useState<'active' | 'history'>('active');
   const [ackBusyId, setAckBusyId] = useState('');
   const [archiveBusyId, setArchiveBusyId] = useState('');
+  const [showAll2027Schedule, setShowAll2027Schedule] = useState(false);
+
+  const next2027Slot = useMemo(
+    () => getNextApproved2027Meeting(getTodayNairobiIso()),
+    []
+  );
 
   const receiptsByNotice = useMemo(() => {
     const map = new Map<string, NoticeReceiptRecord[]>();
@@ -564,6 +575,84 @@ export function AnnouncementsAndCalendarView({
               Google Calendar
             </a>
           </div>
+        </div>
+
+        {/* 2027 Approved Fortnightly Calendar Card */}
+        <div className="rounded-lg border border-[#0E6B38]/30 dark:border-[#6EE7A0]/30 bg-emerald-50/50 dark:bg-emerald-950/20 p-3.5 space-y-2.5 text-xs">
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <div className="font-semibold text-[#0E6B38] dark:text-[#6EE7A0]">
+                Approved 2027 Fortnightly Calendar (27 Meetings)
+              </div>
+              <p className="text-[11px] text-[#4B5E52] dark:text-[#9DB0A2] mt-0.5">
+                Every 14 days from <strong>2027-01-04</strong> to <strong>2027-12-20</strong> plus <strong>2027-12-27</strong> Annual Year-End Review. 7:00 AM EAT agenda prep · 9:00 PM EAT meeting start.
+              </p>
+            </div>
+          </div>
+          {next2027Slot && (
+            <div className="p-2.5 rounded-lg bg-white dark:bg-[#18271D] border border-[#DCE5DC] dark:border-[#2A3D30] text-[11px]">
+              <span className="font-semibold text-[#14231B] dark:text-[#EAF2EC]">
+                Next 2027 Slot:
+              </span>{' '}
+              <span className="font-mono-num text-[#0E6B38] dark:text-[#6EE7A0] font-bold">
+                {next2027Slot.date}
+              </span>{' '}
+              — {next2027Slot.title} ({next2027Slot.startEatTime})
+            </div>
+          )}
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                const origin =
+                  typeof window !== 'undefined'
+                    ? window.location.origin
+                    : 'https://success-allies-2026-za.web.app';
+                const ics = build2027FortnightlyMeetingsIcs({
+                  portalUrl: origin,
+                  defaultMeetLink: groupConfig.mondayMeetLink,
+                });
+                const blob = new Blob([ics], { type: 'text/calendar;charset=utf-8' });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = 'success-allies-2027-fortnightly-meetings.ics';
+                a.click();
+                URL.revokeObjectURL(url);
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[34px] rounded-lg bg-[#0E6B38] hover:bg-[#0B572D] text-white text-[11px] font-semibold cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" />
+              2027 Fortnightly Calendar (.ics)
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowAll2027Schedule((prev) => !prev)}
+              className="inline-flex items-center gap-1 px-3 py-1.5 min-h-[34px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#18271D] text-[11px] font-semibold text-[#14231B] dark:text-[#EAF2EC] cursor-pointer"
+            >
+              {showAll2027Schedule ? 'Hide 27 Dates' : 'View All 27 Dates'}
+            </button>
+          </div>
+          {showAll2027Schedule && (
+            <div className="max-h-56 overflow-y-auto divide-y divide-[#DCE5DC] dark:divide-[#2A3D30] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#18271D] px-2.5">
+              {APPROVED_2027_MEETINGS.map((slot) => (
+                <div
+                  key={slot.meetingNumber}
+                  className="py-1.5 flex items-center justify-between gap-2 text-[11px]"
+                >
+                  <div>
+                    <span className="font-mono-num font-bold text-[#0E6B38] dark:text-[#6EE7A0]">
+                      {slot.date}
+                    </span>{' '}
+                    <span className="text-[#14231B] dark:text-[#EAF2EC]">{slot.title}</span>
+                  </div>
+                  <span className="text-[#4B5E52] dark:text-[#9DB0A2] shrink-0">
+                    {slot.isYearEndSpecial ? 'Year-End' : `#${slot.sequenceNumber}`}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
         {meetings.length === 0 ? (
           <p className="text-xs text-[#4B5E52] dark:text-[#9DB0A2] py-6">

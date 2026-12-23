@@ -15,11 +15,14 @@ import {
   ExternalLink,
   FileText,
   Landmark,
+  Lock,
   Receipt,
   RefreshCw,
   Search,
   Share2,
+  ShieldCheck,
   Smartphone,
+  Sparkles,
   Users,
   Video,
   Wallet,
@@ -33,6 +36,7 @@ import type {
   DirectoryMember,
   GroupConfig,
   LedgerTransaction,
+  LoanAssessmentRecord,
   LoanClearanceCertificateRecord,
   LoanRecord,
   MeetingRecord,
@@ -70,6 +74,7 @@ import {
   normalizeGoogleMeetUrl,
   type NairobiClockState,
 } from '../lib/attendanceSchedule';
+import { auth } from '../lib/firebase';
 import {
   ALLY_MEMBER_APK_URL,
   applyForLoan,
@@ -78,15 +83,22 @@ import {
   cancelPaymentRequest,
   createPaymentRequest,
   generatePaymentRequestId,
+  getOwnPrivateLoanAssessment,
   isAllyMemberApkConfigured,
   launchAllyMemberApp,
   LOAN_REJECTED_MESSAGE,
   markExternalAppLaunchWindow,
   resubmitClarifiedLoan,
+  saveOwnPrivateLoanAssessment,
   submitMeetingResponse,
   submitPaymentMpesaCode,
   submitSelfAttendanceCheckIn,
 } from '../lib/portalService';
+import {
+  computeSavaSixMonthSmsLoanRating,
+  GROUP_ONE_YEAR_ANNIVERSARY_ISO,
+  SMS_COLLECTION_START_ISO,
+} from '../lib/loanScoringEngine';
 import {
   findReusableOpenPaymentRequest,
   PAYMENT_PATIENCE_NOTICE_MESSAGE,
@@ -113,6 +125,7 @@ import {
   type CompanionAppStatus,
 } from '../lib/companionApps';
 import { PWAInstallButton } from './PWAControls';
+import { ReceiptPreviewCard } from './ReceiptPreviewCard';
 
 interface MemberWorkspaceProps {
   currentUser: UserAccount;
@@ -270,6 +283,53 @@ export function MemberWorkspace({
   );
   const [checkingAllyUpdate, setCheckingAllyUpdate] = useState(false);
   const [allyUpdateNote, setAllyUpdateNote] = useState('');
+
+  // Private Financial SMS Vault (strictly owner-only: M-Pesa, Fuliza, Hustler Fund, Bank metrics)
+  const [privateAssessment, setPrivateAssessment] = useState<LoanAssessmentRecord | null>(null);
+  const [smsConsent, setSmsConsent] = useState(false);
+  const [smsMpesaInflow, setSmsMpesaInflow] = useState('0');
+  const [smsMonthlyObligations, setSmsMonthlyObligations] = useState('0');
+  const [smsFulizaCount, setSmsFulizaCount] = useState('0');
+  const [smsFulizaRepaidRatio, setSmsFulizaRepaidRatio] = useState('100');
+  const [smsHustlerScore, setSmsHustlerScore] = useState('70');
+  const [smsBankConsistency, setSmsBankConsistency] = useState('65');
+  const [smsVaultBusy, setSmsVaultBusy] = useState(false);
+  const [smsVaultMsg, setSmsVaultMsg] = useState('');
+  const [smsVaultErr, setSmsVaultErr] = useState('');
+  const [savaAiAnalysis, setSavaAiAnalysis] = useState('');
+
+  useEffect(() => {
+    let active = true;
+    void getOwnPrivateLoanAssessment(currentUser.uid).then((docRecord) => {
+      if (!active || !docRecord) return;
+      setPrivateAssessment(docRecord);
+      setSmsConsent(Boolean(docRecord.consentGranted));
+      if (docRecord.mpesaMonthlyInflowKes !== undefined) {
+        setSmsMpesaInflow(String(docRecord.mpesaMonthlyInflowKes));
+      }
+      if (docRecord.monthlyObligationsKes !== undefined) {
+        setSmsMonthlyObligations(String(docRecord.monthlyObligationsKes));
+      }
+      if (docRecord.fulizaUsageCount6m !== undefined) {
+        setSmsFulizaCount(String(docRecord.fulizaUsageCount6m));
+      }
+      if (docRecord.fulizaRepaidOnTimeRatio !== undefined) {
+        setSmsFulizaRepaidRatio(String(docRecord.fulizaRepaidOnTimeRatio));
+      }
+      if (docRecord.hustlerFundRepaymentScore !== undefined) {
+        setSmsHustlerScore(String(docRecord.hustlerFundRepaymentScore));
+      }
+      if (docRecord.bankCashflowConsistencyScore !== undefined) {
+        setSmsBankConsistency(String(docRecord.bankCashflowConsistencyScore));
+      }
+      if (docRecord.savaReasoningSummary) {
+        setSavaAiAnalysis(docRecord.savaReasoningSummary);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [currentUser.uid]);
 
   useEffect(() => {
     let cancelled = false;
@@ -2658,13 +2718,15 @@ export function MemberWorkspace({
 
       {activeSubTab === 'receipts' && (
         <div className="bg-white dark:bg-[#18271D] border border-[#DCE5DC] dark:border-[#2A3D30] rounded-xl p-5 space-y-4">
-          <div>
-            <h2 className="font-display text-base font-bold text-[#14231B] dark:text-[#EAF2EC]">
-              My Digital Receipts
-            </h2>
-            <p className="text-xs text-[#4B5E52] dark:text-[#9DB0A2]">
-              Official numbered receipts issued for your contributions and repayments.
-            </p>
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div>
+              <h2 className="font-display text-base font-bold text-[#14231B] dark:text-[#EAF2EC]">
+                My Tamper-Evident Digital Receipts
+              </h2>
+              <p className="text-xs text-[#4B5E52] dark:text-[#9DB0A2]">
+                Each official receipt features a unique verification QR code, SHA-256 tamper-evident seal, and translucent Success Allies security watermark.
+              </p>
+            </div>
           </div>
           {myReceipts.length === 0 ? (
             <div className="text-xs text-[#4B5E52] dark:text-[#9DB0A2] py-8 text-center border border-dashed border-[#DCE5DC] dark:border-[#2A3D30] rounded-lg">
@@ -2672,83 +2734,13 @@ export function MemberWorkspace({
             </div>
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              {myReceipts.map((rcp) => {
-                const waReceiptText = [
-                  `*SUCCESS ALLIES RECEIPT*`,
-                  `Receipt: ${rcp.receiptNumber} (${rcp.status})`,
-                  `Member: ${rcp.memberName}`,
-                  `Date: ${rcp.receiptDate} · ${rcp.category}`,
-                  `Amount: ${formatKes(rcp.amountKes)}`,
-                  rcp.savingsSplitKes > 0
-                    ? `Savings (${groupConfig.savingsPercentage}%): ${formatKes(rcp.savingsSplitKes)} · Growth (${groupConfig.growthPercentage}%): ${formatKes(rcp.growthSplitKes)}`
-                    : '',
-                  rcp.manualEntryNotice,
-                ]
-                  .filter(Boolean)
-                  .join('\n');
-
-                return (
-                  <div
-                    key={rcp.id}
-                    className="border border-[#DCE5DC] dark:border-[#2A3D30] rounded-xl p-4 space-y-2.5 bg-[#FAFAF8] dark:bg-[#132018]"
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-mono-num font-bold text-sm text-[#0E6B38] dark:text-[#6EE7A0]">
-                        {rcp.receiptNumber}
-                      </span>
-                      <span className="text-xs text-[#4B5E52] dark:text-[#9DB0A2]">
-                        {rcp.receiptDate} · {rcp.status}
-                      </span>
-                    </div>
-                    <div className="text-xs text-[#4B5E52] dark:text-[#9DB0A2] space-y-1">
-                      <div className="flex justify-between">
-                        <span>Category</span>
-                        <span className="font-medium text-[#14231B] dark:text-[#EAF2EC]">
-                          {rcp.category}
-                        </span>
-                      </div>
-                      <div className="flex justify-between">
-                        <span>Total Paid</span>
-                        <span className="font-mono-num font-semibold text-[#14231B] dark:text-[#EAF2EC]">
-                          {formatKes(rcp.amountKes)}
-                        </span>
-                      </div>
-                      {rcp.savingsSplitKes > 0 && (
-                        <div className="flex justify-between">
-                          <span>
-                            Savings ({groupConfig.savingsPercentage}%) / Growth ({groupConfig.growthPercentage}%)
-                          </span>
-                          <span className="font-mono-num">
-                            {formatKes(rcp.savingsSplitKes)} / {formatKes(rcp.growthSplitKes)}
-                          </span>
-                        </div>
-                      )}
-                      <div className="text-[11px] text-[#4B5E52] dark:text-[#9DB0A2] pt-1">
-                        {rcp.manualEntryNotice}
-                      </div>
-                    </div>
-                    <div className="flex gap-2">
-                      <button
-                        type="button"
-                        onClick={() => exportReceiptPdf(rcp)}
-                        className="flex-1 py-2 min-h-[40px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#121F17] text-xs font-semibold text-[#14231B] dark:text-[#EAF2EC] hover:bg-[#F3F6F3] dark:hover:bg-[#1E3125] inline-flex items-center justify-center gap-1.5 cursor-pointer"
-                      >
-                        <Download className="w-3.5 h-3.5" />
-                        Receipt PDF
-                      </button>
-                      <a
-                        href={getWhatsAppShareUrl(waReceiptText)}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="px-3.5 py-2 min-h-[40px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#121F17] text-xs font-semibold text-[#A56D0A] dark:text-[#FBBF24] hover:bg-[#F3F6F3] dark:hover:bg-[#1E3125] inline-flex items-center justify-center gap-1.5"
-                      >
-                        <Share2 className="w-3.5 h-3.5" />
-                        WhatsApp
-                      </a>
-                    </div>
-                  </div>
-                );
-              })}
+              {myReceipts.map((rcp) => (
+                <ReceiptPreviewCard
+                  key={rcp.id || rcp.receiptNumber}
+                  receipt={rcp}
+                  groupConfig={groupConfig}
+                />
+              ))}
             </div>
           )}
         </div>
@@ -2886,6 +2878,294 @@ export function MemberWorkspace({
               </p>
             </div>
           </div>
+
+          {/* Private Financial SMS Behavior Vault (Strictly Member-Only · Starts 4 Jan 2027) */}
+          {(() => {
+            const smsRating = computeSavaSixMonthSmsLoanRating({
+              baseAssessment: loanAssessment,
+              smsAssessment: privateAssessment,
+              signalsOverride: {
+                consentGranted: smsConsent,
+                mpesaMonthlyInflowKes: Number(smsMpesaInflow) || 0,
+                monthlyObligationsKes: Number(smsMonthlyObligations) || 0,
+                fulizaUsageCount6m: Number(smsFulizaCount) || 0,
+                fulizaRepaidOnTimeRatio: Number(smsFulizaRepaidRatio) || 100,
+                hustlerFundRepaymentScore: Number(smsHustlerScore) || 70,
+                bankCashflowConsistencyScore: Number(smsBankConsistency) || 65,
+              },
+              asOfDateIso: clockState.isoDate,
+            });
+
+            const handleSaveAndAskSava = async () => {
+              setSmsVaultErr('');
+              setSmsVaultMsg('');
+              setSmsVaultBusy(true);
+              try {
+                let reasoningText = smsRating.reasoningSummary;
+                const apiBase = (
+                  typeof import.meta !== 'undefined' &&
+                  typeof import.meta.env?.VITE_CONNECT_API_BASE === 'string'
+                    ? import.meta.env.VITE_CONNECT_API_BASE
+                    : ''
+                ).replace(/\/+$/, '');
+                try {
+                  const idToken = await auth.currentUser?.getIdToken();
+                  if (idToken) {
+                    const res = await fetch(`${apiBase}/api/whatsapp/loan-reasoning`, {
+                      method: 'POST',
+                      headers: {
+                        'Content-Type': 'application/json',
+                        Authorization: `Bearer ${idToken}`,
+                      },
+                      body: JSON.stringify({
+                        memberName: currentUser.displayName,
+                        cooperativeCoreScore: smsRating.cooperativeCoreScore,
+                        smsBehaviorScore: smsRating.smsBehaviorScore,
+                        combinedRatingOutOf100: smsRating.combinedRatingOutOf100,
+                        recommendedLoanLimitKes: smsRating.recommendedLoanLimitKes,
+                        verifiedSavingsKes: loanAssessment.verifiedIndividualSavingsKes,
+                        mpesaMonthlyInflowKes: Number(smsMpesaInflow) || 0,
+                        fulizaRepaidOnTimeRatio: Number(smsFulizaRepaidRatio) || 100,
+                        hustlerFundRepaymentScore: Number(smsHustlerScore) || 70,
+                        bankCashflowConsistencyScore: Number(smsBankConsistency) || 65,
+                        anniversaryUnlockDate: GROUP_ONE_YEAR_ANNIVERSARY_ISO,
+                      }),
+                    });
+                    if (res.ok) {
+                      const json = (await res.json()) as { text?: string };
+                      if (json.text?.trim()) {
+                        reasoningText = json.text.trim();
+                      }
+                    }
+                  }
+                } catch {
+                  // Deterministic SAVA summary remains active offline or on static hosting without Render env
+                }
+
+                await saveOwnPrivateLoanAssessment({
+                  uid: currentUser.uid,
+                  existing: privateAssessment,
+                  consentGranted: smsConsent,
+                  cashflowStabilityScore: Number(smsBankConsistency) || 65,
+                  monthlyObligationsKes: Number(smsMonthlyObligations) || 0,
+                  mpesaMonthlyInflowKes: Number(smsMpesaInflow) || 0,
+                  fulizaUsageCount6m: Number(smsFulizaCount) || 0,
+                  fulizaRepaidOnTimeRatio: Number(smsFulizaRepaidRatio) || 100,
+                  hustlerFundRepaymentScore: Number(smsHustlerScore) || 70,
+                  bankCashflowConsistencyScore: Number(smsBankConsistency) || 65,
+                  savaCombinedLoanRating: smsRating.combinedRatingOutOf100,
+                  recommendedLoanLimitKes: smsRating.recommendedLoanLimitKes,
+                  savaReasoningSummary: reasoningText,
+                  sourceApp: 'website',
+                });
+
+                const refreshed = await getOwnPrivateLoanAssessment(currentUser.uid);
+                if (refreshed) setPrivateAssessment(refreshed);
+                setSavaAiAnalysis(reasoningText);
+                setSmsVaultMsg(
+                  `Private vault updated (${smsRating.combinedRatingOutOf100}/100 · Est. Limit ${formatKes(
+                    smsRating.recommendedLoanLimitKes
+                  )}). Strictly visible only to you.`
+                );
+              } catch (err) {
+                setSmsVaultErr(
+                  err instanceof Error ? err.message : 'Unable to save private SMS credit metrics.'
+                );
+              } finally {
+                setSmsVaultBusy(false);
+              }
+            };
+
+            return (
+              <div className="bg-white dark:bg-[#18271D] border-2 border-[#0E6B38]/30 dark:border-[#6EE7A0]/30 rounded-xl p-5 space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+                  <div className="space-y-1">
+                    <div className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-[#0E6B38] dark:text-[#6EE7A0]">
+                      <Lock className="w-3.5 h-3.5" />
+                      Private Owner-Only Financial SMS Vault (AllyMember + SAVA Gemini)
+                    </div>
+                    <h2 className="font-display text-base font-bold text-[#14231B] dark:text-[#EAF2EC]">
+                      6-Month Financial Behavior &amp; Post-Anniversary ({GROUP_ONE_YEAR_ANNIVERSARY_ISO}) Loan Limit
+                    </h2>
+                    <p className="text-xs text-[#4B5E52] dark:text-[#9DB0A2] leading-relaxed">
+                      Collection starts <strong>{SMS_COLLECTION_START_ISO}</strong> inside AllyMember. Summarized M-Pesa, Fuliza, Hustler Fund, and bank cashflow metrics help SAVA measure real repayment discipline without exposing any SMS text to officers, Admin, or other members.
+                    </p>
+                  </div>
+                  <div className="shrink-0 text-right bg-[#FAFAF8] dark:bg-[#132018] border border-[#DCE5DC] dark:border-[#2A3D30] rounded-xl px-4 py-2.5">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-[#4B5E52] dark:text-[#9DB0A2]">
+                      SAVA 6-Mo Rating
+                    </div>
+                    <div className="font-mono-num text-2xl font-extrabold text-[#0E6B38] dark:text-[#6EE7A0]">
+                      {smsRating.combinedRatingOutOf100}/100
+                    </div>
+                    <div className="text-[11px] font-semibold text-[#14231B] dark:text-[#EAF2EC]">
+                      {smsRating.riskBand} · Limit {formatKes(smsRating.recommendedLoanLimitKes)}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
+                  <div className="p-2.5 rounded-lg bg-[#FAFAF8] dark:bg-[#132018] border border-[#DCE5DC] dark:border-[#2A3D30]">
+                    <div className="text-[#4B5E52] dark:text-[#9DB0A2]">Cooperative Core</div>
+                    <div className="font-mono-num font-bold text-[#14231B] dark:text-[#EAF2EC] mt-0.5">
+                      {smsRating.cooperativeCoreScore}/45
+                    </div>
+                  </div>
+                  <div className="p-2.5 rounded-lg bg-[#FAFAF8] dark:bg-[#132018] border border-[#DCE5DC] dark:border-[#2A3D30]">
+                    <div className="text-[#4B5E52] dark:text-[#9DB0A2]">M-Pesa Inflow</div>
+                    <div className="font-mono-num font-bold text-[#0E6B38] dark:text-[#6EE7A0] mt-0.5">
+                      {smsRating.mpesaInflowScore}/20
+                    </div>
+                  </div>
+                  <div className="p-2.5 rounded-lg bg-[#FAFAF8] dark:bg-[#132018] border border-[#DCE5DC] dark:border-[#2A3D30]">
+                    <div className="text-[#4B5E52] dark:text-[#9DB0A2]">Fuliza Discipline</div>
+                    <div className="font-mono-num font-bold text-[#0E6B38] dark:text-[#6EE7A0] mt-0.5">
+                      {smsRating.fulizaDisciplineScore}/15
+                    </div>
+                  </div>
+                  <div className="p-2.5 rounded-lg bg-[#FAFAF8] dark:bg-[#132018] border border-[#DCE5DC] dark:border-[#2A3D30]">
+                    <div className="text-[#4B5E52] dark:text-[#9DB0A2]">Hustler &amp; Bank</div>
+                    <div className="font-mono-num font-bold text-[#0E6B38] dark:text-[#6EE7A0] mt-0.5">
+                      {smsRating.hustlerFundScore + smsRating.bankCashflowScore}/20
+                    </div>
+                  </div>
+                </div>
+
+                <label className="flex items-start gap-2.5 p-3 rounded-lg bg-emerald-50/60 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900 text-xs cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={smsConsent}
+                    onChange={(e) => setSmsConsent(e.target.checked)}
+                    className="mt-0.5 rounded border-[#0E6B38] text-[#0E6B38]"
+                  />
+                  <span className="text-[#14231B] dark:text-[#EAF2EC]">
+                    <strong>I authorize private SAVA financial SMS scoring</strong> (effective {SMS_COLLECTION_START_ISO}, trailing 6-month window) to evaluate M-Pesa, Fuliza, Hustler Fund, and Bank summary metrics inside my private vault only. Zero raw SMS bodies are ever uploaded or shared.
+                  </span>
+                </label>
+
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 text-xs">
+                  <div>
+                    <label className="block text-[11px] font-semibold mb-1 text-[#4B5E52] dark:text-[#9DB0A2]">
+                      Avg M-Pesa Inflow/mo
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      value={smsMpesaInflow}
+                      onChange={(e) => setSmsMpesaInflow(e.target.value)}
+                      className="w-full px-2.5 py-2 min-h-[38px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#121F17] text-[#14231B] dark:text-[#EAF2EC] font-mono-num"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold mb-1 text-[#4B5E52] dark:text-[#9DB0A2]">
+                      Monthly Obligations
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      value={smsMonthlyObligations}
+                      onChange={(e) => setSmsMonthlyObligations(e.target.value)}
+                      className="w-full px-2.5 py-2 min-h-[38px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#121F17] text-[#14231B] dark:text-[#EAF2EC] font-mono-num"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold mb-1 text-[#4B5E52] dark:text-[#9DB0A2]">
+                      Fuliza Uses (6 mo)
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      value={smsFulizaCount}
+                      onChange={(e) => setSmsFulizaCount(e.target.value)}
+                      className="w-full px-2.5 py-2 min-h-[38px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#121F17] text-[#14231B] dark:text-[#EAF2EC] font-mono-num"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold mb-1 text-[#4B5E52] dark:text-[#9DB0A2]">
+                      Fuliza On-Time (%)
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={100}
+                      value={smsFulizaRepaidRatio}
+                      onChange={(e) => setSmsFulizaRepaidRatio(e.target.value)}
+                      className="w-full px-2.5 py-2 min-h-[38px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#121F17] text-[#14231B] dark:text-[#EAF2EC] font-mono-num"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold mb-1 text-[#4B5E52] dark:text-[#9DB0A2]">
+                      Hustler Fund (0-100)
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={100}
+                      value={smsHustlerScore}
+                      onChange={(e) => setSmsHustlerScore(e.target.value)}
+                      className="w-full px-2.5 py-2 min-h-[38px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#121F17] text-[#14231B] dark:text-[#EAF2EC] font-mono-num"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold mb-1 text-[#4B5E52] dark:text-[#9DB0A2]">
+                      Bank Cashflow (0-100)
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={100}
+                      value={smsBankConsistency}
+                      onChange={(e) => setSmsBankConsistency(e.target.value)}
+                      className="w-full px-2.5 py-2 min-h-[38px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#121F17] text-[#14231B] dark:text-[#EAF2EC] font-mono-num"
+                    />
+                  </div>
+                </div>
+
+                {(savaAiAnalysis || smsRating.reasoningSummary) && (
+                  <div className="p-3.5 rounded-lg bg-[#FAFAF8] dark:bg-[#132018] border border-[#DCE5DC] dark:border-[#2A3D30] text-xs text-[#14231B] dark:text-[#EAF2EC] leading-relaxed space-y-1">
+                    <div className="font-semibold flex items-center gap-1.5 text-[#0E6B38] dark:text-[#6EE7A0]">
+                      <Sparkles className="w-3.5 h-3.5" />
+                      SAVA Credit Analysis (Trailing 6 Months · Unlock: {GROUP_ONE_YEAR_ANNIVERSARY_ISO})
+                    </div>
+                    <p className="whitespace-pre-wrap">{savaAiAnalysis || smsRating.reasoningSummary}</p>
+                  </div>
+                )}
+
+                {smsVaultErr && (
+                  <div className="p-2.5 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-xs text-red-800 dark:text-red-200">
+                    {smsVaultErr}
+                  </div>
+                )}
+                {smsVaultMsg && (
+                  <div className="p-2.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900 text-xs text-emerald-900 dark:text-emerald-200">
+                    {smsVaultMsg}
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-1.5 text-[11px] text-[#4B5E52] dark:text-[#9DB0A2]">
+                    <ShieldCheck className="w-3.5 h-3.5 text-[#0E6B38] dark:text-[#6EE7A0]" />
+                    <span>
+                      {smsRating.isGroupAnniversaryCompleted
+                        ? `Group 1-year anniversary (${GROUP_ONE_YEAR_ANNIVERSARY_ISO}) completed — eligible to apply below.`
+                        : `${smsRating.daysUntilAnniversaryUnlock} days until ${GROUP_ONE_YEAR_ANNIVERSARY_ISO} 1-year anniversary loan unlock.`}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={smsVaultBusy}
+                    onClick={() => void handleSaveAndAskSava()}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 min-h-[40px] rounded-lg bg-[#0E6B38] hover:bg-[#0B572D] text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    {smsVaultBusy
+                      ? 'Saving & Analyzing...'
+                      : 'Ask SAVA to Recalculate & Explain My Limit'}
+                  </button>
+                </div>
+              </div>
+            );
+          })()}
 
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
             <div className="lg:col-span-5 bg-white dark:bg-[#18271D] border border-[#DCE5DC] dark:border-[#2A3D30] rounded-xl p-5 space-y-4">

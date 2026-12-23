@@ -56,6 +56,7 @@ import {
   resolveLiveKitRolePermissions,
 } from '../../server/connectRoutes';
 import {
+  assessMemberLoanCapacity,
   calculateContributionSplit,
   accrueSimpleReducingBalanceInterest,
   computeGroupFinancialReport,
@@ -106,17 +107,34 @@ import {
   findReceiptDeliveryCoverage,
   summarizeDeliveryLogs,
 } from './deliveryLogHelpers';
+import crypto from 'node:crypto';
 import { connectedFirebaseConfig } from './firebaseApp';
-import type {
-  AttendanceCheckInRecord,
-  ContributionRecord,
-  DigitalReceipt,
-  LedgerTransaction,
-  LoanRecord,
-  NotificationDeliveryLogRecord,
-  PaymentRequestRecord,
-  RepaymentRecord,
-  TreasurerSubmissionRecord,
+import {
+  stampReceiptSecurityFields,
+  verifyDigitalReceiptAuthenticity,
+} from './receiptSecurity';
+import {
+  computeSavaSixMonthSmsLoanRating,
+  GROUP_ONE_YEAR_ANNIVERSARY_ISO,
+  SMS_COLLECTION_START_ISO,
+} from './loanScoringEngine';
+import {
+  APPROVED_2027_MEETINGS,
+  generate2027ApprovedSchedule,
+  isScheduledMeetingMonday,
+} from './fortnightly2027Calendar';
+import { verifyWhatsAppSignature } from '../../server/whatsappRoutes';
+import {
+  DEFAULT_GROUP_CONFIG,
+  type AttendanceCheckInRecord,
+  type ContributionRecord,
+  type DigitalReceipt,
+  type LedgerTransaction,
+  type LoanRecord,
+  type NotificationDeliveryLogRecord,
+  type PaymentRequestRecord,
+  type RepaymentRecord,
+  type TreasurerSubmissionRecord,
 } from '../types/portal';
 
 function makeReq(overrides: Partial<PaymentRequestRecord>): PaymentRequestRecord {
@@ -3515,4 +3533,207 @@ test('Success Allies Connect: 1-hour countdown timer, 10-minute blink warning, r
   assert.ok(CONNECT_QUICK_REACTIONS.includes('👏'));
 });
 
+test('Tamper-evident digital receipts: QR payload, cryptographic seal, and fraud detection', () => {
+  const stamped = stampReceiptSecurityFields({
+    receiptNumber: 'RCP-20270104-8821',
+    transactionId: 'tx_8821',
+    memberUid: 'uid_alice',
+    memberName: 'Alice Wambui',
+    category: 'Contribution',
+    amountKes: 200,
+    savingsSplitKes: 150,
+    growthSplitKes: 50,
+    receiptDate: '2027-01-04',
+    issuedByUid: 'uid_treasurer',
+    issuedByName: 'Treasurer Faith',
+    status: 'valid' as const,
+    storageAccountLabel: 'M-Shwari Holding',
+    manualEntryNotice: 'Official receipt',
+  });
 
+  const receiptDoc: DigitalReceipt = {
+    id: 'rcp_8821',
+    ...stamped,
+  };
+  const txDoc: LedgerTransaction = {
+    id: 'tx_8821',
+    transactionDate: '2027-01-04',
+    type: 'contribution_savings',
+    fundCategory: 'individual_savings',
+    direction: 'credit',
+    amountKes: 200,
+    memberUid: 'uid_alice',
+    memberName: 'Alice Wambui',
+    referenceNumber: 'UB12XYZ999',
+    description: 'Weekly contribution',
+    receiptNumber: 'RCP-20270104-8821',
+    manualEntryNotice: 'Official entry',
+    status: 'posted',
+    reversalOfId: '',
+    actorUid: 'uid_treasurer',
+    actorName: 'Treasurer Faith',
+  };
+
+  assert.equal(receiptDoc.securityVersion, 'SA-V2');
+  assert.ok(receiptDoc.qrPayload?.includes('verifyReceipt=RCP-20270104-8821'));
+
+  // 1. Authentic QR URL passes all integrity checks
+  const okRes = verifyDigitalReceiptAuthenticity({
+    queryInput: receiptDoc.qrPayload!,
+    receipts: [receiptDoc],
+    transactions: [txDoc],
+    contributions: [],
+  });
+  assert.equal(okRes.verdict, 'authentic');
+
+  // 2. Altered amount inside QR payload is flagged as tampered / forged
+  const forgedUrl = receiptDoc.qrPayload!.replace('amt=200', 'amt=20000');
+  const forgedRes = verifyDigitalReceiptAuthenticity({
+    queryInput: forgedUrl,
+    receipts: [receiptDoc],
+    transactions: [txDoc],
+    contributions: [],
+  });
+  assert.equal(forgedRes.verdict, 'tampered');
+
+  // 3. Unknown fabricated receipt number is flagged as not_found
+  const fakeRes = verifyDigitalReceiptAuthenticity({
+    queryInput: 'RCP-20270104-9999',
+    receipts: [receiptDoc],
+    transactions: [txDoc],
+    contributions: [],
+  });
+  assert.equal(fakeRes.verdict, 'not_found');
+
+  // 4. Voided receipt returns voided verdict
+  const voidedRes = verifyDigitalReceiptAuthenticity({
+    queryInput: 'RCP-20270104-8821',
+    receipts: [{ ...receiptDoc, status: 'voided' }],
+    transactions: [{ ...txDoc, status: 'reversed' }],
+    contributions: [],
+  });
+  assert.equal(voidedRes.verdict, 'voided');
+});
+
+test('SAVA 6-month SMS credit scoring engine & post-anniversary (2027-10-26) loan limit', () => {
+  const sampleTx: LedgerTransaction[] = [
+    {
+      id: 'tx_bob_sav',
+      transactionDate: '2027-01-04',
+      type: 'contribution_savings',
+      fundCategory: 'individual_savings',
+      direction: 'credit',
+      amountKes: 12000,
+      memberUid: 'uid_bob',
+      memberName: 'Bob Otieno',
+      referenceNumber: 'UB_BOB_01',
+      description: 'Savings buildup',
+      receiptNumber: 'RCP-BOB-01',
+      manualEntryNotice: 'Official entry',
+      status: 'posted',
+      reversalOfId: '',
+      actorUid: 'uid_treasurer',
+      actorName: 'Treasurer',
+    },
+    {
+      id: 'tx_bob_mshwari',
+      transactionDate: '2027-01-04',
+      type: 'mshwari_deposit',
+      fundCategory: 'mshwari_holding',
+      direction: 'credit',
+      amountKes: 50000,
+      memberUid: 'uid_bob',
+      memberName: 'Bob Otieno',
+      referenceNumber: 'UB_MSH_01',
+      description: 'Group liquidity',
+      receiptNumber: 'RCP-MSH-01',
+      manualEntryNotice: 'Official entry',
+      status: 'posted',
+      reversalOfId: '',
+      actorUid: 'uid_treasurer',
+      actorName: 'Treasurer',
+    },
+  ];
+  const baseAssessment = assessMemberLoanCapacity({
+    member: {
+      uid: 'uid_bob',
+      displayName: 'Bob Otieno',
+      joinedDate: '2026-10-26',
+    },
+    groupConfig: {
+      ...DEFAULT_GROUP_CONFIG,
+      groupStartDate: '2026-10-26',
+      weeklyContributionKes: 200,
+      updatedByUid: 'uid_admin',
+      updatedByName: 'Admin',
+    },
+    contributions: [],
+    transactions: sampleTx,
+    loans: [],
+    repayments: [],
+    asOfDateIso: '2027-11-01',
+  });
+
+  const scored = computeSavaSixMonthSmsLoanRating({
+    baseAssessment,
+    signalsOverride: {
+      consentGranted: true,
+      mpesaMonthlyInflowKes: 18000,
+      monthlyObligationsKes: 4000,
+      fulizaUsageCount6m: 4,
+      fulizaRepaidOnTimeRatio: 100,
+      hustlerFundRepaymentScore: 95,
+      bankCashflowConsistencyScore: 90,
+    },
+    asOfDateIso: '2027-11-01',
+  });
+
+  assert.equal(SMS_COLLECTION_START_ISO, '2027-01-04');
+  assert.equal(GROUP_ONE_YEAR_ANNIVERSARY_ISO, '2027-10-26');
+  assert.equal(scored.isGroupAnniversaryCompleted, true);
+  assert.equal(scored.daysUntilAnniversaryUnlock, 0);
+  assert.ok(scored.combinedRatingOutOf100 >= 0 && scored.combinedRatingOutOf100 <= 100);
+  assert.ok(scored.smsBehaviorScore >= 45);
+  assert.ok(scored.recommendedLoanLimitKes > 0 && scored.recommendedLoanLimitKes <= 18000);
+
+  // Before anniversary (e.g. 2027-08-01), countdown remains positive
+  const preAnniv = computeSavaSixMonthSmsLoanRating({
+    baseAssessment,
+    asOfDateIso: '2027-08-01',
+  });
+  assert.equal(preAnniv.isGroupAnniversaryCompleted, false);
+  assert.ok(preAnniv.daysUntilAnniversaryUnlock > 80);
+});
+
+test('2027 Approved Fortnightly Calendar: 27 slots (4 Jan -> 20 Dec + 27 Dec Review) & off-week guard', () => {
+  const schedule = generate2027ApprovedSchedule();
+  assert.equal(schedule.length, 27);
+  assert.equal(APPROVED_2027_MEETINGS[0].date, '2027-01-04');
+  assert.equal(APPROVED_2027_MEETINGS[25].date, '2027-12-20');
+  assert.equal(APPROVED_2027_MEETINGS[26].date, '2027-12-27');
+  assert.equal(APPROVED_2027_MEETINGS[26].isYearEndSpecial, true);
+
+  // Approved Monday 2027-01-04 is active; off-week Monday 2027-01-11 (with no Firestore doc) is suppressed
+  assert.equal(isScheduledMeetingMonday('2027-01-04', []), true);
+  assert.equal(isScheduledMeetingMonday('2027-01-11', []), false);
+  assert.equal(isScheduledMeetingMonday('2027-12-27', []), true);
+});
+
+test('WhatsApp Webhook HMAC-SHA256 signature verifier accepts valid digest and rejects tampering', () => {
+  const secret = 'test_whatsapp_secret_key';
+  const payload = Buffer.from(JSON.stringify({ object: 'whatsapp_business_account' }), 'utf8');
+  const validSig = `sha256=${crypto.createHmac('sha256', secret).update(payload).digest('hex')}`;
+
+  assert.equal(
+    verifyWhatsAppSignature({ rawBody: payload, signatureHeader: validSig, appSecret: secret }),
+    true
+  );
+  assert.equal(
+    verifyWhatsAppSignature({
+      rawBody: Buffer.from('tampered', 'utf8'),
+      signatureHeader: validSig,
+      appSecret: secret,
+    }),
+    false
+  );
+});
