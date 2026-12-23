@@ -44,7 +44,7 @@ function readEnvString(value: unknown): string {
 }
 
 const OFFICIAL_ALLY_MEMBER_APK_URL =
-  'https://github.com/zachotieno9-debug/Success-allies-apps/releases/download/v1.1.1/AllyMember.apk';
+  'https://github.com/zachotieno9-debug/Success-allies-apps/releases/download/v1.2.1/AllyMember.apk';
 const OFFICIAL_ALLIES_TREASURER_APK_URL =
   'https://github.com/zachotieno9-debug/Success-allies-apps/releases/download/v1.0.1/AlliesTreasurer.apk';
 
