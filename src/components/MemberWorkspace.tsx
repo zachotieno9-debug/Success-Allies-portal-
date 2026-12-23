@@ -2921,20 +2921,25 @@ export function MemberWorkspace({
                         memberName: currentUser.displayName,
                         cooperativeCoreScore: smsRating.cooperativeCoreScore,
                         smsBehaviorScore: smsRating.smsBehaviorScore,
+                        combinedRating: smsRating.combinedRatingOutOf100,
                         combinedRatingOutOf100: smsRating.combinedRatingOutOf100,
+                        recommendedLimitKes: smsRating.recommendedLoanLimitKes,
                         recommendedLoanLimitKes: smsRating.recommendedLoanLimitKes,
                         verifiedSavingsKes: loanAssessment.verifiedIndividualSavingsKes,
                         mpesaMonthlyInflowKes: Number(smsMpesaInflow) || 0,
+                        fulizaUsageCount6m: Number(smsFulizaCount) || 0,
                         fulizaRepaidOnTimeRatio: Number(smsFulizaRepaidRatio) || 100,
                         hustlerFundRepaymentScore: Number(smsHustlerScore) || 70,
                         bankCashflowConsistencyScore: Number(smsBankConsistency) || 65,
                         anniversaryUnlockDate: GROUP_ONE_YEAR_ANNIVERSARY_ISO,
+                        eligibleNow: smsRating.isGroupAnniversaryCompleted,
                       }),
                     });
                     if (res.ok) {
-                      const json = (await res.json()) as { text?: string };
-                      if (json.text?.trim()) {
-                        reasoningText = json.text.trim();
+                      const json = (await res.json()) as { reasoning?: string; text?: string };
+                      const returned = (json.reasoning || json.text || '').trim();
+                      if (returned) {
+                        reasoningText = returned;
                       }
                     }
                   }

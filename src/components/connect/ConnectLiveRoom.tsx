@@ -165,6 +165,31 @@ function RemoteVideoCanvas({
  * highpass + dynamic range compressor + gain stage so soft speakers are boosted
  * cleanly and loud peaks never blast listeners, with clean fallback to raw <audio>.
  */
+let sharedConnectAudioCtx: AudioContext | null = null;
+
+function getSharedConnectAudioContext(): AudioContext | null {
+  if (typeof window === 'undefined') return null;
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!AudioCtx) return null;
+  try {
+    if (!sharedConnectAudioCtx || sharedConnectAudioCtx.state === 'closed') {
+      sharedConnectAudioCtx = new AudioCtx();
+    }
+    return sharedConnectAudioCtx;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Balanced Remote Audio Renderer: routes each speaker's audio through a shared
+ * AudioContext (highpass + dynamics compressor + gain stage) ONLY when the
+ * browser's audio engine is running, falling back immediately to native
+ * track.attach(el) so mobile browsers never mute speakers or hit the
+ * per-tab AudioContext limit.
+ */
 function RemoteAudioElement({
   track,
   sinkId,
@@ -186,48 +211,53 @@ function RemoteAudioElement({
     if (!el) return;
 
     const mediaTrack = track.mediaStreamTrack;
-    const AudioCtx =
-      typeof window !== 'undefined'
-        ? (window.AudioContext ||
-            (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext)
-        : undefined;
+    const ctx = getSharedConnectAudioContext();
 
-    if (!AudioCtx || !mediaTrack) {
+    // Always try resuming shared context on mount; if still suspended (e.g., mobile autoplay policy),
+    // fall back to direct native playback so the speaker is still immediately audible.
+    if (ctx && ctx.state === 'suspended') {
+      void ctx.resume().catch(() => undefined);
+    }
+
+    if (!ctx || ctx.state !== 'running' || !mediaTrack) {
       track.attach(el);
       el.muted = muted;
       if (sinkId && typeof el.setSinkId === 'function') {
         void el.setSinkId(sinkId).catch(() => undefined);
       }
+      void el.play().catch(() => undefined);
       return () => {
         track.detach(el);
       };
     }
 
-    let ctx: AudioContext | null = null;
     let source: MediaStreamAudioSourceNode | null = null;
+    let highpass: BiquadFilterNode | null = null;
+    let compressor: DynamicsCompressorNode | null = null;
+    let gain: GainNode | null = null;
+    let dest: MediaStreamAudioDestinationNode | null = null;
     let fallbackAttached = false;
 
     try {
-      ctx = new AudioCtx();
       const inputStream = new MediaStream([mediaTrack]);
       source = ctx.createMediaStreamSource(inputStream);
 
-      const highpass = ctx.createBiquadFilter();
+      highpass = ctx.createBiquadFilter();
       highpass.type = 'highpass';
       highpass.frequency.value = 85;
 
-      const compressor = ctx.createDynamicsCompressor();
+      compressor = ctx.createDynamicsCompressor();
       compressor.threshold.setValueAtTime(-24, ctx.currentTime);
       compressor.knee.setValueAtTime(20, ctx.currentTime);
       compressor.ratio.setValueAtTime(6, ctx.currentTime);
       compressor.attack.setValueAtTime(0.004, ctx.currentTime);
       compressor.release.setValueAtTime(0.22, ctx.currentTime);
 
-      const gain = ctx.createGain();
+      gain = ctx.createGain();
       gain.gain.setValueAtTime(muted ? 0 : gainBoost, ctx.currentTime);
       gainNodeRef.current = gain;
 
-      const dest = ctx.createMediaStreamDestination();
+      dest = ctx.createMediaStreamDestination();
       source.connect(highpass);
       highpass.connect(compressor);
       compressor.connect(gain);
@@ -235,9 +265,6 @@ function RemoteAudioElement({
 
       el.srcObject = dest.stream;
       el.muted = muted;
-      if (ctx.state === 'suspended') {
-        void ctx.resume().catch(() => undefined);
-      }
       void el.play().catch(() => undefined);
 
       if (sinkId && typeof el.setSinkId === 'function') {
@@ -250,6 +277,7 @@ function RemoteAudioElement({
       if (sinkId && typeof el.setSinkId === 'function') {
         void el.setSinkId(sinkId).catch(() => undefined);
       }
+      void el.play().catch(() => undefined);
     }
 
     return () => {
@@ -259,15 +287,14 @@ function RemoteAudioElement({
       } else {
         el.srcObject = null;
       }
-      if (source) {
-        try {
-          source.disconnect();
-        } catch {
-          // Ignore disconnect errors
+      for (const node of [source, highpass, compressor, gain]) {
+        if (node) {
+          try {
+            node.disconnect();
+          } catch {
+            // Ignore disconnect errors
+          }
         }
-      }
-      if (ctx && ctx.state !== 'closed') {
-        void ctx.close().catch(() => undefined);
       }
     };
   }, [sinkId, track]);
@@ -415,7 +442,15 @@ export function ConnectLiveRoom({
   }>({});
 
   const joinedSuccessfullyRef = useRef(false);
+  const currentUserRef = useRef(currentUser);
+  const engageHoldModeRef = useRef<((reason: 'manual' | 'phone_call') => Promise<void>) | null>(
+    null
+  );
   const screenShareSupport = useMemo(() => detectBrowserScreenShareSupport(), []);
+
+  useEffect(() => {
+    currentUserRef.current = currentUser;
+  }, [currentUser]);
 
   useEffect(() => {
     localHoldRef.current = localHold;
@@ -497,23 +532,20 @@ export function ConnectLiveRoom({
           artist: 'Success Allies Connect',
           album: `${meeting.scheduledDate} · ${meeting.startTime} EAT`,
         });
-        navigator.mediaSession.playbackState = localHold ? 'paused' : 'playing';
+        navigator.mediaSession.playbackState = localHoldRef.current ? 'paused' : 'playing';
       }
     } catch {
       // Optional API
     }
 
-    // Silent audio keepalive prevents mobile WebRTC throttling when screen locks
-    let keepAliveCtx: AudioContext | null = null;
+    // Silent audio keepalive on shared AudioContext prevents mobile WebRTC throttling when screen locks
+    const keepAliveCtx = getSharedConnectAudioContext();
     let osc: OscillatorNode | null = null;
-    try {
-      const AudioCtx =
-        window.AudioContext ||
-        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-      if (AudioCtx) {
-        keepAliveCtx = new AudioCtx();
+    let silentGain: GainNode | null = null;
+    if (keepAliveCtx) {
+      try {
         osc = keepAliveCtx.createOscillator();
-        const silentGain = keepAliveCtx.createGain();
+        silentGain = keepAliveCtx.createGain();
         silentGain.gain.value = 0.00001;
         osc.connect(silentGain);
         silentGain.connect(keepAliveCtx.destination);
@@ -523,14 +555,15 @@ export function ConnectLiveRoom({
           if (
             keepAliveCtx &&
             (keepAliveCtx.state as string) === 'interrupted' &&
-            !localHoldRef.current
+            !localHoldRef.current &&
+            engageHoldModeRef.current
           ) {
-            void engageHoldMode('phone_call');
+            void engageHoldModeRef.current('phone_call');
           }
         };
+      } catch {
+        // Ignore Web Audio keepalive unavailability
       }
-    } catch {
-      // Ignore Web Audio keepalive unavailability
     }
 
     return () => {
@@ -541,15 +574,30 @@ export function ConnectLiveRoom({
       if (osc) {
         try {
           osc.stop();
+          osc.disconnect();
         } catch {
           // Ignore
         }
       }
-      if (keepAliveCtx && keepAliveCtx.state !== 'closed') {
-        void keepAliveCtx.close().catch(() => undefined);
+      if (silentGain) {
+        try {
+          silentGain.disconnect();
+        } catch {
+          // Ignore
+        }
       }
     };
-  }, [connState, localHold, meeting.scheduledDate, meeting.startTime, meeting.title]);
+  }, [connState, meeting.scheduledDate, meeting.startTime, meeting.title]);
+
+  useEffect(() => {
+    try {
+      if (connState === ConnectionState.Connected && 'mediaSession' in navigator) {
+        navigator.mediaSession.playbackState = localHold ? 'paused' : 'playing';
+      }
+    } catch {
+      // Optional API
+    }
+  }, [connState, localHold]);
 
   const publishRoomPacket = useCallback(
     async (payloadObj: Record<string, unknown>) => {
@@ -604,11 +652,25 @@ export function ConnectLiveRoom({
     [camOn, currentUser.displayName, currentUser.uid, micOn, publishRoomPacket, room]
   );
 
+  useEffect(() => {
+    engageHoldModeRef.current = engageHoldMode;
+  }, [engageHoldMode]);
+
   const resumeFromHoldMode = useCallback(async () => {
     localHoldRef.current = false;
     setLocalHold(false);
     setHoldReason('');
     setStatusNotice('');
+
+    try {
+      const ctx = getSharedConnectAudioContext();
+      if (ctx && ctx.state === 'suspended') {
+        await ctx.resume();
+      }
+      await room.startAudio();
+    } catch {
+      // Ignore audio resume warnings
+    }
 
     if (wasMicOnBeforeHoldRef.current) {
       try {
@@ -789,11 +851,11 @@ export function ConnectLiveRoom({
             }
             return next;
           });
-        } else if (msg.type === 'lower_hand_order' && msg.targetUid === currentUser.uid) {
+        } else if (msg.type === 'lower_hand_order' && msg.targetUid === currentUserRef.current.uid) {
           setLocalHandRaised(false);
           setRaisedHands((prev) => {
             const next = { ...prev };
-            delete next[currentUser.uid];
+            delete next[currentUserRef.current.uid];
             return next;
           });
         } else if (msg.type === 'hold_state' && msg.senderUid) {
@@ -826,13 +888,14 @@ export function ConnectLiveRoom({
       setConnState(ConnectionState.Disconnected);
       if (joinedSuccessfullyRef.current) {
         joinedSuccessfullyRef.current = false;
+        const userSnapshot = currentUserRef.current;
         void recordConnectAttendanceLeave({
           meetingId: meeting.meetingId,
-          user: currentUser,
+          user: userSnapshot,
         }).catch(() => undefined);
         void upsertConnectParticipantState({
           meetingId: meeting.meetingId,
-          user: currentUser,
+          user: userSnapshot,
           isConnected: false,
           audioEnabled: false,
           videoEnabled: false,
@@ -873,7 +936,7 @@ export function ConnectLiveRoom({
       room.off(RoomEvent.Disconnected, handleDisconnected);
       void room.disconnect();
     };
-  }, [currentUser, meeting.meetingId, refreshRemoteTiles, room]);
+  }, [meeting.meetingId, refreshRemoteTiles, room]);
 
   // Cleanup speech recognition on unmount
   useEffect(() => {
@@ -919,7 +982,12 @@ export function ConnectLiveRoom({
         }
 
         const tokenRes = await fetchLiveKitRoomTokenApi(meeting.meetingId);
-        setCanScreenShare(tokenRes.permissions.canScreenShare);
+        if (!tokenRes?.token || !tokenRes?.wsUrl) {
+          throw new Error(
+            'Unable to get a live meeting room token. Confirm VITE_CONNECT_API_BASE points to your live Render backend and LiveKit keys are configured.'
+          );
+        }
+        setCanScreenShare(Boolean(tokenRes.permissions?.canScreenShare));
 
         if (meeting.status === 'scheduled' && (isChairOrAdmin || isSecretary)) {
           void executeConnectControlApi({
@@ -930,6 +998,15 @@ export function ConnectLiveRoom({
 
         await room.connect(tokenRes.wsUrl, tokenRes.token);
         joinedSuccessfullyRef.current = true;
+        try {
+          const ctx = getSharedConnectAudioContext();
+          if (ctx && ctx.state === 'suspended') {
+            await ctx.resume();
+          }
+          await room.startAudio();
+        } catch {
+          // Non-fatal if browser defers audio unlock until next tap
+        }
 
         try {
           await room.localParticipant.setMicrophoneEnabled(true);

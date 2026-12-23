@@ -245,7 +245,9 @@ export function createWhatsAppRouter() {
       const cfg = getWhatsAppConfig();
       const body = (req.body || {}) as {
         combinedRating?: number;
+        combinedRatingOutOf100?: number;
         recommendedLimitKes?: number;
+        recommendedLoanLimitKes?: number;
         verifiedSavingsKes?: number;
         mpesaMonthlyInflowKes?: number;
         fulizaUsageCount6m?: number;
@@ -256,10 +258,13 @@ export function createWhatsAppRouter() {
         eligibleNow?: boolean;
       };
 
+      const resolvedRating = Number(body.combinedRating ?? body.combinedRatingOutOf100 ?? 0);
+      const resolvedLimit = Number(body.recommendedLimitKes ?? body.recommendedLoanLimitKes ?? 0);
+
       const deterministicText = [
-        `Your private SAVA 6-month loan rating is ${Math.round(body.combinedRating ?? 0)}/100.`,
+        `Your private SAVA 6-month loan rating is ${Math.round(resolvedRating)}/100.`,
         `Estimated post-anniversary credit ceiling (${body.anniversaryUnlockDate || '2027-10-26'}): KES ${Math.round(
-          body.recommendedLimitKes ?? 0
+          resolvedLimit
         ).toLocaleString('en-KE')} based on KES ${Math.round(
           body.verifiedSavingsKes ?? 0
         ).toLocaleString('en-KE')} verified individual savings and your 6-month repayment signals.`,
@@ -280,8 +285,8 @@ export function createWhatsAppRouter() {
 
       const prompt = [
         `Provide a concise, encouraging 3-sentence private financial coaching summary for a Success Allies member (UID ${decoded.uid.slice(0, 6)}...):`,
-        `- Combined SAVA 6-Month Loan Rating: ${Number(body.combinedRating ?? 0)}/100`,
-        `- Recommended Loan Limit (Post ${body.anniversaryUnlockDate || '2027-10-26'} 1-Year Anniversary): KES ${Number(body.recommendedLimitKes ?? 0)}`,
+        `- Combined SAVA 6-Month Loan Rating: ${resolvedRating}/100`,
+        `- Recommended Loan Limit (Post ${body.anniversaryUnlockDate || '2027-10-26'} 1-Year Anniversary): KES ${resolvedLimit}`,
         `- Verified Cooperative Savings (75% Share): KES ${Number(body.verifiedSavingsKes ?? 0)}`,
         `- Estimated Monthly M-Pesa Inflow (6-mo avg): KES ${Number(body.mpesaMonthlyInflowKes ?? 0)}`,
         `- Fuliza 6-mo usage count: ${Number(body.fulizaUsageCount6m ?? 0)}, On-time repayment ratio: ${Number(body.fulizaRepaidOnTimeRatio ?? 100)}%`,

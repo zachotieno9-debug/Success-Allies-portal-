@@ -64,7 +64,20 @@ async function connectFetch<T>(
     ...(options.body ? { body: JSON.stringify(options.body) } : {}),
   });
 
-  const data = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
+  const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+  if (!contentType.includes('application/json')) {
+    const base = (import.meta.env.VITE_CONNECT_API_BASE || '').trim();
+    throw new Error(
+      base
+        ? `Live meeting server (${base}) returned an unexpected response (${resp.status}). Confirm Render is Live and allows this domain.`
+        : 'Live meeting backend URL (VITE_CONNECT_API_BASE) was not included when building for Firebase Hosting. Rebuild with VITE_CONNECT_API_BASE set to your Render URL.'
+    );
+  }
+
+  const data = (await resp.json().catch(() => null)) as Record<string, unknown> | null;
+  if (!data || typeof data !== 'object') {
+    throw new Error(`Invalid response received from live meeting backend (${resp.status}).`);
+  }
   if (!resp.ok) {
     const err = new Error(
       String(data.error || `Request failed (${resp.status})`)

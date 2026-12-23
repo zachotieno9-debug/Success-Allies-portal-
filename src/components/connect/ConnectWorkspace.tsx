@@ -1251,7 +1251,7 @@ export function ConnectWorkspace({
       {/* 6. RECORDING LIBRARY */}
       {subTab === 'recordings' && (
         <div className="space-y-4">
-          {readiness && (
+          {readiness?.storage && (
             <div className="bg-white dark:bg-[#18271D] border border-[#DCE5DC] dark:border-[#2A3D30] rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
               <div className="space-y-1 flex-1">
                 <div className="font-bold text-[#14231B] dark:text-[#EAF2EC] flex items-center gap-1.5">
@@ -1259,10 +1259,10 @@ export function ConnectWorkspace({
                   Private Egress Recording Storage Quota
                 </div>
                 <p className="text-[#4B5E52] dark:text-[#9DB0A2]">
-                  Used: <strong>{formatBytesHuman(readiness.storage.usedBytes)}</strong> of{' '}
-                  <strong>{formatBytesHuman(readiness.storage.quotaBytes)}</strong> ({readiness.storage.recordingCount} active/stored file(s))
+                  Used: <strong>{formatBytesHuman(readiness.storage.usedBytes || 0)}</strong> of{' '}
+                  <strong>{formatBytesHuman(readiness.storage.quotaBytes || 0)}</strong> ({readiness.storage.recordingCount || 0} active/stored file(s))
                 </p>
-                {readiness.storage.warningLevel !== 'ok' && (
+                {readiness.storage.warningLevel && readiness.storage.warningLevel !== 'ok' && (
                   <p className="text-amber-700 dark:text-amber-400 font-semibold">
                     Storage notice: Recording bucket usage is approaching configured quota. Chairperson can archive or delete old recordings below.
                   </p>
@@ -1531,18 +1531,23 @@ export function ConnectWorkspace({
                   </strong>
                 </div>
 
-                {readiness.missingRequirements.length > 0 && (
-                  <div className="rounded-xl border border-amber-200 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/30 p-3 space-y-1">
-                    <div className="font-semibold text-[#A56D0A] dark:text-[#FBBF24]">
-                      Required Server Environment Variables:
+                {Array.isArray(readiness.missingRequirements) &&
+                  readiness.missingRequirements.length > 0 && (
+                    <div className="rounded-xl border border-amber-200 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/30 p-3 space-y-1">
+                      <div className="font-semibold text-[#A56D0A] dark:text-[#FBBF24]">
+                        Required Server Environment Variables:
+                      </div>
+                      <ul className="list-disc pl-4 space-y-0.5 text-[#4B5E52] dark:text-[#9DB0A2] font-mono text-[11px]">
+                        {readiness.missingRequirements.map((req) => (
+                          <li key={req}>{req}</li>
+                        ))}
+                      </ul>
                     </div>
-                    <ul className="list-disc pl-4 space-y-0.5 text-[#4B5E52] dark:text-[#9DB0A2] font-mono text-[11px]">
-                      {readiness.missingRequirements.map((req) => (
-                        <li key={req}>{req}</li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
+                  )}
+              </div>
+            ) : statusError ? (
+              <div className="rounded-xl border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/40 p-3 text-red-700 dark:text-red-300 font-medium">
+                {statusError}
               </div>
             ) : (
               <div className="text-[#4B5E52] dark:text-[#9DB0A2]">
