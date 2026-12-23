@@ -2,6 +2,7 @@ import { useState, type ChangeEvent } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
+  Copy,
   FileText,
   Send,
   ShieldCheck,
@@ -10,22 +11,38 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  AttendanceCheckInRecord,
   ConnectAttendanceRecord,
   ConnectConsentRecord,
   ConnectMeetingRecord,
   ConnectSavaMinutesDraft,
+  DirectoryMember,
+  MeetingRecord,
+  MeetingResponseRecord,
+  MinutesRecord,
   UserAccount,
 } from '../../types/portal';
 import {
   generateConnectSavaMinutesApi,
+  notifySecretaryConnectMinutesReady,
   saveConnectTranscriptAndMinutesDraft,
 } from '../../lib/connectService';
+import {
+  deriveAttendanceRosterForDate,
+  generateNextMeetingCode,
+} from '../../lib/minutesGenerator';
 
 interface ConnectSavaMinutesModalProps {
   meeting: ConnectMeetingRecord;
   currentUser: UserAccount;
   consents: ConnectConsentRecord[];
   attendance: ConnectAttendanceRecord[];
+  initialTranscript?: string;
+  directory?: DirectoryMember[];
+  existingMeetings?: MeetingRecord[];
+  existingMinutes?: MinutesRecord[];
+  attendanceRecords?: AttendanceCheckInRecord[];
+  meetingResponses?: MeetingResponseRecord[];
   onClose: () => void;
   onSavedMinutes: (minutesId: string, submitted: boolean) => void;
 }
@@ -35,17 +52,24 @@ export function ConnectSavaMinutesModal({
   currentUser,
   consents,
   attendance,
+  initialTranscript = '',
+  directory = [],
+  existingMeetings = [],
+  existingMinutes = [],
+  attendanceRecords = [],
+  meetingResponses = [],
   onClose,
   onSavedMinutes,
 }: ConnectSavaMinutesModalProps) {
-  const [transcriptText, setTranscriptText] = useState('');
+  const [transcriptText, setTranscriptText] = useState(initialTranscript);
   const [source, setSource] = useState<'secretary_upload' | 'browser_captions' | 'post_meeting_notes'>(
-    'secretary_upload'
+    initialTranscript.trim() ? 'browser_captions' : 'secretary_upload'
   );
   const [aiConsentConfirmed, setAiConsentConfirmed] = useState(false);
   const [generating, setGenerating] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
+  const [copiedMsg, setCopiedMsg] = useState('');
   const [modelUsed, setModelUsed] = useState('');
   const [draft, setDraft] = useState<ConnectSavaMinutesDraft | null>(null);
 
@@ -65,8 +89,17 @@ export function ConnectSavaMinutesModal({
     .map((c) => c.memberName);
 
   const meetingAttendance = attendance.filter((a) => a.meetingId === meeting.meetingId);
+  const connectPresentNames = meetingAttendance.map((a) => a.memberName).filter(Boolean);
+  const approvedMembers = directory.filter((d) => d.status === 'approved');
+  const chairRoster = deriveAttendanceRosterForDate(
+    meeting.scheduledDate,
+    approvedMembers,
+    attendanceRecords,
+    meetingResponses
+  );
+  const nextMeetingCode = generateNextMeetingCode(existingMeetings, existingMinutes);
   const presentNames = Array.from(
-    new Set(meetingAttendance.map((a) => a.memberName).filter(Boolean))
+    new Set([...chairRoster.presentNames, ...connectPresentNames].filter(Boolean))
   );
   const presentUids = Array.from(
     new Set(meetingAttendance.map((a) => a.memberUid).filter(Boolean))
@@ -120,6 +153,14 @@ export function ConnectSavaMinutesModal({
       setSuggestedActions(result.draft.suggestedActions);
       setAobAndClosing(result.draft.aobAndClosing);
       setFormattedMinutesText(result.draft.formattedMinutesText);
+
+      // Alert Secretary in AllyMember + Allies Dispatch offline SMS queue that draft is ready
+      void notifySecretaryConnectMinutesReady({
+        meeting,
+        actor: currentUser,
+        directory,
+        meetingCode: nextMeetingCode,
+      }).catch(() => undefined);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Unable to generate SAVA minutes draft.');
     } finally {
@@ -149,6 +190,12 @@ export function ConnectSavaMinutesModal({
         presentMemberNames: presentNames.length > 0 ? presentNames : [currentUser.displayName],
         presentMemberUids: presentUids.length > 0 ? presentUids : [currentUser.uid],
         submitForChairpersonApproval: submitToChairperson,
+        directory,
+        existingMeetings,
+        existingMinutes,
+        attendanceRecords,
+        meetingResponses,
+        apologiesOverrideText: chairRoster.absentApologiesText,
       });
       onSavedMinutes(minutesId, submitToChairperson);
     } catch (err: unknown) {
@@ -223,13 +270,20 @@ export function ConnectSavaMinutesModal({
 
             <div className="rounded-xl border border-[#DCE5DC] dark:border-[#2A3D30] p-3.5 bg-[#FAFAF8] dark:bg-[#132018] space-y-1.5">
               <div className="font-semibold text-[#14231B] dark:text-[#EAF2EC]">
-                Verified Connect Attendance Roster
+                Combined Attendance &amp; Apologies ({nextMeetingCode})
               </div>
               <p className="text-[#4B5E52] dark:text-[#9DB0A2] leading-relaxed">
+                <strong>Present ({presentNames.length}):</strong>{' '}
                 {presentNames.length > 0
                   ? presentNames.join(', ')
-                  : 'No automatic Connect attendance logs yet — Secretary attendance will apply.'}
+                  : 'No attendance logged yet — Secretary will confirm.'}
               </p>
+              {chairRoster.apologyNames.length > 0 && (
+                <p className="text-[#4B5E52] dark:text-[#9DB0A2] leading-relaxed">
+                  <strong>Apologies ({chairRoster.apologyNames.length}):</strong>{' '}
+                  {chairRoster.absentApologiesText}
+                </p>
+              )}
             </div>
           </div>
 
@@ -366,26 +420,44 @@ export function ConnectSavaMinutesModal({
                 />
               </div>
 
-              <div className="flex flex-wrap items-center justify-end gap-2.5 pt-2">
+              <div className="flex flex-wrap items-center justify-between gap-2.5 pt-2">
                 <button
                   type="button"
-                  disabled={saving}
-                  onClick={() => void handleSaveMinutes(false)}
-                  className="inline-flex items-center gap-1.5 px-4 py-2.5 min-h-[42px] rounded-xl border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#132018] font-semibold text-[#14231B] dark:text-[#EAF2EC] hover:bg-[#F3F6F3] cursor-pointer"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(formattedMinutesText);
+                    setCopiedMsg('Minutes text copied — ready to paste or edit in WhatsApp.');
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2.5 min-h-[42px] rounded-xl border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#132018] font-semibold text-[#0E6B38] dark:text-[#6EE7A0] cursor-pointer"
                 >
-                  <FileText className="w-4 h-4" />
-                  Save as Secretary Draft
+                  <Copy className="w-4 h-4" />
+                  Copy Draft Text
                 </button>
-                <button
-                  type="button"
-                  disabled={saving}
-                  onClick={() => void handleSaveMinutes(true)}
-                  className="inline-flex items-center gap-1.5 px-4 py-2.5 min-h-[42px] rounded-xl bg-[#0E6B38] hover:bg-[#0B572D] text-white font-semibold cursor-pointer"
-                >
-                  <Send className="w-4 h-4" />
-                  {saving ? 'Saving...' : 'Submit to Chairperson for Approval'}
-                </button>
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={() => void handleSaveMinutes(false)}
+                    className="inline-flex items-center gap-1.5 px-4 py-2.5 min-h-[42px] rounded-xl border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#132018] font-semibold text-[#14231B] dark:text-[#EAF2EC] hover:bg-[#F3F6F3] cursor-pointer"
+                  >
+                    <FileText className="w-4 h-4" />
+                    Save as Secretary Draft
+                  </button>
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={() => void handleSaveMinutes(true)}
+                    className="inline-flex items-center gap-1.5 px-4 py-2.5 min-h-[42px] rounded-xl bg-[#0E6B38] hover:bg-[#0B572D] text-white font-semibold cursor-pointer"
+                  >
+                    <Send className="w-4 h-4" />
+                    {saving ? 'Saving...' : 'Submit to Chairperson for Approval'}
+                  </button>
+                </div>
               </div>
+              {copiedMsg && (
+                <div className="text-[11px] font-semibold text-[#0E6B38] dark:text-[#6EE7A0]">
+                  {copiedMsg}
+                </div>
+              )}
             </div>
           )}
         </div>

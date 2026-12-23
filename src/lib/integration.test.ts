@@ -38,12 +38,16 @@ import {
 import { buildWeeklyCooperativeTrends, getIsoMonday } from './ledgerTrends';
 import {
   buildConnectWhatsAppShareUrl,
+  computeConnectMeetingCountdown,
   computeUpdatedReconnectAttendance,
+  CONNECT_QUICK_REACTIONS,
   evaluateRecordingConsentGate,
   extractMeetingIdFromPathname,
   formatBytesHuman,
   formatDurationClock,
+  isConnectMeetingKeepAliveActive,
   parseMeetingIdFromInput,
+  setConnectMeetingKeepAlive,
 } from './connectHelpers';
 import {
   buildMeetingJoinUrl,
@@ -3453,5 +3457,62 @@ test('Success Allies Connect: Recording consent gate & reconnect attendance dedu
   assert.equal(formatBytesHuman(1536), '1.5 KB');
 });
 
+test('Success Allies Connect: 1-hour countdown timer, 10-minute blink warning, reactions & keepalive guard', () => {
+  // Schedule: 2027-01-11 21:10 EAT for 60 minutes (21:10 – 22:10 EAT)
+  // 21:10 EAT === 18:10 UTC; 22:01 EAT === 19:01 UTC; 22:12 EAT === 19:12 UTC
+  const beforeStart = computeConnectMeetingCountdown({
+    scheduledDate: '2027-01-11',
+    startTime: '21:10',
+    expectedDurationMinutes: 60,
+    nowMs: Date.UTC(2027, 0, 11, 18, 5, 0), // 21:05 EAT
+  });
+  assert.equal(beforeStart.status, 'before_start');
+  assert.equal(beforeStart.scheduledRangeLabel, '21:10 – 22:10 EAT');
+  assert.equal(beforeStart.isFinalTenMinutesWarning, false);
+
+  const midMeeting = computeConnectMeetingCountdown({
+    scheduledDate: '2027-01-11',
+    startTime: '21:10',
+    expectedDurationMinutes: 60,
+    nowMs: Date.UTC(2027, 0, 11, 18, 25, 0), // 21:25 EAT (45 min left)
+  });
+  assert.equal(midMeeting.status, 'active');
+  assert.equal(midMeeting.remainingSeconds, 2700);
+  assert.equal(midMeeting.formattedRemaining, '45:00 left');
+  assert.equal(midMeeting.isFinalTenMinutesWarning, false);
+
+  const finalTenMin = computeConnectMeetingCountdown({
+    scheduledDate: '2027-01-11',
+    startTime: '21:10',
+    expectedDurationMinutes: 60,
+    nowMs: Date.UTC(2027, 0, 11, 19, 1, 0), // 22:01 EAT (9 min left)
+  });
+  assert.equal(finalTenMin.status, 'warning_10min');
+  assert.equal(finalTenMin.remainingSeconds, 540);
+  assert.equal(finalTenMin.formattedRemaining, '09:00 left');
+  assert.equal(finalTenMin.isFinalTenMinutesWarning, true);
+
+  const overtime = computeConnectMeetingCountdown({
+    scheduledDate: '2027-01-11',
+    startTime: '21:10',
+    expectedDurationMinutes: 60,
+    nowMs: Date.UTC(2027, 0, 11, 19, 12, 0), // 22:12 EAT (+2m OT)
+  });
+  assert.equal(overtime.status, 'overtime');
+  assert.equal(overtime.formattedRemaining, '+02:00 OT');
+  assert.equal(overtime.isFinalTenMinutesWarning, true);
+
+  // Active meeting keepalive guard
+  assert.equal(isConnectMeetingKeepAliveActive(), false);
+  setConnectMeetingKeepAlive(true);
+  assert.equal(isConnectMeetingKeepAliveActive(), true);
+  setConnectMeetingKeepAlive(false);
+  assert.equal(isConnectMeetingKeepAliveActive(), false);
+
+  // Google Meet-style quick reactions list
+  assert.ok(CONNECT_QUICK_REACTIONS.includes('👍'));
+  assert.ok(CONNECT_QUICK_REACTIONS.includes('👎'));
+  assert.ok(CONNECT_QUICK_REACTIONS.includes('👏'));
+});
 
 

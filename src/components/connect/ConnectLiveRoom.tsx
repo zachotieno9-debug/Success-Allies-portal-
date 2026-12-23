@@ -14,22 +14,28 @@ import {
 import {
   AlertTriangle,
   Camera,
+  Captions,
   CheckCircle2,
   CircleDot,
+  Clock,
   Copy,
   Film,
+  Hand,
   Lock,
   MessageSquare,
   Mic,
   MicOff,
   MonitorUp,
   Pause,
+  PauseCircle,
   PhoneOff,
   Play,
+  PlayCircle,
   RefreshCw,
   Send,
   ShieldAlert,
   ShieldCheck,
+  Smile,
   Sparkles,
   Square,
   SwitchCamera,
@@ -51,8 +57,13 @@ import type {
   UserAccount,
 } from '../../types/portal';
 import {
+  computeConnectMeetingCountdown,
+  CONNECT_QUICK_REACTIONS,
   detectBrowserScreenShareSupport,
   evaluateRecordingConsentGate,
+  setConnectMeetingKeepAlive,
+  type ConnectFloatingReaction,
+  type ConnectTranscriptSegment,
 } from '../../lib/connectHelpers';
 import {
   executeConnectControlApi,
@@ -73,7 +84,7 @@ interface ConnectLiveRoomProps {
   consents: ConnectConsentRecord[];
   chatMessages: ConnectChatMessageRecord[];
   onLeaveRoom: () => void;
-  onOpenSavaMinutes: (meeting: ConnectMeetingRecord) => void;
+  onOpenSavaMinutes: (meeting: ConnectMeetingRecord, capturedTranscript?: string) => void;
 }
 
 interface RemoteTileState {
@@ -99,6 +110,23 @@ interface SyncedPresentationState {
   mode: 'stream_track' | 'url_sync';
   currentTime: number;
   updatedAtMs: number;
+}
+
+interface BrowserSpeechRecognitionInstance {
+  continuous: boolean;
+  interimResults: boolean;
+  lang: string;
+  onresult: ((ev: {
+    resultIndex: number;
+    results: ArrayLike<{
+      isFinal: boolean;
+      0: { transcript: string };
+    }>;
+  }) => void) | null;
+  onerror: ((ev: { error?: string }) => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
 }
 
 function RemoteVideoCanvas({
@@ -132,28 +160,129 @@ function RemoteVideoCanvas({
   );
 }
 
+/**
+ * Normalizes and levels incoming remote participant audio using a Web Audio
+ * highpass + dynamic range compressor + gain stage so soft speakers are boosted
+ * cleanly and loud peaks never blast listeners, with clean fallback to raw <audio>.
+ */
 function RemoteAudioElement({
   track,
   sinkId,
+  muted,
+  gainBoost,
 }: {
   track: RemoteTrack;
   sinkId: string;
+  muted: boolean;
+  gainBoost: number;
 }) {
-  const ref = useRef<HTMLAudioElement | null>(null);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const gainNodeRef = useRef<GainNode | null>(null);
 
   useEffect(() => {
-    const el = ref.current as (HTMLAudioElement & { setSinkId?: (id: string) => Promise<void> }) | null;
+    const el = audioRef.current as
+      | (HTMLAudioElement & { setSinkId?: (id: string) => Promise<void> })
+      | null;
     if (!el) return;
-    track.attach(el);
-    if (sinkId && typeof el.setSinkId === 'function') {
-      void el.setSinkId(sinkId).catch(() => undefined);
+
+    const mediaTrack = track.mediaStreamTrack;
+    const AudioCtx =
+      typeof window !== 'undefined'
+        ? (window.AudioContext ||
+            (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext)
+        : undefined;
+
+    if (!AudioCtx || !mediaTrack) {
+      track.attach(el);
+      el.muted = muted;
+      if (sinkId && typeof el.setSinkId === 'function') {
+        void el.setSinkId(sinkId).catch(() => undefined);
+      }
+      return () => {
+        track.detach(el);
+      };
     }
+
+    let ctx: AudioContext | null = null;
+    let source: MediaStreamAudioSourceNode | null = null;
+    let fallbackAttached = false;
+
+    try {
+      ctx = new AudioCtx();
+      const inputStream = new MediaStream([mediaTrack]);
+      source = ctx.createMediaStreamSource(inputStream);
+
+      const highpass = ctx.createBiquadFilter();
+      highpass.type = 'highpass';
+      highpass.frequency.value = 85;
+
+      const compressor = ctx.createDynamicsCompressor();
+      compressor.threshold.setValueAtTime(-24, ctx.currentTime);
+      compressor.knee.setValueAtTime(20, ctx.currentTime);
+      compressor.ratio.setValueAtTime(6, ctx.currentTime);
+      compressor.attack.setValueAtTime(0.004, ctx.currentTime);
+      compressor.release.setValueAtTime(0.22, ctx.currentTime);
+
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(muted ? 0 : gainBoost, ctx.currentTime);
+      gainNodeRef.current = gain;
+
+      const dest = ctx.createMediaStreamDestination();
+      source.connect(highpass);
+      highpass.connect(compressor);
+      compressor.connect(gain);
+      gain.connect(dest);
+
+      el.srcObject = dest.stream;
+      el.muted = muted;
+      if (ctx.state === 'suspended') {
+        void ctx.resume().catch(() => undefined);
+      }
+      void el.play().catch(() => undefined);
+
+      if (sinkId && typeof el.setSinkId === 'function') {
+        void el.setSinkId(sinkId).catch(() => undefined);
+      }
+    } catch {
+      fallbackAttached = true;
+      track.attach(el);
+      el.muted = muted;
+      if (sinkId && typeof el.setSinkId === 'function') {
+        void el.setSinkId(sinkId).catch(() => undefined);
+      }
+    }
+
     return () => {
-      track.detach(el);
+      gainNodeRef.current = null;
+      if (fallbackAttached) {
+        track.detach(el);
+      } else {
+        el.srcObject = null;
+      }
+      if (source) {
+        try {
+          source.disconnect();
+        } catch {
+          // Ignore disconnect errors
+        }
+      }
+      if (ctx && ctx.state !== 'closed') {
+        void ctx.close().catch(() => undefined);
+      }
     };
   }, [sinkId, track]);
 
-  return <audio ref={ref} autoPlay />;
+  useEffect(() => {
+    const el = audioRef.current;
+    if (el) {
+      el.muted = muted;
+    }
+    if (gainNodeRef.current) {
+      gainNodeRef.current.gain.value = muted ? 0 : gainBoost;
+    }
+  }, [gainBoost, muted]);
+
+  return <audio ref={audioRef} autoPlay playsInline />;
 }
 
 function qualityLabel(q: ConnectionQuality): { text: string; color: string } {
@@ -190,9 +319,20 @@ export function ConnectLiveRoom({
       new Room({
         adaptiveStream: true,
         dynacast: true,
+        audioCaptureDefaults: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+          channelCount: 1,
+          sampleRate: 48000,
+        },
+        publishDefaults: {
+          dtx: true,
+          red: true,
+        },
         reconnectPolicy: {
           nextRetryDelayInMs: (ctx) => {
-            if (ctx.retryCount > 6) return null;
+            if (ctx.retryCount > 8) return null;
             return Math.min(8000, 1000 * (ctx.retryCount + 1));
           },
         },
@@ -228,14 +368,38 @@ export function ConnectLiveRoom({
   const [remoteTiles, setRemoteTiles] = useState<RemoteTileState[]>([]);
   const [localQuality, setLocalQuality] = useState<ConnectionQuality>(ConnectionQuality.Good);
 
-  // Audio Outputs
+  // Balanced Audio Boost & Speaker Outputs
   const [audioOutputs, setAudioOutputs] = useState<MediaDeviceInfo[]>([]);
   const [selectedSinkId, setSelectedSinkId] = useState('');
+  const [speakerBoost, setSpeakerBoost] = useState<number>(1.25);
+
+  // Hold / Resume & Phone Call Interruption Protection
+  const [localHold, setLocalHold] = useState(false);
+  const [holdReason, setHoldReason] = useState<'manual' | 'phone_call' | ''>('');
+  const [heldParticipants, setHeldParticipants] = useState<Record<string, { held: boolean; name: string; reason: string }>>({});
+  const localHoldRef = useRef(false);
+  const intentionalMicMuteRef = useRef(false);
+  const wasMicOnBeforeHoldRef = useRef(true);
+  const wasCamOnBeforeHoldRef = useRef(false);
+
+  // Google Meet-style Reactions & Raised Hand
+  const [localHandRaised, setLocalHandRaised] = useState(false);
+  const [raisedHands, setRaisedHands] = useState<Record<string, { name: string; raisedAtMs: number }>>({});
+  const [floatingReactions, setFloatingReactions] = useState<ConnectFloatingReaction[]>([]);
+  const [showReactionTray, setShowReactionTray] = useState(false);
+
+  // 1-Hour Meeting Countdown Timer (ticks every second, blinks <= 10 min left)
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  // Live Browser Captions for SAVA Minutes
+  const [captionsActive, setCaptionsActive] = useState(false);
+  const [transcriptSegments, setTranscriptSegments] = useState<ConnectTranscriptSegment[]>([]);
+  const speechRecognitionRef = useRef<BrowserSpeechRecognitionInstance | null>(null);
 
   // Drawers & Modals
-  const [drawerTab, setDrawerTab] = useState<'none' | 'chat' | 'participants' | 'present' | 'controls'>(
-    'none'
-  );
+  const [drawerTab, setDrawerTab] = useState<
+    'none' | 'chat' | 'participants' | 'present' | 'controls'
+  >('none');
   const [chatInput, setChatInput] = useState('');
 
   // Video Presentation State
@@ -252,6 +416,247 @@ export function ConnectLiveRoom({
 
   const joinedSuccessfullyRef = useRef(false);
   const screenShareSupport = useMemo(() => detectBrowserScreenShareSupport(), []);
+
+  useEffect(() => {
+    localHoldRef.current = localHold;
+  }, [localHold]);
+
+  // Keep authenticated portal alive while in meeting room/waiting room so screen-off never kicks user out
+  useEffect(() => {
+    const keepAlive =
+      waitingAdmission ||
+      connState === ConnectionState.Connecting ||
+      connState === ConnectionState.Connected ||
+      connState === ConnectionState.Reconnecting;
+    setConnectMeetingKeepAlive(keepAlive);
+    return () => {
+      setConnectMeetingKeepAlive(false);
+    };
+  }, [connState, waitingAdmission]);
+
+  // 1-second timer tick for 1-hour meeting countdown
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  const countdown = useMemo(
+    () =>
+      computeConnectMeetingCountdown({
+        scheduledDate: meeting.scheduledDate,
+        startTime: meeting.startTime,
+        expectedDurationMinutes: meeting.expectedDurationMinutes || 60,
+        nowMs,
+      }),
+    [meeting.expectedDurationMinutes, meeting.scheduledDate, meeting.startTime, nowMs]
+  );
+
+  // Auto-prune floating reactions older than 4.5s
+  useEffect(() => {
+    if (floatingReactions.length === 0) return;
+    const id = window.setInterval(() => {
+      const cutoff = Date.now() - 4500;
+      setFloatingReactions((prev) => prev.filter((r) => r.sentAtMs > cutoff));
+    }, 600);
+    return () => window.clearInterval(id);
+  }, [floatingReactions.length]);
+
+  // Screen WakeLock + MediaSession + Silent Audio Keepalive so Android doesn't drop call when locked
+  useEffect(() => {
+    if (connState !== ConnectionState.Connected) return;
+
+    let wakeSentinel: { release?: () => Promise<void> } | null = null;
+    const requestWakeLock = async () => {
+      try {
+        const nav = navigator as Navigator & {
+          wakeLock?: { request: (type: 'screen') => Promise<{ release?: () => Promise<void> }> };
+        };
+        if (nav.wakeLock && document.visibilityState === 'visible') {
+          wakeSentinel = await nav.wakeLock.request('screen');
+        }
+      } catch {
+        // WakeLock optional on older browsers
+      }
+    };
+    void requestWakeLock();
+
+    const handleVisibilityRestore = () => {
+      if (document.visibilityState === 'visible') {
+        void requestWakeLock();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityRestore);
+
+    // Register MediaSession so mobile OS treats meeting as active audio call
+    try {
+      if ('mediaSession' in navigator) {
+        navigator.mediaSession.metadata = new MediaMetadata({
+          title: meeting.title,
+          artist: 'Success Allies Connect',
+          album: `${meeting.scheduledDate} · ${meeting.startTime} EAT`,
+        });
+        navigator.mediaSession.playbackState = localHold ? 'paused' : 'playing';
+      }
+    } catch {
+      // Optional API
+    }
+
+    // Silent audio keepalive prevents mobile WebRTC throttling when screen locks
+    let keepAliveCtx: AudioContext | null = null;
+    let osc: OscillatorNode | null = null;
+    try {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (AudioCtx) {
+        keepAliveCtx = new AudioCtx();
+        osc = keepAliveCtx.createOscillator();
+        const silentGain = keepAliveCtx.createGain();
+        silentGain.gain.value = 0.00001;
+        osc.connect(silentGain);
+        silentGain.connect(keepAliveCtx.destination);
+        osc.start();
+        keepAliveCtx.onstatechange = () => {
+          // Unexpected OS audio interruption (e.g., incoming GSM/WhatsApp call) triggers automatic Hold
+          if (
+            keepAliveCtx &&
+            (keepAliveCtx.state as string) === 'interrupted' &&
+            !localHoldRef.current
+          ) {
+            void engageHoldMode('phone_call');
+          }
+        };
+      }
+    } catch {
+      // Ignore Web Audio keepalive unavailability
+    }
+
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityRestore);
+      if (wakeSentinel?.release) {
+        void wakeSentinel.release().catch(() => undefined);
+      }
+      if (osc) {
+        try {
+          osc.stop();
+        } catch {
+          // Ignore
+        }
+      }
+      if (keepAliveCtx && keepAliveCtx.state !== 'closed') {
+        void keepAliveCtx.close().catch(() => undefined);
+      }
+    };
+  }, [connState, localHold, meeting.scheduledDate, meeting.startTime, meeting.title]);
+
+  const publishRoomPacket = useCallback(
+    async (payloadObj: Record<string, unknown>) => {
+      if (room.state !== ConnectionState.Connected) return;
+      const bytes = new TextEncoder().encode(JSON.stringify(payloadObj));
+      await room.localParticipant.publishData(bytes, { reliable: true }).catch(() => undefined);
+    },
+    [room]
+  );
+
+  const engageHoldMode = useCallback(
+    async (reason: 'manual' | 'phone_call') => {
+      if (localHoldRef.current) return;
+      localHoldRef.current = true;
+      wasMicOnBeforeHoldRef.current = micOn;
+      wasCamOnBeforeHoldRef.current = camOn;
+      setLocalHold(true);
+      setHoldReason(reason);
+
+      try {
+        intentionalMicMuteRef.current = true;
+        await room.localParticipant.setMicrophoneEnabled(false);
+        setMicOn(false);
+      } catch {
+        // Ignore
+      } finally {
+        window.setTimeout(() => {
+          intentionalMicMuteRef.current = false;
+        }, 400);
+      }
+
+      if (camOn) {
+        await room.localParticipant.setCameraEnabled(false).catch(() => undefined);
+        setCamOn(false);
+        setLocalCameraTrack(null);
+      }
+
+      await publishRoomPacket({
+        type: 'hold_state',
+        senderUid: currentUser.uid,
+        senderName: currentUser.displayName,
+        held: true,
+        reason,
+      });
+
+      setStatusNotice(
+        reason === 'phone_call'
+          ? 'Phone call or audio interruption detected — meeting automatically placed On Hold so you stay in the room. Tap Resume Meeting when ready.'
+          : 'Meeting placed On Hold. Your mic is muted and room audio is paused until you tap Resume Meeting.'
+      );
+    },
+    [camOn, currentUser.displayName, currentUser.uid, micOn, publishRoomPacket, room]
+  );
+
+  const resumeFromHoldMode = useCallback(async () => {
+    localHoldRef.current = false;
+    setLocalHold(false);
+    setHoldReason('');
+    setStatusNotice('');
+
+    if (wasMicOnBeforeHoldRef.current) {
+      try {
+        await room.localParticipant.setMicrophoneEnabled(true);
+        setMicOn(true);
+      } catch {
+        setStatusNotice('Microphone could not be auto-resumed. Tap Unmute if needed.');
+      }
+    }
+    if (wasCamOnBeforeHoldRef.current) {
+      try {
+        await room.localParticipant.setCameraEnabled(true, { facingMode });
+        setCamOn(true);
+        const camPub = room.localParticipant.getTrackPublication(Track.Source.Camera);
+        setLocalCameraTrack((camPub?.videoTrack as LocalVideoTrack) || null);
+      } catch {
+        // Stay audio-only if camera fails
+      }
+    }
+
+    await publishRoomPacket({
+      type: 'hold_state',
+      senderUid: currentUser.uid,
+      senderName: currentUser.displayName,
+      held: false,
+      reason: '',
+    });
+  }, [currentUser.displayName, currentUser.uid, facingMode, publishRoomPacket, room]);
+
+  // Monitor unexpected mic track mute/ended events from OS phone call interruption
+  useEffect(() => {
+    if (connState !== ConnectionState.Connected) return;
+    const micPub = room.localParticipant.getTrackPublication(Track.Source.Microphone);
+    const mediaTrack = micPub?.audioTrack?.mediaStreamTrack;
+    if (!mediaTrack) return;
+
+    const handleOsTrackMuteOrEnd = () => {
+      if (intentionalMicMuteRef.current || localHoldRef.current) return;
+      void engageHoldMode('phone_call');
+    };
+
+    mediaTrack.addEventListener('mute', handleOsTrackMuteOrEnd);
+    mediaTrack.addEventListener('ended', handleOsTrackMuteOrEnd);
+    return () => {
+      mediaTrack.removeEventListener('mute', handleOsTrackMuteOrEnd);
+      mediaTrack.removeEventListener('ended', handleOsTrackMuteOrEnd);
+    };
+  }, [connState, engageHoldMode, micOn, room]);
 
   const refreshRemoteTiles = useCallback(() => {
     const tiles: RemoteTileState[] = [];
@@ -311,14 +716,16 @@ export function ConnectLiveRoom({
       .catch(() => undefined);
   }, []);
 
-  // LiveKit Room Listeners
+  // LiveKit Room Listeners (Media, DataChannel Reactions, Hands, Hold, Captions, Presentations)
   useEffect(() => {
     const handleStateChanged = (state: ConnectionState) => {
       setConnState(state);
       if (state === ConnectionState.Reconnecting) {
-        setStatusNotice('Network interrupted — automatically reconnecting to Success Allies Connect...');
+        setStatusNotice(
+          'Network briefly interrupted — keeping your seat & reconnecting automatically...'
+        );
       } else if (state === ConnectionState.Connected) {
-        setStatusNotice('');
+        if (!localHoldRef.current) setStatusNotice('');
       }
     };
     const handleTrackChange = () => {
@@ -338,7 +745,17 @@ export function ConnectLiveRoom({
         const msg = JSON.parse(text) as {
           type?: string;
           presentation?: SyncedPresentationState;
+          id?: string;
+          senderUid?: string;
+          senderName?: string;
+          emoji?: string;
+          raised?: boolean;
+          targetUid?: string;
+          held?: boolean;
+          reason?: string;
+          segment?: ConnectTranscriptSegment;
         };
+
         if (msg.type === 'video_presentation_sync' && msg.presentation) {
           setSyncedPresentation(msg.presentation.active ? msg.presentation : null);
           const audienceEl = syncedAudienceVideoRef.current;
@@ -352,6 +769,54 @@ export function ConnectLiveRoom({
               audienceEl.pause();
             }
           }
+        } else if (msg.type === 'reaction' && msg.emoji && msg.senderUid && msg.senderName) {
+          const reactionItem: ConnectFloatingReaction = {
+            id: msg.id || `${msg.senderUid}_${Date.now()}`,
+            senderUid: msg.senderUid,
+            senderName: msg.senderName,
+            emoji: msg.emoji,
+            sentAtMs: Date.now(),
+          };
+          setFloatingReactions((prev) => [...prev.slice(-14), reactionItem]);
+        } else if (msg.type === 'hand_raise' && msg.senderUid) {
+          const uid = msg.senderUid;
+          setRaisedHands((prev) => {
+            const next = { ...prev };
+            if (msg.raised) {
+              next[uid] = { name: msg.senderName || 'Member', raisedAtMs: Date.now() };
+            } else {
+              delete next[uid];
+            }
+            return next;
+          });
+        } else if (msg.type === 'lower_hand_order' && msg.targetUid === currentUser.uid) {
+          setLocalHandRaised(false);
+          setRaisedHands((prev) => {
+            const next = { ...prev };
+            delete next[currentUser.uid];
+            return next;
+          });
+        } else if (msg.type === 'hold_state' && msg.senderUid) {
+          const uid = msg.senderUid;
+          setHeldParticipants((prev) => {
+            const next = { ...prev };
+            if (msg.held) {
+              next[uid] = {
+                held: true,
+                name: msg.senderName || 'Member',
+                reason: msg.reason || 'manual',
+              };
+            } else {
+              delete next[uid];
+            }
+            return next;
+          });
+        } else if (msg.type === 'caption_segment' && msg.segment) {
+          const seg = msg.segment;
+          setTranscriptSegments((prev) => {
+            if (prev.some((item) => item.id === seg.id)) return prev;
+            return [...prev.slice(-199), seg];
+          });
         }
       } catch {
         // Ignore malformed data packets
@@ -410,6 +875,17 @@ export function ConnectLiveRoom({
     };
   }, [currentUser, meeting.meetingId, refreshRemoteTiles, room]);
 
+  // Cleanup speech recognition on unmount
+  useEffect(() => {
+    return () => {
+      try {
+        speechRecognitionRef.current?.stop();
+      } catch {
+        // Ignore
+      }
+    };
+  }, []);
+
   // Heartbeat Attendance Accumulation every 45s while connected
   useEffect(() => {
     if (connState !== ConnectionState.Connected) return;
@@ -434,7 +910,6 @@ export function ConnectLiveRoom({
           aiTranscriptionConsent: aiChoice,
         });
 
-        // If recording is actively running and member declined recording, block joining recorded session or warn clearly
         if (meeting.recordingActive && recChoice !== 'granted') {
           setConnState(ConnectionState.Disconnected);
           setRoomError(
@@ -545,8 +1020,13 @@ export function ConnectLiveRoom({
   ]);
 
   const handleToggleMic = async () => {
+    if (localHold) {
+      await resumeFromHoldMode();
+      return;
+    }
     const next = !micOn;
     try {
+      intentionalMicMuteRef.current = !next;
       await room.localParticipant.setMicrophoneEnabled(next);
       setMicOn(next);
       void upsertConnectParticipantState({
@@ -561,6 +1041,10 @@ export function ConnectLiveRoom({
       }).catch(() => undefined);
     } catch {
       setStatusNotice('Could not toggle microphone. Verify Android/browser microphone permission.');
+    } finally {
+      window.setTimeout(() => {
+        intentionalMicMuteRef.current = false;
+      }, 400);
     }
   };
 
@@ -608,7 +1092,11 @@ export function ConnectLiveRoom({
       return;
     }
     if (!screenOn && !screenShareSupport.supported) {
-      setStatusNotice(screenShareSupport.reason);
+      setStatusNotice(
+        screenShareSupport.isAndroid
+          ? `${screenShareSupport.reason} Tap "Present Video" or open the AllyMember Companion app to present.`
+          : screenShareSupport.reason
+      );
       return;
     }
     const next = !screenOn;
@@ -629,22 +1117,144 @@ export function ConnectLiveRoom({
       const msg = err instanceof Error ? err.message : 'Screen share cancelled or unsupported.';
       setStatusNotice(
         screenShareSupport.isAndroid
-          ? `Android screen share notice: ${msg}. You can use Video Presentation to share a recorded clip instead.`
+          ? `Android screen share notice: ${msg}. You can use "Present Video" to share a recorded clip instead.`
           : msg
       );
+    }
+  };
+
+  const handleSendReaction = async (emoji: string) => {
+    const item: ConnectFloatingReaction = {
+      id: `${currentUser.uid}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      senderUid: currentUser.uid,
+      senderName: currentUser.displayName,
+      emoji,
+      sentAtMs: Date.now(),
+    };
+    setFloatingReactions((prev) => [...prev.slice(-14), item]);
+    setShowReactionTray(false);
+    await publishRoomPacket({
+      type: 'reaction',
+      ...item,
+    });
+  };
+
+  const handleToggleHandRaise = async () => {
+    const next = !localHandRaised;
+    setLocalHandRaised(next);
+    setRaisedHands((prev) => {
+      const copy = { ...prev };
+      if (next) {
+        copy[currentUser.uid] = { name: currentUser.displayName, raisedAtMs: Date.now() };
+      } else {
+        delete copy[currentUser.uid];
+      }
+      return copy;
+    });
+    await publishRoomPacket({
+      type: 'hand_raise',
+      senderUid: currentUser.uid,
+      senderName: currentUser.displayName,
+      raised: next,
+    });
+  };
+
+  const handleLowerParticipantHand = async (targetUid: string) => {
+    if (!canModerate) return;
+    setRaisedHands((prev) => {
+      const copy = { ...prev };
+      delete copy[targetUid];
+      return copy;
+    });
+    await publishRoomPacket({
+      type: 'lower_hand_order',
+      targetUid,
+    });
+    await publishRoomPacket({
+      type: 'hand_raise',
+      senderUid: targetUid,
+      raised: false,
+    });
+  };
+
+  const handleToggleLiveCaptions = () => {
+    if (captionsActive) {
+      try {
+        speechRecognitionRef.current?.stop();
+      } catch {
+        // Ignore
+      }
+      speechRecognitionRef.current = null;
+      setCaptionsActive(false);
+      return;
+    }
+
+    if (aiChoice !== 'granted') {
+      setStatusNotice('Enable SAVA AI Transcription Consent before activating Live Captions.');
+      return;
+    }
+
+    const win = window as unknown as {
+      SpeechRecognition?: new () => BrowserSpeechRecognitionInstance;
+      webkitSpeechRecognition?: new () => BrowserSpeechRecognitionInstance;
+    };
+    const SpeechRec = win.SpeechRecognition || win.webkitSpeechRecognition;
+    if (!SpeechRec) {
+      setStatusNotice(
+        'Live voice captions are not supported on this browser. Use Android Chrome or paste notes in SAVA Minutes.'
+      );
+      return;
+    }
+
+    const rec = new SpeechRec();
+    rec.continuous = true;
+    rec.interimResults = false;
+    rec.lang = 'en-KE';
+
+    rec.onresult = (event) => {
+      for (let i = event.resultIndex; i < event.results.length; i += 1) {
+        const res = event.results[i];
+        if (!res.isFinal) continue;
+        const phrase = String(res[0]?.transcript || '').trim();
+        if (phrase.length < 3) continue;
+        const eatClock = new Date(Date.now() + 3 * 3600 * 1000).toISOString().slice(11, 19);
+        const seg: ConnectTranscriptSegment = {
+          id: `${currentUser.uid}_${Date.now()}_${i}`,
+          speakerUid: currentUser.uid,
+          speakerName: currentUser.displayName,
+          text: phrase,
+          timestampEat: `${eatClock} EAT`,
+          createdAtMs: Date.now(),
+        };
+        setTranscriptSegments((prev) => [...prev.slice(-199), seg]);
+        void publishRoomPacket({ type: 'caption_segment', segment: seg });
+      }
+    };
+
+    rec.onerror = () => {
+      setCaptionsActive(false);
+    };
+
+    rec.onend = () => {
+      setCaptionsActive(false);
+    };
+
+    try {
+      rec.start();
+      speechRecognitionRef.current = rec;
+      setCaptionsActive(true);
+      setStatusNotice('Live SAVA captions started. Spoken points are captured for Secretary Minutes.');
+    } catch {
+      setStatusNotice('Could not start speech captions on this browser.');
     }
   };
 
   const broadcastPresentationSync = useCallback(
     async (state: SyncedPresentationState) => {
       setSyncedPresentation(state.active ? state : null);
-      if (room.state !== ConnectionState.Connected) return;
-      const payload = new TextEncoder().encode(
-        JSON.stringify({ type: 'video_presentation_sync', presentation: state })
-      );
-      await room.localParticipant.publishData(payload, { reliable: true });
+      await publishRoomPacket({ type: 'video_presentation_sync', presentation: state });
     },
-    [room]
+    [publishRoomPacket]
   );
 
   const handleStopPresentation = async () => {
@@ -686,7 +1296,6 @@ export function ConnectLiveRoom({
     setLocalPresentationUrl(objUrl);
     setLocalPresentationTitle(file.name);
 
-    // Wait a tick for video element to load metadata, then captureStream into LiveKit
     window.setTimeout(async () => {
       const vid = localPresentationVideoRef.current as
         | (HTMLVideoElement & { captureStream?: () => MediaStream; mozCaptureStream?: () => MediaStream })
@@ -805,7 +1414,23 @@ export function ConnectLiveRoom({
     }
   };
 
+  const compiledLiveTranscript = useMemo(() => {
+    const captionLines = transcriptSegments.map(
+      (s) => `[${s.timestampEat}] ${s.speakerName}: ${s.text}`
+    );
+    const chatLines = chatMessages
+      .filter((c) => c.meetingId === meeting.meetingId && c.message.trim())
+      .map((c) => `[Chat · ${c.sentAtIso.slice(11, 16)} UTC] ${c.senderName}: ${c.message}`);
+    return [...captionLines, ...chatLines].join('\n');
+  }, [chatMessages, meeting.meetingId, transcriptSegments]);
+
   const handleLeave = async () => {
+    setConnectMeetingKeepAlive(false);
+    try {
+      speechRecognitionRef.current?.stop();
+    } catch {
+      // Ignore
+    }
     if (publishedPresentationTracksRef.current.video || publishedPresentationTracksRef.current.audio) {
       await handleStopPresentation().catch(() => undefined);
     }
@@ -827,6 +1452,7 @@ export function ConnectLiveRoom({
         user: currentUser,
         completed: true,
       }).catch(() => undefined);
+      setConnectMeetingKeepAlive(false);
       await room.disconnect().catch(() => undefined);
       onLeaveRoom();
     } catch (err: unknown) {
@@ -870,6 +1496,7 @@ export function ConnectLiveRoom({
   const myQualityBadge = qualityLabel(localQuality);
   const participantCount =
     connState === ConnectionState.Connected ? remoteTiles.length + 1 : remoteTiles.length;
+  const activeHandList = Object.entries(raisedHands);
 
   // Screen 1: Pre-Join Consent & Audio-Only Option
   if (!consentConfirmed || (connState === ConnectionState.Disconnected && !waitingAdmission)) {
@@ -885,7 +1512,7 @@ export function ConnectLiveRoom({
               {meeting.title}
             </h3>
             <p className="text-xs text-[#4B5E52] dark:text-[#9DB0A2] mt-0.5">
-              {meeting.scheduledDate} at {meeting.startTime} (EAT) · Hosted by {meeting.createdByName}
+              {meeting.scheduledDate} · {countdown.scheduledRangeLabel} · Hosted by {meeting.createdByName}
             </p>
           </div>
           <button
@@ -904,14 +1531,13 @@ export function ConnectLiveRoom({
           </div>
         )}
 
-        {/* Explicit Recording & AI Consents */}
         <div className="space-y-3 rounded-xl border border-[#DCE5DC] dark:border-[#2A3D30] p-4 bg-[#FAFAF8] dark:bg-[#132018]">
           <div className="font-semibold text-xs text-[#14231B] dark:text-[#EAF2EC] flex items-center gap-1.5">
             <ShieldCheck className="w-4 h-4 text-[#0E6B38] dark:text-[#6EE7A0]" />
             Privacy &amp; Recording Consent Preferences
           </div>
           <p className="text-[11px] text-[#4B5E52] dark:text-[#9DB0A2]">
-            Success Allies Connect never records silently. You may change or withdraw consent at any time inside the room.
+            Success Allies Connect never records silently. Voice equalizer, background lock protection, reactions, and Hold Mode are active automatically.
           </p>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
@@ -1010,17 +1636,23 @@ export function ConnectLiveRoom({
   }
 
   return (
-    <div className="rounded-2xl border border-[#2A3D30] bg-[#0F1A13] text-[#EAF2EC] overflow-hidden flex flex-col min-h-[76vh]">
-      {/* Hidden Remote Audio Renderers */}
+    <div className="rounded-2xl border border-[#2A3D30] bg-[#0F1A13] text-[#EAF2EC] overflow-hidden flex flex-col min-h-[76vh] relative">
+      {/* Hidden Remote Balanced Audio Renderers (Dynamics Compressor + Gain Leveling) */}
       <div className="hidden" aria-hidden="true">
         {remoteTiles.flatMap((tile) =>
           tile.audioTracks.map((track) => (
-            <RemoteAudioElement key={track.sid} track={track} sinkId={selectedSinkId} />
+            <RemoteAudioElement
+              key={track.sid}
+              track={track}
+              sinkId={selectedSinkId}
+              muted={localHold}
+              gainBoost={speakerBoost}
+            />
           ))
         )}
       </div>
 
-      {/* Top Meeting Bar */}
+      {/* Top Meeting Bar + 1-Hour Countdown Clock */}
       <div className="px-4 py-3 bg-[#15241A] border-b border-[#2A3D30] flex flex-wrap items-center justify-between gap-2 text-xs">
         <div className="flex items-center gap-2.5 min-w-0">
           <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#0E6B38] text-white font-bold text-[11px]">
@@ -1041,6 +1673,22 @@ export function ConnectLiveRoom({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {/* 1-Hour Countdown Badge — Blinks in Final 10 Minutes */}
+          <div
+            title={`Scheduled slot: ${countdown.scheduledRangeLabel}`}
+            className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg border font-mono-num text-[11px] font-bold ${
+              countdown.isFinalTenMinutesWarning
+                ? 'bg-red-600/25 border-red-400 text-red-200 animate-pulse'
+                : 'bg-[#1E3125] border-[#2A3D30] text-[#6EE7A0]'
+            }`}
+          >
+            <Clock className="w-3.5 h-3.5" />
+            <span>{countdown.formattedRemaining}</span>
+            <span className="hidden md:inline font-normal text-[#9DB0A2]">
+              ({countdown.scheduledRangeLabel})
+            </span>
+          </div>
+
           {meeting.recordingActive && (
             <div className="inline-flex items-center gap-2 px-3 py-1 rounded-lg bg-red-600/20 border border-red-500/60 text-red-200 font-bold animate-pulse">
               <CircleDot className="w-3.5 h-3.5 text-red-400" />
@@ -1067,18 +1715,81 @@ export function ConnectLiveRoom({
           {(isChairOrAdmin || isSecretary) && (
             <button
               type="button"
-              onClick={() => onOpenSavaMinutes(meeting)}
+              onClick={() => onOpenSavaMinutes(meeting, compiledLiveTranscript)}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#1E3125] hover:bg-[#274030] border border-emerald-700/60 text-[#6EE7A0] text-[11px] font-semibold cursor-pointer"
             >
               <Sparkles className="w-3.5 h-3.5" />
-              SAVA Minutes
+              SAVA Minutes {transcriptSegments.length > 0 ? `(${transcriptSegments.length})` : ''}
             </button>
           )}
         </div>
       </div>
 
+      {/* 10-Minute Final Wrap-Up Warning Banner */}
+      {countdown.isFinalTenMinutesWarning && (
+        <div className="px-4 py-2 bg-red-950/75 border-b border-red-500/60 text-red-100 text-xs flex items-center justify-between gap-2 animate-pulse">
+          <div className="flex items-center gap-2 font-semibold">
+            <Clock className="w-4 h-4 shrink-0 text-red-300" />
+            <span>
+              {countdown.status === 'overtime'
+                ? `Scheduled 1-hour meeting window (${countdown.scheduledRangeLabel}) has elapsed — please wrap up & take Closing Prayer.`
+                : `Final 10-Minute Wrap-Up Alert (${countdown.formattedRemaining}) — presenters please summarize points before ${countdown.scheduledRangeLabel.split('–')[1]?.trim() || 'close'}.`}
+            </span>
+          </div>
+        </div>
+      )}
+
+      {/* Local On Hold Banner with Instant Resume */}
+      {localHold && (
+        <div className="px-4 py-2.5 bg-amber-900/70 border-b border-amber-500/60 text-amber-100 text-xs flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 font-semibold">
+            <PauseCircle className="w-4 h-4 text-amber-300 shrink-0" />
+            <span>
+              {holdReason === 'phone_call'
+                ? 'Meeting automatically On Hold (phone call interruption detected). You are still in the meeting.'
+                : 'You are currently On Hold. Mic and meeting audio are paused without leaving the meeting.'}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => void resumeFromHoldMode()}
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#0E6B38] hover:bg-[#0B572D] text-white font-bold cursor-pointer"
+          >
+            <PlayCircle className="w-4 h-4" />
+            Resume Meeting
+          </button>
+        </div>
+      )}
+
+      {/* Raised Hands Banner */}
+      {activeHandList.length > 0 && (
+        <div className="px-4 py-2 bg-[#1D2D21] border-b border-amber-600/40 text-amber-200 text-xs flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Hand className="w-4 h-4 text-amber-400 shrink-0" />
+            <span>
+              Raised Hand ({activeHandList.length}):{' '}
+              <strong>{activeHandList.map(([, v]) => v.name).join(', ')}</strong>
+            </span>
+          </div>
+          {canModerate && (
+            <div className="flex flex-wrap gap-1.5">
+              {activeHandList.map(([uid, info]) => (
+                <button
+                  key={uid}
+                  type="button"
+                  onClick={() => void handleLowerParticipantHand(uid)}
+                  className="px-2 py-0.5 rounded bg-amber-500/20 border border-amber-400/50 text-[11px] hover:bg-amber-500/30 cursor-pointer"
+                >
+                  Lower {info.name.split(' ')[0]}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Status Notice Banner */}
-      {statusNotice && (
+      {statusNotice && !localHold && (
         <div className="px-4 py-2 bg-amber-950/60 border-b border-amber-700/50 text-amber-200 text-xs flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <AlertTriangle className="w-4 h-4 shrink-0 text-amber-400" />
@@ -1098,7 +1809,8 @@ export function ConnectLiveRoom({
       {canModerate && waitingMembers.length > 0 && (
         <div className="px-4 py-2.5 bg-emerald-950/60 border-b border-emerald-800 flex flex-wrap items-center justify-between gap-2 text-xs">
           <span className="font-semibold text-[#6EE7A0]">
-            {waitingMembers.length} verified member(s) waiting in lobby: {waitingMembers.map((w) => w.memberName).join(', ')}
+            {waitingMembers.length} verified member(s) waiting in lobby:{' '}
+            {waitingMembers.map((w) => w.memberName).join(', ')}
           </span>
           <div className="flex flex-wrap items-center gap-2">
             {waitingMembers.map((w) => (
@@ -1122,10 +1834,27 @@ export function ConnectLiveRoom({
         </div>
       )}
 
+      {/* Floating Google-Meet Style Emoji Reactions Overlay */}
+      {floatingReactions.length > 0 && (
+        <div
+          aria-live="polite"
+          className="pointer-events-none absolute bottom-24 left-4 z-30 flex flex-col gap-1.5"
+        >
+          {floatingReactions.slice(-6).map((rx) => (
+            <div
+              key={rx.id}
+              className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-black/75 border border-white/15 text-xs text-white shadow-lg animate-bounce"
+            >
+              <span className="text-base leading-none">{rx.emoji}</span>
+              <span className="font-semibold">{rx.senderName}</span>
+            </div>
+          ))}
+        </div>
+      )}
+
       {/* Main Stage + Optional Side Drawer */}
       <div className="flex-1 flex flex-col lg:flex-row min-h-0">
         <div className="flex-1 p-3 sm:p-4 flex flex-col gap-3 overflow-y-auto">
-          {/* Active Screen Share / Video Presentation Spotlight */}
           {activeScreenShareTile?.screenTrack && (
             <div className="rounded-xl border border-emerald-700/60 bg-black overflow-hidden">
               <div className="px-3 py-1.5 bg-[#15241A] text-xs font-semibold flex items-center justify-between">
@@ -1158,7 +1887,7 @@ export function ConnectLiveRoom({
             </div>
           )}
 
-          {/* Responsive 10-15+ Participant Video Grid */}
+          {/* Responsive Video Grid */}
           <div
             className={`grid gap-3 flex-1 ${
               participantCount <= 1
@@ -1171,8 +1900,16 @@ export function ConnectLiveRoom({
             }`}
           >
             {/* Local Participant Tile */}
-            <div className="relative rounded-xl border border-[#2A3D30] bg-[#16261C] overflow-hidden min-h-[180px] flex items-center justify-center">
-              {camOn && localCameraTrack ? (
+            <div
+              className={`relative rounded-xl border bg-[#16261C] overflow-hidden min-h-[180px] flex items-center justify-center ${
+                localHold
+                  ? 'border-amber-500 ring-2 ring-amber-500/40'
+                  : localHandRaised
+                    ? 'border-amber-400'
+                    : 'border-[#2A3D30]'
+              }`}
+            >
+              {camOn && localCameraTrack && !localHold ? (
                 <RemoteVideoCanvas track={localCameraTrack} muted />
               ) : (
                 <div className="flex flex-col items-center gap-2 p-4 text-center">
@@ -1180,8 +1917,23 @@ export function ConnectLiveRoom({
                     {currentUser.displayName.slice(0, 2).toUpperCase()}
                   </div>
                   <span className="text-xs text-[#9DB0A2]">
-                    {camOn ? 'Initializing camera...' : 'Audio-Only Mode'}
+                    {localHold ? 'On Hold' : camOn ? 'Initializing camera...' : 'Audio-Only Mode'}
                   </span>
+                </div>
+              )}
+
+              {(localHandRaised || localHold) && (
+                <div className="absolute top-2 left-2 flex flex-wrap gap-1.5">
+                  {localHandRaised && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500 text-black text-[10px] font-bold">
+                      <Hand className="w-3 h-3" /> Hand Raised
+                    </span>
+                  )}
+                  {localHold && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-600 text-white text-[10px] font-bold">
+                      <PauseCircle className="w-3 h-3" /> On Hold
+                    </span>
+                  )}
                 </div>
               )}
 
@@ -1190,7 +1942,7 @@ export function ConnectLiveRoom({
                   {currentUser.displayName} (You · {currentUser.role})
                 </span>
                 <span className="shrink-0">
-                  {micOn ? (
+                  {micOn && !localHold ? (
                     <Mic className="w-3.5 h-3.5 text-emerald-400" />
                   ) : (
                     <MicOff className="w-3.5 h-3.5 text-red-400" />
@@ -1202,23 +1954,46 @@ export function ConnectLiveRoom({
             {/* Remote Participant Tiles */}
             {remoteTiles.map((tile) => {
               const rq = qualityLabel(tile.quality);
+              const tileHand = Boolean(raisedHands[tile.identity]);
+              const tileHold = Boolean(heldParticipants[tile.identity]?.held);
               return (
                 <div
                   key={tile.identity}
                   className={`relative rounded-xl border bg-[#16261C] overflow-hidden min-h-[180px] flex items-center justify-center ${
-                    tile.isSpeaking
-                      ? 'border-[#4FBF7A] ring-2 ring-[#4FBF7A]/50'
-                      : 'border-[#2A3D30]'
+                    tileHold
+                      ? 'border-amber-500 ring-2 ring-amber-500/40'
+                      : tile.isSpeaking
+                        ? 'border-[#4FBF7A] ring-2 ring-[#4FBF7A]/50'
+                        : tileHand
+                          ? 'border-amber-400'
+                          : 'border-[#2A3D30]'
                   }`}
                 >
-                  {tile.cameraTrack && !tile.videoMuted ? (
+                  {tile.cameraTrack && !tile.videoMuted && !tileHold ? (
                     <RemoteVideoCanvas track={tile.cameraTrack} muted />
                   ) : (
                     <div className="flex flex-col items-center gap-2 p-4 text-center">
                       <div className="w-14 h-14 rounded-full bg-[#223528] border border-[#3B5944] text-[#EAF2EC] font-display font-bold text-lg flex items-center justify-center">
                         {tile.name.slice(0, 2).toUpperCase()}
                       </div>
-                      <span className="text-[11px] text-[#9DB0A2]">Camera off</span>
+                      <span className="text-[11px] text-[#9DB0A2]">
+                        {tileHold ? 'On Hold (Call / Break)' : 'Camera off'}
+                      </span>
+                    </div>
+                  )}
+
+                  {(tileHand || tileHold) && (
+                    <div className="absolute top-2 left-2 flex flex-wrap gap-1">
+                      {tileHand && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500 text-black text-[10px] font-bold">
+                          <Hand className="w-3 h-3" /> Hand Raised
+                        </span>
+                      )}
+                      {tileHold && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-600 text-white text-[10px] font-bold">
+                          <PauseCircle className="w-3 h-3" /> On Hold
+                        </span>
+                      )}
                     </div>
                   )}
 
@@ -1231,7 +2006,7 @@ export function ConnectLiveRoom({
                       {tile.name} · <span className="capitalize text-[#9DB0A2]">{tile.role}</span>
                     </span>
                     <span className="shrink-0">
-                      {tile.audioMuted ? (
+                      {tile.audioMuted || tileHold ? (
                         <MicOff className="w-3.5 h-3.5 text-red-400" />
                       ) : (
                         <Mic className="w-3.5 h-3.5 text-emerald-400" />
@@ -1242,9 +2017,33 @@ export function ConnectLiveRoom({
               );
             })}
           </div>
+
+          {/* Live Captions Strip if Active */}
+          {captionsActive && (
+            <div className="rounded-xl bg-[#15241A] border border-[#2A3D30] px-3.5 py-2.5 text-xs space-y-1">
+              <div className="flex items-center justify-between text-[11px] font-semibold text-[#6EE7A0]">
+                <span className="inline-flex items-center gap-1.5">
+                  <Captions className="w-3.5 h-3.5" />
+                  Live SAVA Minutes Captions ({transcriptSegments.length} lines captured)
+                </span>
+                <button
+                  type="button"
+                  onClick={handleToggleLiveCaptions}
+                  className="underline text-[#9DB0A2] hover:text-white cursor-pointer"
+                >
+                  Stop Captions
+                </button>
+              </div>
+              <p className="text-[#EAF2EC] line-clamp-2">
+                {transcriptSegments.length > 0
+                  ? `${transcriptSegments[transcriptSegments.length - 1].speakerName}: "${transcriptSegments[transcriptSegments.length - 1].text}"`
+                  : 'Listening to active meeting speech for SAVA Minutes...'}
+              </p>
+            </div>
+          )}
         </div>
 
-        {/* Collapsible Side Drawer (Chat / Participants / Video Presentation / Leadership Controls) */}
+        {/* Collapsible Side Drawer */}
         {drawerTab !== 'none' && (
           <aside className="w-full lg:w-80 xl:w-96 border-t lg:border-t-0 lg:border-l border-[#2A3D30] bg-[#15241A] flex flex-col max-h-[460px] lg:max-h-none">
             <div className="px-4 py-3 border-b border-[#2A3D30] flex items-center justify-between text-xs font-bold">
@@ -1255,7 +2054,7 @@ export function ConnectLiveRoom({
                     ? `Participants (${participantCount})`
                     : drawerTab === 'present'
                       ? 'Video Presentation Studio'
-                      : 'Chairperson & Host Controls'}
+                      : 'Audio Equalizer & Host Controls'}
               </span>
               <button
                 type="button"
@@ -1322,10 +2121,16 @@ export function ConnectLiveRoom({
               <div className="flex-1 overflow-y-auto p-3 space-y-2 text-xs">
                 <div className="rounded-xl bg-[#1E3125] p-3 flex items-center justify-between">
                   <div>
-                    <div className="font-bold">{currentUser.displayName} (You)</div>
+                    <div className="font-bold flex items-center gap-1.5">
+                      <span>{currentUser.displayName} (You)</span>
+                      {localHandRaised && <Hand className="w-3.5 h-3.5 text-amber-400" />}
+                      {localHold && <PauseCircle className="w-3.5 h-3.5 text-amber-400" />}
+                    </div>
                     <div className="text-[11px] text-[#9DB0A2] capitalize">{currentUser.role}</div>
                   </div>
-                  <span className="text-[11px] text-[#6EE7A0] font-semibold">Connected</span>
+                  <span className="text-[11px] text-[#6EE7A0] font-semibold">
+                    {localHold ? 'On Hold' : 'Connected'}
+                  </span>
                 </div>
                 {remoteTiles.map((tile) => (
                   <div
@@ -1333,11 +2138,27 @@ export function ConnectLiveRoom({
                     className="rounded-xl bg-[#1E3125] p-3 flex items-center justify-between gap-2"
                   >
                     <div className="min-w-0">
-                      <div className="font-semibold truncate">{tile.name}</div>
+                      <div className="font-semibold truncate flex items-center gap-1.5">
+                        <span>{tile.name}</span>
+                        {raisedHands[tile.identity] && <Hand className="w-3.5 h-3.5 text-amber-400" />}
+                        {heldParticipants[tile.identity]?.held && (
+                          <PauseCircle className="w-3.5 h-3.5 text-amber-400" />
+                        )}
+                      </div>
                       <div className="text-[11px] text-[#9DB0A2] capitalize">{tile.role}</div>
                     </div>
                     {canModerate && (
                       <div className="flex items-center gap-1.5 shrink-0">
+                        {raisedHands[tile.identity] && (
+                          <button
+                            type="button"
+                            onClick={() => void handleLowerParticipantHand(tile.identity)}
+                            title="Lower raised hand"
+                            className="p-1.5 rounded-lg bg-[#0F1A13] hover:bg-[#274030] text-amber-300 cursor-pointer"
+                          >
+                            <Hand className="w-3.5 h-3.5" />
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() =>
@@ -1477,6 +2298,37 @@ export function ConnectLiveRoom({
 
             {drawerTab === 'controls' && (
               <div className="flex-1 overflow-y-auto p-3.5 space-y-3 text-xs">
+                {/* Automatic Voice Equalizer Level */}
+                <div className="space-y-2 rounded-xl bg-[#1E3125] p-3 border border-[#2A3D30]">
+                  <div className="font-semibold flex items-center gap-1.5">
+                    <Volume2 className="w-4 h-4 text-[#6EE7A0]" />
+                    Balanced Voice Equalizer
+                  </div>
+                  <p className="text-[11px] text-[#9DB0A2]">
+                    Dynamic voice compression is active to lift quiet speakers and level loud peaks automatically.
+                  </p>
+                  <div className="flex gap-1.5">
+                    {[
+                      { label: 'Normal (100%)', val: 1.0 },
+                      { label: 'Balanced (125%)', val: 1.25 },
+                      { label: 'Loud Boost (160%)', val: 1.6 },
+                    ].map((opt) => (
+                      <button
+                        key={opt.val}
+                        type="button"
+                        onClick={() => setSpeakerBoost(opt.val)}
+                        className={`flex-1 py-1.5 px-2 rounded-lg text-[11px] font-semibold cursor-pointer ${
+                          speakerBoost === opt.val
+                            ? 'bg-[#0E6B38] text-white'
+                            : 'bg-[#0F1A13] border border-[#2A3D30] text-[#9DB0A2]'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
                 {/* Audio Speaker Output Selection */}
                 {audioOutputs.length > 0 && (
                   <div className="space-y-1.5 rounded-xl bg-[#1E3125] p-3">
@@ -1580,19 +2432,36 @@ export function ConnectLiveRoom({
         )}
       </div>
 
+      {/* Quick Emoji Reaction Tray Popover */}
+      {showReactionTray && (
+        <div className="px-3 py-2 bg-[#1A2D21] border-t border-[#2A3D30] flex items-center justify-center gap-2">
+          {CONNECT_QUICK_REACTIONS.map((emoji) => (
+            <button
+              key={emoji}
+              type="button"
+              onClick={() => void handleSendReaction(emoji)}
+              className="w-10 h-10 rounded-xl bg-[#132219] hover:bg-[#274030] border border-[#2A3D30] text-lg flex items-center justify-center cursor-pointer transition-transform active:scale-95"
+              title={`Send ${emoji} reaction`}
+            >
+              {emoji}
+            </button>
+          ))}
+        </div>
+      )}
+
       {/* Large Android-Friendly Bottom Controls Dock */}
-      <div className="px-3 py-3 bg-[#15241A] border-t border-[#2A3D30] flex flex-wrap items-center justify-center gap-2 sm:gap-3">
+      <div className="px-3 py-3 bg-[#15241A] border-t border-[#2A3D30] flex flex-wrap items-center justify-center gap-2 sm:gap-2.5">
         <button
           type="button"
           onClick={() => void handleToggleMic()}
           className={`inline-flex items-center gap-1.5 px-3.5 py-2.5 min-h-[46px] rounded-xl text-xs font-bold cursor-pointer ${
-            micOn
+            micOn && !localHold
               ? 'bg-[#1E3125] hover:bg-[#274030] text-white'
               : 'bg-red-600 hover:bg-red-700 text-white'
           }`}
         >
-          {micOn ? <Mic className="w-4 h-4" /> : <MicOff className="w-4 h-4" />}
-          <span>{micOn ? 'Mute' : 'Unmute'}</span>
+          {micOn && !localHold ? <Mic className="w-4 h-4" /> : <MicOff className="w-4 h-4" />}
+          <span>{micOn && !localHold ? 'Mute' : 'Unmute'}</span>
         </button>
 
         <button
@@ -1617,6 +2486,64 @@ export function ConnectLiveRoom({
           >
             <SwitchCamera className="w-4 h-4" />
             <span className="hidden sm:inline">Flip Cam</span>
+          </button>
+        )}
+
+        {/* Hold / Resume Meeting Button */}
+        <button
+          type="button"
+          onClick={() => void (localHold ? resumeFromHoldMode() : engageHoldMode('manual'))}
+          className={`inline-flex items-center gap-1.5 px-3.5 py-2.5 min-h-[46px] rounded-xl text-xs font-bold cursor-pointer ${
+            localHold
+              ? 'bg-amber-600 hover:bg-amber-700 text-white'
+              : 'bg-[#1E3125] hover:bg-[#274030] text-white'
+          }`}
+        >
+          {localHold ? <PlayCircle className="w-4 h-4" /> : <PauseCircle className="w-4 h-4" />}
+          <span>{localHold ? 'Resume' : 'Hold'}</span>
+        </button>
+
+        {/* Raise / Lower Hand */}
+        <button
+          type="button"
+          onClick={() => void handleToggleHandRaise()}
+          className={`inline-flex items-center gap-1.5 px-3.5 py-2.5 min-h-[46px] rounded-xl text-xs font-bold cursor-pointer ${
+            localHandRaised
+              ? 'bg-amber-500 text-black'
+              : 'bg-[#1E3125] hover:bg-[#274030] text-white'
+          }`}
+        >
+          <Hand className="w-4 h-4" />
+          <span className="hidden sm:inline">{localHandRaised ? 'Lower Hand' : 'Raise Hand'}</span>
+        </button>
+
+        {/* Emoji Reactions */}
+        <button
+          type="button"
+          onClick={() => setShowReactionTray((s) => !s)}
+          className={`inline-flex items-center gap-1.5 px-3.5 py-2.5 min-h-[46px] rounded-xl text-xs font-bold cursor-pointer ${
+            showReactionTray
+              ? 'bg-[#0E6B38] text-white'
+              : 'bg-[#1E3125] hover:bg-[#274030] text-white'
+          }`}
+        >
+          <Smile className="w-4 h-4" />
+          <span className="hidden sm:inline">React</span>
+        </button>
+
+        {/* Live SAVA Captions */}
+        {(isChairOrAdmin || isSecretary) && (
+          <button
+            type="button"
+            onClick={handleToggleLiveCaptions}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-2.5 min-h-[46px] rounded-xl text-xs font-bold cursor-pointer ${
+              captionsActive
+                ? 'bg-[#0E6B38] text-white'
+                : 'bg-[#1E3125] hover:bg-[#274030] text-white'
+            }`}
+          >
+            <Captions className="w-4 h-4" />
+            <span className="hidden sm:inline">{captionsActive ? 'Captions On' : 'Captions'}</span>
           </button>
         )}
 

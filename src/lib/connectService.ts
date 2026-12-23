@@ -10,16 +10,32 @@ import {
 import { auth } from './firebaseAuth';
 import { db } from './firebase';
 import type {
+  AttendanceCheckInRecord,
   ConnectConsentDecision,
   ConnectMeetingRecord,
   ConnectReadinessStatus,
   ConnectSavaMinutesDraft,
+  DirectoryMember,
+  MeetingRecord,
+  MeetingResponseRecord,
+  MinutesRecord,
   UserAccount,
 } from '../types/portal';
 import {
   computeAttendanceDurationDelta,
   computeUpdatedReconnectAttendance,
 } from './connectHelpers';
+import {
+  deriveAttendanceRosterForDate,
+  formatFormalMinutes,
+  generateNextMeetingCode,
+} from './minutesGenerator';
+import {
+  createInAppNotification,
+  queueSmsDispatchLog,
+  saveMeeting,
+  saveMinutes,
+} from './portalService';
 
 function getConnectApiUrl(path: string): string {
   const base = (import.meta.env.VITE_CONNECT_API_BASE || '').replace(/\/+$/, '');
@@ -383,6 +399,69 @@ export async function sendConnectChatMessage(params: {
   });
 }
 
+export async function notifySecretaryConnectMinutesReady(params: {
+  meeting: ConnectMeetingRecord;
+  actor: UserAccount;
+  directory?: DirectoryMember[];
+  meetingCode: string;
+}): Promise<void> {
+  const secTargets = (params.directory || []).filter(
+    (d) => d.status === 'approved' && (d.role === 'secretary' || d.role === 'admin')
+  );
+  const recipients =
+    secTargets.length > 0
+      ? secTargets.map((s) => ({
+          uid: s.uid,
+          role: s.role,
+          name: s.displayName,
+          code: s.memberCode || 'SEC',
+        }))
+      : [
+          {
+            uid: params.actor.uid,
+            role: params.actor.role,
+            name: params.actor.displayName,
+            code: params.actor.memberCode || 'SEC',
+          },
+        ];
+
+  for (const target of recipients) {
+    try {
+      await createInAppNotification({
+        targetUid: target.uid,
+        targetRole: target.role,
+        senderUid: params.actor.uid,
+        senderName: params.actor.displayName,
+        category: 'system',
+        title: `SAVA Minutes Ready for Review (${params.meetingCode})`,
+        message: `SAVA prepared draft minutes ${params.meetingCode} for Connect meeting "${params.meeting.title}" (${params.meeting.scheduledDate}). Open Connect or Secretary Studio to verify and submit to Chairperson. [ALLYMEMBER_MINUTES_READY | CODE=${params.meetingCode}]`,
+        relatedEntityType: 'minutes',
+        relatedEntityId: params.meeting.meetingId,
+      });
+    } catch {
+      // Non-fatal
+    }
+
+    try {
+      await queueSmsDispatchLog({
+        eventKey: `sava_draft_${params.meeting.meetingId}_${target.uid.slice(0, 12)}`.slice(0, 120),
+        memberUid: target.uid,
+        memberName: target.name,
+        memberCode: target.code,
+        category: 'manual_broadcast',
+        message: `Success Allies SAVA: Draft minutes ${params.meetingCode} for "${params.meeting.title}" (${params.meeting.scheduledDate}) are ready for Secretary review & submission to Chairperson.`,
+        source: 'sava_web',
+        scheduledForIso: params.meeting.scheduledDate || new Date().toISOString().slice(0, 10),
+        relatedEntityType: 'minutes',
+        relatedEntityId: params.meeting.meetingId,
+        actor: params.actor,
+      });
+    } catch {
+      // Non-fatal
+    }
+  }
+}
+
 export async function saveConnectTranscriptAndMinutesDraft(params: {
   meeting: ConnectMeetingRecord;
   user: UserAccount;
@@ -397,43 +476,128 @@ export async function saveConnectTranscriptAndMinutesDraft(params: {
   presentMemberNames: string[];
   presentMemberUids: string[];
   submitForChairpersonApproval: boolean;
+  directory?: DirectoryMember[];
+  existingMeetings?: MeetingRecord[];
+  existingMinutes?: MinutesRecord[];
+  attendanceRecords?: AttendanceCheckInRecord[];
+  meetingResponses?: MeetingResponseRecord[];
+  apologiesOverrideText?: string;
 }): Promise<string> {
-  const nowIso = new Date().toISOString();
-  const meetingCode = `SAC-${params.meeting.scheduledDate.replace(/-/g, '')}`;
+  const directory = params.directory || [];
+  const existingMeetings = params.existingMeetings || [];
+  const existingMinutes = params.existingMinutes || [];
+  const attendanceRecords = params.attendanceRecords || [];
+  const meetingResponses = params.meetingResponses || [];
+
+  const meetingCode = generateNextMeetingCode(existingMeetings, existingMinutes);
   const minuteStatus = params.submitForChairpersonApproval ? 'submitted' : 'draft';
 
-  // 1. Save Secretary-reviewed Minutes Document into existing /minutes workflow (never auto-published)
-  const minuteDocRef = await addDoc(collection(db, 'minutes'), {
+  // Merge Chairperson attendance check-ins + RSVPs/Apologies + Online Connect attendance
+  const approvedMembers = directory.filter((d) => d.status === 'approved');
+  const roster = deriveAttendanceRosterForDate(
+    params.meeting.scheduledDate,
+    approvedMembers,
+    attendanceRecords,
+    meetingResponses
+  );
+  const combinedPresentNames = Array.from(
+    new Set([
+      ...roster.presentNames,
+      ...params.presentMemberNames.map((n) => n.trim()).filter(Boolean),
+    ])
+  );
+  const attendeesList =
+    combinedPresentNames.length > 0
+      ? combinedPresentNames.join(', ')
+      : params.user.displayName;
+  const apologiesList =
+    (params.apologiesOverrideText || roster.absentApologiesText || 'None recorded').trim();
+
+  // Ensure a matching canonical /meetings/ document exists (required by firestore.rules for /minutes/)
+  let linkedGovernanceMeetingId =
+    existingMeetings.find((m) => m.date === params.meeting.scheduledDate)?.id || '';
+
+  const chairName =
+    approvedMembers.find((d) => d.role === 'chairperson')?.displayName ||
+    params.meeting.createdByName ||
+    'Chairperson';
+  const secName =
+    approvedMembers.find((d) => d.role === 'secretary')?.displayName ||
+    params.user.displayName ||
+    'Secretary';
+
+  if (!linkedGovernanceMeetingId) {
+    linkedGovernanceMeetingId = await saveMeeting(
+      {
+        meetingNumber: meetingCode,
+        title: params.meeting.title,
+        date: params.meeting.scheduledDate,
+        time: `${params.meeting.startTime} EAT`,
+        venue: 'Success Allies Connect (Live Video)',
+        status: params.meeting.status === 'ended' ? 'completed' : 'scheduled',
+        chairpersonName: chairName,
+        secretaryName: secName,
+        openingPrayerBy: 'Member in attendance',
+        closingPrayerBy: 'Member in attendance',
+        agenda: params.meeting.agenda || params.meeting.title,
+        attendeesCount: Math.min(100, combinedPresentNames.length),
+        apologiesNote: apologiesList.slice(0, 500),
+        meetLink: params.meeting.joinUrl,
+      },
+      params.user
+    );
+  }
+
+  const canonicalFormattedDoc = formatFormalMinutes({
     meetingNumber: meetingCode,
-    title: params.meeting.title,
-    date: params.meeting.scheduledDate,
-    attendeesCount: params.presentMemberNames.length,
-    attendeesList: params.presentMemberNames.join(', ') || params.user.displayName,
-    apologiesList: '',
+    meetingTitle: params.meeting.title,
+    meetingDate: params.meeting.scheduledDate,
+    meetingTime: `${params.meeting.startTime} EAT`,
+    venue: 'Success Allies Connect (Live Video)',
+    attendeesList,
+    apologiesList,
     openingPrayerBy: 'Member in attendance',
     agendaItems: params.meeting.agenda || params.meeting.title,
-    discussionNotes: `${params.meetingSummary}\n\n--- SAVA Formatted Minutes ---\n${params.formattedMinutesText}`.slice(
-      0,
-      3800
-    ),
-    resolutions: params.confirmedDecisions.slice(0, 1900) || 'Refer to discussion notes.',
-    aob: `${params.aobAndClosing}\n\nSuggested Follow-ups (Non-Binding Until Confirmed):\n${params.suggestedActions}`.slice(
-      0,
-      1900
-    ),
+    discussionNotes: params.meetingSummary || params.formattedMinutesText,
+    resolutions: params.confirmedDecisions || 'Refer to approved discussion notes.',
+    aob: `${params.aobAndClosing || 'None'}\n\nAction Items:\n${params.suggestedActions || 'None'}`.trim(),
+    closingNote: `Online Connect session adjourned (${params.meeting.scheduledDate}).`,
     closingPrayerBy: 'Member in attendance',
-    presentMemberUids: params.presentMemberUids,
-    absentMemberUids: [],
-    status: minuteStatus,
-    secretaryUid: params.user.uid,
-    secretaryName: params.user.displayName,
-    chairpersonComment: '',
-    approvedByUid: '',
-    approvedByName: '',
-    approvedAtIso: '',
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
+    authoredByName: params.user.displayName,
   });
+
+  // 1. Save Secretary-reviewed Minutes Document via canonical portalService.saveMinutes
+  const minuteDocId = await saveMinutes(
+    {
+      meetingId: linkedGovernanceMeetingId,
+      meetingNumber: meetingCode,
+      meetingTitle: params.meeting.title,
+      meetingDate: params.meeting.scheduledDate,
+      meetingTime: `${params.meeting.startTime} EAT`,
+      venue: 'Success Allies Connect (Live Video)',
+      attendeesList,
+      apologiesList,
+      openingPrayerBy: 'Member in attendance',
+      agendaItems: params.meeting.agenda || params.meeting.title,
+      discussionNotes: `${params.meetingSummary}\n\n--- Secretary / SAVA Draft Notes ---\n${params.formattedMinutesText}`.slice(
+        0,
+        3950
+      ),
+      resolutions: (params.confirmedDecisions || 'Refer to discussion notes.').slice(0, 1950),
+      aob: `${params.aobAndClosing}\n\nSuggested Follow-ups (Non-Binding Until Confirmed):\n${params.suggestedActions}`.slice(
+        0,
+        1450
+      ),
+      closingNote: `Online Connect session adjourned (${params.meeting.scheduledDate}).`,
+      closingPrayerBy: 'Member in attendance',
+      formattedDocument: (params.formattedMinutesText.trim() || canonicalFormattedDoc).slice(0, 7900),
+      status: minuteStatus,
+      rejectionReason: '',
+    },
+    params.user,
+    params.meeting.linkedMinutesId || undefined,
+    directory
+  );
 
   // 2. Save Transcript + Linked Minutes ID in connectTranscripts
   const transcriptRef = doc(db, 'connectTranscripts', params.meeting.meetingId);
@@ -442,25 +606,25 @@ export async function saveConnectTranscriptAndMinutesDraft(params: {
     await setDoc(transcriptRef, {
       meetingId: params.meeting.meetingId,
       meetingTitle: params.meeting.title,
-      transcriptText: params.transcriptText.slice(0, 30000),
+      transcriptText: (params.transcriptText || params.formattedMinutesText).slice(0, 30000),
       source: params.source,
       aiConsentVerified: true,
       submittedByUid: params.user.uid,
       submittedByName: params.user.displayName,
       savaModelUsed: params.savaModelUsed,
       generatedMinutesDraft: params.formattedMinutesText.slice(0, 30000),
-      linkedMinutesId: minuteDocRef.id,
+      linkedMinutesId: minuteDocId,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
   } else {
     await updateDoc(transcriptRef, {
-      transcriptText: params.transcriptText.slice(0, 30000),
+      transcriptText: (params.transcriptText || params.formattedMinutesText).slice(0, 30000),
       source: params.source,
       aiConsentVerified: true,
       savaModelUsed: params.savaModelUsed,
       generatedMinutesDraft: params.formattedMinutesText.slice(0, 30000),
-      linkedMinutesId: minuteDocRef.id,
+      linkedMinutesId: minuteDocId,
       updatedAt: serverTimestamp(),
     });
   }
@@ -468,23 +632,43 @@ export async function saveConnectTranscriptAndMinutesDraft(params: {
   // 3. Link back to connectMeetings
   await updateDoc(doc(db, 'connectMeetings', params.meeting.meetingId), {
     minutesGenerated: true,
-    linkedMinutesId: minuteDocRef.id,
+    linkedMinutesId: minuteDocId,
     updatedAt: serverTimestamp(),
   });
 
-  // 4. Write audit log entry
-  await addDoc(collection(db, 'auditLogs'), {
-    action: params.submitForChairpersonApproval
-      ? 'CONNECT_SAVA_MINUTES_SUBMITTED'
-      : 'CONNECT_SAVA_MINUTES_DRAFTED',
-    targetType: 'minutes',
-    targetId: minuteDocRef.id,
-    summary: `SAVA Connect minutes (${nowIso.slice(0, 10)}) ${params.submitForChairpersonApproval ? 'submitted to Chairperson' : 'saved as Secretary draft'} for "${params.meeting.title}".`,
-    actorUid: params.user.uid,
-    actorName: params.user.displayName,
-    actorRole: params.user.role,
-    createdAt: serverTimestamp(),
-  });
+  // 4. Notify Secretary / queue offline SMS notice when draft saved (or Chairperson notice via saveMinutes when submitted)
+  if (!params.submitForChairpersonApproval) {
+    await notifySecretaryConnectMinutesReady({
+      meeting: params.meeting,
+      actor: params.user,
+      directory,
+      meetingCode,
+    });
+  } else {
+    // Also queue SMS alert to Chairperson via Allies Dispatch in case Chairperson is offline
+    const chairTargets = approvedMembers.filter(
+      (d) => (d.role === 'chairperson' || d.role === 'admin') && d.uid !== params.user.uid
+    );
+    for (const chair of chairTargets) {
+      try {
+        await queueSmsDispatchLog({
+          eventKey: `min_sub_${minuteDocId}_${chair.uid.slice(0, 12)}`.slice(0, 120),
+          memberUid: chair.uid,
+          memberName: chair.displayName,
+          memberCode: chair.memberCode || 'CHAIR',
+          category: 'manual_broadcast',
+          message: `Success Allies: Secretary ${params.user.displayName} submitted minutes ${meetingCode} (${params.meeting.title}) for your Chairperson approval in the portal.`,
+          source: 'secretary_web',
+          scheduledForIso: params.meeting.scheduledDate || new Date().toISOString().slice(0, 10),
+          relatedEntityType: 'minutes',
+          relatedEntityId: minuteDocId,
+          actor: params.user,
+        });
+      } catch {
+        // Non-fatal
+      }
+    }
+  }
 
-  return minuteDocRef.id;
+  return minuteDocId;
 }

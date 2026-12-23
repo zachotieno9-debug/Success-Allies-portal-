@@ -1274,6 +1274,28 @@ export async function reviewMinutes(params: {
           relatedEntityType: 'minutes',
           relatedEntityId: params.minute.id,
         });
+
+        try {
+          const secDir = params.directory?.find((d) => d.uid === targetUid);
+          await queueSmsDispatchLog({
+            eventKey: `min_review_${params.minute.id}_${params.decision}_${targetUid.slice(0, 12)}`,
+            memberUid: targetUid,
+            memberName: secDir?.displayName || params.minute.authoredByName || 'Secretary',
+            memberCode: secDir?.memberCode || 'SEC',
+            category: 'manual_broadcast',
+            message:
+              params.decision === 'approved'
+                ? `Success Allies: Chairperson ${params.actor.displayName} APPROVED Minutes ${params.minute.meetingNumber} (${params.minute.meetingDate}). Stored permanently & active in SAVA. Open portal to share to WhatsApp.`
+                : `Success Allies: Chairperson ${params.actor.displayName} returned Minutes ${params.minute.meetingNumber} for revision. Note: ${(params.rejectionReason || 'Check portal').slice(0, 120)}`,
+            source: params.actor.role === 'chairperson' ? 'chairperson_web' : 'sava_web',
+            scheduledForIso: new Date().toISOString().slice(0, 10),
+            relatedEntityType: 'minutes',
+            relatedEntityId: params.minute.id,
+            actor: params.actor,
+          });
+        } catch {
+          // Non-blocking if SMS dispatch queue unavailable
+        }
       }
     }
   } catch (err) {

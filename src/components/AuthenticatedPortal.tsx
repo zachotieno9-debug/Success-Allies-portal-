@@ -69,6 +69,7 @@ import {
   verifyAndPostPaymentRequest,
   verifyAndPostTreasurerSubmissionDirect,
 } from '../lib/portalService';
+import { isConnectMeetingKeepAliveActive } from '../lib/connectHelpers';
 import {
   buildRequestAutoCloseSignature,
   buildSubmissionAutoReconcileSignature,
@@ -366,6 +367,7 @@ export function AuthenticatedPortal({
     const triggerLock = () => {
       if (locked) return;
       if (isWithinExternalAppLaunchWindow()) return;
+      if (isConnectMeetingKeepAliveActive()) return;
       locked = true;
       onLockSession(
         'Your dashboard was automatically locked for security when you left the page. Please sign in again.'
@@ -2806,6 +2808,11 @@ export function AuthenticatedPortal({
             {activeNav === 'connect' && (
               <ConnectWorkspace
                 currentUser={userAccount}
+                directory={directory}
+                governanceMeetings={meetings}
+                governanceMinutes={minutes}
+                attendanceRecords={attendanceRecords}
+                meetingResponses={meetingResponses}
                 initialMeetingId={connectMeetingDeepLink}
                 onClearInitialMeetingId={() => {
                   setConnectMeetingDeepLink(null);

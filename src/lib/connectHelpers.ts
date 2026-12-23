@@ -199,3 +199,145 @@ export function buildConnectWhatsAppShareUrl(meeting: Pick<ConnectMeetingRecord,
     `\n\nJoin directly (Success Allies registered members only):\n${meeting.joinUrl}`;
   return `https://wa.me/?text=${encodeURIComponent(text)}`;
 }
+
+// -----------------------------------------------------------------------------
+// Active Meeting Keepalive Guard (prevents accidental auto-lock on screen off)
+// -----------------------------------------------------------------------------
+let connectMeetingKeepAlive = false;
+
+export function setConnectMeetingKeepAlive(active: boolean): void {
+  connectMeetingKeepAlive = active;
+}
+
+export function isConnectMeetingKeepAliveActive(): boolean {
+  return connectMeetingKeepAlive;
+}
+
+// -----------------------------------------------------------------------------
+// Live Room Reactions, Hold State, Raised Hand & Captions Protocol
+// -----------------------------------------------------------------------------
+export const CONNECT_QUICK_REACTIONS = ['👍', '👎', '👏', '❤️', '😂', '🎉'] as const;
+
+export interface ConnectFloatingReaction {
+  id: string;
+  senderUid: string;
+  senderName: string;
+  emoji: string;
+  sentAtMs: number;
+}
+
+export interface ConnectTranscriptSegment {
+  id: string;
+  speakerUid: string;
+  speakerName: string;
+  text: string;
+  timestampEat: string;
+  createdAtMs: number;
+}
+
+// -----------------------------------------------------------------------------
+// 1-Hour Meeting Countdown Timer (Blinks during final 10 minutes <= 600s left)
+// -----------------------------------------------------------------------------
+export interface ConnectMeetingCountdownState {
+  status: 'before_start' | 'active' | 'warning_10min' | 'overtime';
+  remainingSeconds: number;
+  elapsedSeconds: number;
+  totalDurationSeconds: number;
+  formattedRemaining: string;
+  scheduledRangeLabel: string;
+  isFinalTenMinutesWarning: boolean;
+}
+
+function formatMmSs(totalSecs: number): string {
+  const safe = Math.max(0, Math.floor(totalSecs));
+  const hrs = Math.floor(safe / 3600);
+  const mins = Math.floor((safe % 3600) / 60);
+  const secs = safe % 60;
+  if (hrs > 0) {
+    return `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+export function computeConnectMeetingCountdown(params: {
+  scheduledDate: string; // YYYY-MM-DD in EAT (+03:00)
+  startTime: string; // HH:mm in EAT (+03:00)
+  expectedDurationMinutes?: number;
+  nowMs?: number;
+}): ConnectMeetingCountdownState {
+  const durationMins = Math.max(10, Math.min(480, Math.round(params.expectedDurationMinutes || 60)));
+  const totalDurationSeconds = durationMins * 60;
+  const nowMs = params.nowMs ?? Date.now();
+
+  const dateMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec((params.scheduledDate || '').trim());
+  const timeMatch = /^(\d{1,2}):(\d{2})$/.exec((params.startTime || '').trim());
+
+  if (!dateMatch || !timeMatch) {
+    return {
+      status: 'active',
+      remainingSeconds: totalDurationSeconds,
+      elapsedSeconds: 0,
+      totalDurationSeconds,
+      formattedRemaining: formatMmSs(totalDurationSeconds),
+      scheduledRangeLabel: `${params.startTime || '21:10'} EAT (${durationMins}m)`,
+      isFinalTenMinutesWarning: false,
+    };
+  }
+
+  const year = Number(dateMatch[1]);
+  const month = Number(dateMatch[2]);
+  const day = Number(dateMatch[3]);
+  const hour = Number(timeMatch[1]);
+  const minute = Number(timeMatch[2]);
+
+  // Convert EAT (+03:00) wall time to UTC milliseconds
+  const startMs = Date.UTC(year, month - 1, day, hour - 3, minute, 0, 0);
+  const endMs = startMs + totalDurationSeconds * 1000;
+
+  const endEatTotalMins = (hour * 60 + minute + durationMins) % (24 * 60);
+  const endHourStr = String(Math.floor(endEatTotalMins / 60)).padStart(2, '0');
+  const endMinStr = String(endEatTotalMins % 60).padStart(2, '0');
+  const startLabel = `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
+  const scheduledRangeLabel = `${startLabel} – ${endHourStr}:${endMinStr} EAT`;
+
+  if (nowMs < startMs) {
+    const secsUntilStart = Math.max(0, Math.round((startMs - nowMs) / 1000));
+    return {
+      status: 'before_start',
+      remainingSeconds: secsUntilStart,
+      elapsedSeconds: 0,
+      totalDurationSeconds,
+      formattedRemaining: `Starts in ${formatMmSs(secsUntilStart)}`,
+      scheduledRangeLabel,
+      isFinalTenMinutesWarning: false,
+    };
+  }
+
+  if (nowMs >= endMs) {
+    const overtimeSecs = Math.max(0, Math.round((nowMs - endMs) / 1000));
+    return {
+      status: 'overtime',
+      remainingSeconds: 0,
+      elapsedSeconds: totalDurationSeconds + overtimeSecs,
+      totalDurationSeconds,
+      formattedRemaining: `+${formatMmSs(overtimeSecs)} OT`,
+      scheduledRangeLabel,
+      isFinalTenMinutesWarning: true,
+    };
+  }
+
+  const remainingSeconds = Math.max(0, Math.round((endMs - nowMs) / 1000));
+  const elapsedSeconds = Math.max(0, Math.round((nowMs - startMs) / 1000));
+  const isFinalTenMinutesWarning = remainingSeconds <= 600;
+
+  return {
+    status: isFinalTenMinutesWarning ? 'warning_10min' : 'active',
+    remainingSeconds,
+    elapsedSeconds,
+    totalDurationSeconds,
+    formattedRemaining: `${formatMmSs(remainingSeconds)} left`,
+    scheduledRangeLabel,
+    isFinalTenMinutesWarning,
+  };
+}
+

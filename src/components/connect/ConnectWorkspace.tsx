@@ -29,6 +29,7 @@ import {
 } from 'lucide-react';
 import { db, handleFirestoreError, OperationType } from '../../lib/firebase';
 import type {
+  AttendanceCheckInRecord,
   ConnectAttendanceRecord,
   ConnectChatMessageRecord,
   ConnectConsentRecord,
@@ -36,6 +37,10 @@ import type {
   ConnectParticipantRecord,
   ConnectReadinessStatus,
   ConnectRecordingRecord,
+  DirectoryMember,
+  MeetingRecord,
+  MeetingResponseRecord,
+  MinutesRecord,
   UserAccount,
 } from '../../types/portal';
 import {
@@ -70,6 +75,11 @@ export type ConnectSubTab =
 
 interface ConnectWorkspaceProps {
   currentUser: UserAccount;
+  directory?: DirectoryMember[];
+  governanceMeetings?: MeetingRecord[];
+  governanceMinutes?: MinutesRecord[];
+  attendanceRecords?: AttendanceCheckInRecord[];
+  meetingResponses?: MeetingResponseRecord[];
   initialMeetingId?: string | null;
   onClearInitialMeetingId?: () => void;
   focusSubTab?: { tab?: ConnectSubTab; tick: number } | null;
@@ -77,6 +87,11 @@ interface ConnectWorkspaceProps {
 
 export function ConnectWorkspace({
   currentUser,
+  directory = [],
+  governanceMeetings = [],
+  governanceMinutes = [],
+  attendanceRecords = [],
+  meetingResponses = [],
   initialMeetingId = null,
   onClearInitialMeetingId,
   focusSubTab = null,
@@ -131,6 +146,7 @@ export function ConnectWorkspace({
 
   // SAVA Minutes Modal
   const [savaMeeting, setSavaMeeting] = useState<ConnectMeetingRecord | null>(null);
+  const [savaInitialTranscript, setSavaInitialTranscript] = useState('');
 
   // Device Pre-Flight Diagnostics (Settings Tab)
   const [preflightStatus, setPreflightStatus] = useState<{
@@ -1070,7 +1086,10 @@ export function ConnectWorkspace({
           consents={consents}
           chatMessages={chatMessages}
           onLeaveRoom={() => setSubTab('dashboard')}
-          onOpenSavaMinutes={(m) => setSavaMeeting(m)}
+          onOpenSavaMinutes={(m, capturedTranscript) => {
+            setSavaInitialTranscript(capturedTranscript || '');
+            setSavaMeeting(m);
+          }}
         />
       )}
 
@@ -1200,7 +1219,10 @@ export function ConnectWorkspace({
                       {canCreateMeetings && (
                         <button
                           type="button"
-                          onClick={() => setSavaMeeting(m)}
+                          onClick={() => {
+                            setSavaInitialTranscript('');
+                            setSavaMeeting(m);
+                          }}
                           className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#0E6B38] hover:bg-[#0B572D] text-white font-semibold cursor-pointer"
                         >
                           <Sparkles className="w-3.5 h-3.5" />
@@ -1490,19 +1512,19 @@ export function ConnectWorkspace({
 
             {readiness ? (
               <div className="space-y-2.5">
-                <div className="flex items-center justify-between p-3 rounded-xl bg-[#FAFAF8] dark:bg-[#132018] border border-[#DCE5DC] dark:border-[#2A3D30]">
+                <div className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-xl bg-[#FAFAF8] dark:bg-[#132018] border border-[#DCE5DC] dark:border-[#2A3D30]">
                   <span>LiveKit Real-Time Audio/Video Server</span>
                   <strong className={readiness.livekitConfigured ? 'text-[#0E6B38] dark:text-[#6EE7A0]' : 'text-amber-600'}>
                     {readiness.livekitConfigured ? 'Configured' : 'Needs Backend Env Vars'}
                   </strong>
                 </div>
-                <div className="flex items-center justify-between p-3 rounded-xl bg-[#FAFAF8] dark:bg-[#132018] border border-[#DCE5DC] dark:border-[#2A3D30]">
+                <div className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-xl bg-[#FAFAF8] dark:bg-[#132018] border border-[#DCE5DC] dark:border-[#2A3D30]">
                   <span>LiveKit Egress Cloud Recording Storage</span>
                   <strong className={readiness.egressStorageConfigured ? 'text-[#0E6B38] dark:text-[#6EE7A0]' : 'text-amber-600'}>
                     {readiness.egressStorageConfigured ? 'Configured' : 'Needs Bucket & Credentials'}
                   </strong>
                 </div>
-                <div className="flex items-center justify-between p-3 rounded-xl bg-[#FAFAF8] dark:bg-[#132018] border border-[#DCE5DC] dark:border-[#2A3D30]">
+                <div className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-xl bg-[#FAFAF8] dark:bg-[#132018] border border-[#DCE5DC] dark:border-[#2A3D30]">
                   <span>SAVA Meeting Minutes AI (Gemini)</span>
                   <strong className={readiness.geminiConfigured ? 'text-[#0E6B38] dark:text-[#6EE7A0]' : 'text-amber-600'}>
                     {readiness.geminiConfigured ? 'Configured' : 'Needs GEMINI_API_KEY'}
@@ -1537,13 +1559,23 @@ export function ConnectWorkspace({
           currentUser={currentUser}
           consents={consents}
           attendance={attendance}
-          onClose={() => setSavaMeeting(null)}
+          initialTranscript={savaInitialTranscript}
+          directory={directory}
+          existingMeetings={governanceMeetings}
+          existingMinutes={governanceMinutes}
+          attendanceRecords={attendanceRecords}
+          meetingResponses={meetingResponses}
+          onClose={() => {
+            setSavaMeeting(null);
+            setSavaInitialTranscript('');
+          }}
           onSavedMinutes={(_id, submitted) => {
             setSavaMeeting(null);
+            setSavaInitialTranscript('');
             setToast(
               submitted
-                ? 'SAVA minutes draft submitted to Chairperson for formal approval.'
-                : 'SAVA minutes draft saved to Secretary Desk.'
+                ? 'SAVA minutes draft submitted to Chairperson for formal approval (Chairperson alerted in AllyMember & Allies Dispatch).'
+                : 'SAVA minutes draft saved to Secretary Desk (Secretary notified).'
             );
           }}
         />
