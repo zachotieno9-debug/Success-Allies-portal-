@@ -52,11 +52,16 @@ async function getBearerToken(): Promise<string> {
 
 async function connectFetch<T>(
   path: string,
-  options: { method?: 'GET' | 'POST' | 'DELETE'; body?: Record<string, unknown> } = {}
+  options: {
+    method?: 'GET' | 'POST' | 'DELETE';
+    body?: Record<string, unknown>;
+    keepalive?: boolean;
+  } = {}
 ): Promise<T> {
   const idToken = await getBearerToken();
   const resp = await fetch(getConnectApiUrl(path), {
     method: options.method || 'GET',
+    keepalive: Boolean(options.keepalive),
     headers: {
       Authorization: `Bearer ${idToken}`,
       ...(options.body ? { 'Content-Type': 'application/json' } : {}),
@@ -148,6 +153,22 @@ export async function executeConnectControlApi(params: {
   return connectFetch('/api/connect/controls', {
     method: 'POST',
     body: params,
+  });
+}
+
+export async function leaveConnectMeetingApi(
+  meetingId: string,
+  keepalive = false
+): Promise<{
+  ok: boolean;
+  expired: boolean;
+  alreadyEnded?: boolean;
+  remainingParticipants: number;
+}> {
+  return connectFetch('/api/connect/leave', {
+    method: 'POST',
+    body: { meetingId },
+    keepalive,
   });
 }
 

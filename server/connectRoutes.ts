@@ -1207,6 +1207,118 @@ export function createConnectRouter(): express.Router {
     }
   });
 
+  // 4b. Leave Meeting & Auto-Expire Link When Last Participant Leaves
+  router.post('/leave', requireApprovedMember, async (req: AuthenticatedRequest, res) => {
+    const caller = req.caller!;
+    const meetingId = String((req.body || {}).meetingId || '').trim();
+    if (!/^[a-zA-Z0-9_-]{8,128}$/.test(meetingId)) {
+      res.status(400).json({ error: 'Valid meetingId is required.' });
+      return;
+    }
+
+    try {
+      const meeting = await firestoreGetDoc('connectMeetings', meetingId, caller.idToken);
+      if (!meeting) {
+        res.json({ ok: true, expired: false, remainingParticipants: 0 });
+        return;
+      }
+
+      const currentStatus = String(meeting.status || 'scheduled');
+      if (currentStatus === 'ended' || currentStatus === 'cancelled') {
+        res.json({ ok: true, expired: true, alreadyEnded: true, remainingParticipants: 0 });
+        return;
+      }
+
+      // Only auto-expire meetings that have actually gone live (never kill an unused scheduled invite link)
+      if (currentStatus !== 'live' && !String(meeting.startedAtIso || '').trim()) {
+        res.json({ ok: true, expired: false, remainingParticipants: 0 });
+        return;
+      }
+
+      const roomName = String(meeting.roomName || meetingId);
+      const cfg = getLiveKitConfig();
+      let remainingParticipants = 0;
+
+      if (cfg.livekitReady) {
+        try {
+          const roomService = new RoomServiceClient(cfg.httpHost, cfg.apiKey, cfg.apiSecret);
+          const liveParticipants = await roomService.listParticipants(roomName);
+          remainingParticipants = liveParticipants.filter((p) => p.identity !== caller.uid).length;
+        } catch {
+          // If LiveKit room does not exist or already closed, fall back to Firestore check
+          remainingParticipants = 0;
+        }
+      } else {
+        try {
+          const connectedDocs = await firestoreQueryCollection(
+            'connectParticipants',
+            [
+              { field: 'meetingId', op: 'EQUAL', value: meetingId },
+              { field: 'isConnected', op: 'EQUAL', value: true },
+            ],
+            caller.idToken,
+            100
+          );
+          remainingParticipants = connectedDocs.filter(
+            (p) => String(p.memberUid || '') !== caller.uid
+          ).length;
+        } catch {
+          remainingParticipants = 0;
+        }
+      }
+
+      if (remainingParticipants > 0) {
+        res.json({ ok: true, expired: false, remainingParticipants });
+        return;
+      }
+
+      // Last person has left: delete LiveKit room (if active) and expire meeting link in Firestore
+      if (cfg.livekitReady) {
+        try {
+          const roomService = new RoomServiceClient(cfg.httpHost, cfg.apiKey, cfg.apiSecret);
+          await roomService.deleteRoom(roomName);
+        } catch {
+          // Room may already be closed
+        }
+      }
+
+      const nowIso = new Date().toISOString();
+      await firestoreCommitWrite(
+        [
+          {
+            type: 'patch',
+            collection: 'connectMeetings',
+            docId: meetingId,
+            data: {
+              status: 'ended',
+              endedAtIso: nowIso,
+              endedByUid: caller.uid,
+              endedByName: `${caller.displayName.slice(0, 64)} (Auto-expired)`.slice(0, 80),
+              recordingActive: false,
+              activeRecordingId: '',
+            },
+            updateMask: [
+              'status',
+              'endedAtIso',
+              'endedByUid',
+              'endedByName',
+              'recordingActive',
+              'activeRecordingId',
+              'updatedAt',
+            ],
+            serverTimestampFields: ['updatedAt'],
+          },
+        ],
+        caller.idToken
+      );
+
+      res.json({ ok: true, expired: true, remainingParticipants: 0 });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Unable to finalize meeting departure.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
   // 5. Start Real LiveKit Egress Recording (Strictly Enforces All-Participant Consent First)
   router.post(
     '/recording/start',

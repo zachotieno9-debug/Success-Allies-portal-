@@ -298,3 +298,89 @@ export function probeCompanionAppInstalled(pingUri: string): Promise<boolean> {
     }
   });
 }
+
+export interface AllyMemberPresentParams {
+  meetingId: string;
+  meetingTitle: string;
+  joinUrl: string;
+  roomName: string;
+  memberUid: string;
+  memberName: string;
+  role: string;
+  mode: 'screenshare' | 'video_presentation';
+}
+
+/**
+ * Builds the canonical AllyMember Android deep link to hand off live screen sharing
+ * or video presentations from the Success Allies Connect web room to the companion app.
+ */
+export function buildAllyMemberPresentUri(params: AllyMemberPresentParams): string {
+  const query = new URLSearchParams({
+    meetingId: params.meetingId,
+    title: params.meetingTitle.slice(0, 120),
+    joinUrl: params.joinUrl,
+    roomName: params.roomName,
+    uid: params.memberUid,
+    name: params.memberName.slice(0, 80),
+    role: params.role,
+    mode: params.mode,
+    portal: 'https://success-allies-2026-za.web.app',
+  });
+  return `allymember://present?${query.toString()}`;
+}
+
+/**
+ * Attempts to launch the AllyMember Android companion app for screen sharing or
+ * presenting. Resolves true if the OS switched away from the browser to handle
+ * the deep link within 1.6s, or false if the installed app does not yet support it.
+ */
+export function openAllyMemberPresentationBridge(
+  params: AllyMemberPresentParams
+): Promise<{ launched: boolean; uri: string }> {
+  const uri = buildAllyMemberPresentUri(params);
+  return new Promise((resolve) => {
+    if (typeof window === 'undefined' || typeof document === 'undefined') {
+      resolve({ launched: false, uri });
+      return;
+    }
+
+    let settled = false;
+    const finish = (launched: boolean) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', onHide);
+      window.removeEventListener('blur', onBlur);
+      window.removeEventListener('pagehide', onHide);
+      resolve({ launched, uri });
+    };
+    const onHide = () => {
+      if (document.hidden) finish(true);
+    };
+    const onBlur = () => finish(true);
+
+    document.addEventListener('visibilitychange', onHide);
+    window.addEventListener('blur', onBlur);
+    window.addEventListener('pagehide', onHide);
+
+    const timer = window.setTimeout(() => finish(false), 1600);
+
+    try {
+      const link = document.createElement('a');
+      link.href = uri;
+      link.style.display = 'none';
+      document.body.appendChild(link);
+      link.click();
+      window.setTimeout(() => {
+        try {
+          link.remove();
+        } catch {
+          // Ignore cleanup error
+        }
+      }, 1800);
+    } catch {
+      finish(false);
+    }
+  });
+}
+

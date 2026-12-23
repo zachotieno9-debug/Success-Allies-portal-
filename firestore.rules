@@ -2607,6 +2607,23 @@ service cloud.firestore {
             incoming().diff(existing()).affectedKeys().hasOnly([
               'recordingActive', 'activeRecordingId', 'recordingCount', 'updatedAt'
             ])
+          ) ||
+          (
+            isApprovedUser() &&
+            existing().status == 'live' &&
+            incoming().status == 'ended' &&
+            incoming().recordingActive == false &&
+            incoming().activeRecordingId == '' &&
+            incoming().endedByUid == request.auth.uid &&
+            incoming().admittedUids == existing().admittedUids &&
+            incoming().allowMemberScreenShare == existing().allowMemberScreenShare &&
+            incoming().allowedPresenterUids == existing().allowedPresenterUids &&
+            incoming().secretaryCanRecord == existing().secretaryCanRecord &&
+            exists(/databases/$(database)/documents/connectParticipants/$(meetingId + '_' + request.auth.uid)) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'endedAtIso', 'endedByUid', 'endedByName',
+              'recordingActive', 'activeRecordingId', 'updatedAt'
+            ])
           )
         );
 

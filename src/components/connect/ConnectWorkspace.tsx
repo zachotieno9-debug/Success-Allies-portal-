@@ -385,7 +385,11 @@ export function ConnectWorkspace({
       return;
     }
     if (target.status === 'ended' || target.status === 'cancelled') {
-      setJoinError(`This meeting (${target.title}) has already ${target.status}.`);
+      setJoinError(
+        target.endedByName?.includes('Auto-expired')
+          ? `This meeting link ("${target.title}") has expired automatically after the last participant left. Generate a new meeting link to meet again.`
+          : `This meeting ("${target.title}") has already ${target.status} and its link has expired. Generate a new meeting link to meet again.`
+      );
       return;
     }
     setActiveMeetingId(meetingId);
@@ -1078,14 +1082,67 @@ export function ConnectWorkspace({
       )}
 
       {/* 4. LIVE MEETING ROOM */}
-      {subTab === 'room' && activeMeeting && (
+      {subTab === 'room' && activeMeeting && (activeMeeting.status === 'ended' || activeMeeting.status === 'cancelled') && (
+        <div className="bg-white dark:bg-[#18271D] border border-[#DCE5DC] dark:border-[#2A3D30] rounded-2xl p-6 max-w-xl mx-auto space-y-4">
+          <div className="flex items-start gap-3">
+            <div className="w-10 h-10 rounded-xl bg-amber-100 dark:bg-amber-900/40 text-[#A56D0A] dark:text-[#FBBF24] flex items-center justify-center shrink-0">
+              <AlertTriangle className="w-5 h-5" />
+            </div>
+            <div className="space-y-1">
+              <h3 className="font-display font-bold text-base text-[#14231B] dark:text-[#EAF2EC]">
+                This Meeting Link Has Expired
+              </h3>
+              <p className="text-xs text-[#4B5E52] dark:text-[#9DB0A2] leading-relaxed">
+                {activeMeeting.endedByName?.includes('Auto-expired')
+                  ? `"${activeMeeting.title}" ended automatically after the last participant left. Please generate a new meeting link for the next session.`
+                  : `"${activeMeeting.title}" has already ${activeMeeting.status}. Please generate a new meeting link for the next session.`}
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-wrap gap-2.5">
+            {canCreateMeetings && (
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveMeetingId('');
+                  setSubTab('schedule');
+                }}
+                className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-[#0E6B38] hover:bg-[#0B572D] text-white text-xs font-bold cursor-pointer"
+              >
+                <PlusCircle className="w-4 h-4" />
+                Generate New Meeting Link
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setActiveMeetingId('');
+                setSubTab('dashboard');
+              }}
+              className="px-4 py-2.5 rounded-xl border border-[#DCE5DC] dark:border-[#2A3D30] text-xs font-semibold cursor-pointer"
+            >
+              Back to Connect
+            </button>
+          </div>
+        </div>
+      )}
+
+      {subTab === 'room' && activeMeeting && activeMeeting.status !== 'ended' && activeMeeting.status !== 'cancelled' && (
         <ConnectLiveRoom
           meeting={activeMeeting}
           currentUser={currentUser}
           participants={participants}
           consents={consents}
           chatMessages={chatMessages}
-          onLeaveRoom={() => setSubTab('dashboard')}
+          onLeaveRoom={(opts) => {
+            setSubTab('dashboard');
+            if (opts?.expired) {
+              setActiveMeetingId('');
+              setToast(
+                'You were the last member to leave — this meeting link has expired automatically. Create a new link for the next meeting.'
+              );
+            }
+          }}
           onOpenSavaMinutes={(m, capturedTranscript) => {
             setSavaInitialTranscript(capturedTranscript || '');
             setSavaMeeting(m);
