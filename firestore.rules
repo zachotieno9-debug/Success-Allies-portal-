@@ -341,21 +341,24 @@ service cloud.firestore {
           'status', 'createdAt', 'updatedAt'
         ]) &&
         data.keys().hasOnly([
-          'receiptNumber', 'transactionId', 'memberUid', 'memberName', 'category',
-          'amountKes', 'growthSplitKes', 'savingsSplitKes', 'storageAccountLabel',
+          'receiptNumber', 'transactionId', 'memberUid', 'memberName', 'memberCode', 'category',
+          'amountKes', 'growthSplitKes', 'savingsSplitKes', 'storageAccountLabel', 'paymentMethod', 'mpesaReference',
           'manualEntryNotice', 'issuedByUid', 'issuedByName', 'receiptDate',
-          'status', 'securityVersion', 'verificationHash', 'qrPayload',
+          'status', 'securityVersion', 'verificationHash', 'signature', 'qrPayload',
           'createdAt', 'updatedAt'
         ]) &&
         data.receiptNumber is string && data.receiptNumber.size() >= 3 && data.receiptNumber.size() <= 40 &&
         isValidId(data.transactionId) &&
         isValidId(data.memberUid) &&
         data.memberName is string && data.memberName.size() >= 2 && data.memberName.size() <= 80 &&
+        (!('memberCode' in data) || (data.memberCode is string && data.memberCode.size() <= 40)) &&
         data.category is string && data.category.size() >= 2 && data.category.size() <= 60 &&
         data.amountKes is number && data.amountKes > 0 &&
         data.growthSplitKes is number && data.growthSplitKes >= 0 &&
         data.savingsSplitKes is number && data.savingsSplitKes >= 0 &&
         data.storageAccountLabel is string && data.storageAccountLabel.size() <= 80 &&
+        (!('paymentMethod' in data) || (data.paymentMethod is string && data.paymentMethod.size() <= 40)) &&
+        (!('mpesaReference' in data) || (data.mpesaReference is string && data.mpesaReference.size() <= 64)) &&
         data.manualEntryNotice is string && data.manualEntryNotice.size() <= 160 &&
         isValidId(data.issuedByUid) &&
         data.issuedByName is string && data.issuedByName.size() >= 2 && data.issuedByName.size() <= 80 &&
@@ -363,6 +366,7 @@ service cloud.firestore {
         data.status in ['valid', 'voided'] &&
         (!('securityVersion' in data) || (data.securityVersion is string && data.securityVersion.size() <= 16)) &&
         (!('verificationHash' in data) || (data.verificationHash is string && data.verificationHash.size() <= 128)) &&
+        (!('signature' in data) || (data.signature is string && data.signature.size() <= 256)) &&
         (!('qrPayload' in data) || (data.qrPayload is string && data.qrPayload.size() <= 320)) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;

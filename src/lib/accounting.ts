@@ -1327,13 +1327,13 @@ export function computeGroupFinancialReport(
   };
 }
 
+let _localReceiptCounter = 184;
+
 export function generateReceiptNumber(): string {
-  const now = new Date();
-  const y = now.getFullYear();
-  const m = String(now.getMonth() + 1).padStart(2, '0');
-  const d = String(now.getDate()).padStart(2, '0');
-  const rand = Math.floor(1000 + Math.random() * 9000);
-  return `SA-${y}${m}${d}-${rand}`;
+  const y = new Date().getFullYear();
+  _localReceiptCounter += 1;
+  const seq = String(_localReceiptCounter).padStart(6, '0');
+  return `SA-${y}-${seq}`;
 }
 
 export function generateClearanceCertificateNumber(): string {

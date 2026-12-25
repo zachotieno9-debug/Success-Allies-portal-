@@ -6,6 +6,7 @@ import { GoogleGenAI, ThinkingLevel, type Content } from '@google/genai';
 import { connectCorsMiddleware, createConnectRouter } from './server/connectRoutes';
 import { createWhatsAppRouter } from './server/whatsappRoutes';
 import { createCreditRouter } from './server/creditRoutes';
+import { createReceiptRouter } from './server/receiptRoutes';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 3000);
@@ -20,6 +21,7 @@ async function startServer() {
   app.use('/api/connect', createConnectRouter());
   app.use('/api/whatsapp', createWhatsAppRouter());
   app.use('/api/credit', createCreditRouter());
+  app.use('/api/receipts', createReceiptRouter());
   app.use('/api/sava', connectCorsMiddleware);
   app.use(express.json({ limit: '10mb' }));
 

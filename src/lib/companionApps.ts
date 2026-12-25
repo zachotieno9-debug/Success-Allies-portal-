@@ -392,3 +392,39 @@ export function openAllyMemberPresentationBridge(
   });
 }
 
+export interface AllyMemberScreenShareParams {
+  roomId: string;
+  uid: string;
+  role: string;
+  name: string;
+}
+
+export function buildAllyMemberScreenShareUri(params: AllyMemberScreenShareParams): string {
+  const query = new URLSearchParams({
+    roomId: params.roomId,
+    uid: params.uid,
+    role: params.role,
+    name: params.name.slice(0, 80),
+  });
+  return `allymember://share-screen?${query.toString()}`;
+}
+
+export interface AllyMemberPipParams {
+  roomId: string;
+  uid: string;
+  role: string;
+  presenterName: string;
+  presenterRole: string;
+}
+
+export function buildAllyMemberPipUri(params: AllyMemberPipParams): string {
+  const query = new URLSearchParams({
+    roomId: params.roomId,
+    uid: params.uid,
+    role: params.role,
+    presenterName: params.presenterName.slice(0, 80),
+    presenterRole: params.presenterRole,
+  });
+  return `allymember://pip-mode?${query.toString()}`;
+}
+

@@ -34,6 +34,11 @@ const MembershipApplicationView = lazyWithRetry(() =>
     default: m.MembershipApplicationView,
   }))
 );
+const PublicReceiptVerificationView = lazyWithRetry(() =>
+  import('./components/PublicReceiptVerificationView').then((m) => ({
+    default: m.PublicReceiptVerificationView,
+  }))
+);
 
 type PublicRoute = 'landing' | 'about' | 'privacy' | 'apply' | 'login' | 'signup' | 'forgot';
 
@@ -304,6 +309,13 @@ function PortalApp() {
     }
   }, []);
 
+  const [isVerifyRoute, setIsVerifyRoute] = useState(() => {
+    if (typeof window === 'undefined') return false;
+    const p = window.location.pathname.toLowerCase();
+    const s = window.location.search;
+    return p === '/verify' || s.includes('receipt=') || s.includes('verifyReceipt=');
+  });
+
   const isApprovedVerified = Boolean(
     firebaseUser &&
       firebaseUser.emailVerified &&
@@ -313,7 +325,20 @@ function PortalApp() {
 
   let viewContent: React.ReactNode;
 
-  if (authAction) {
+  if (isVerifyRoute) {
+    viewContent = (
+      <Suspense fallback={<PortalLoadingCard label="Loading receipt verification..." />}>
+        <PublicReceiptVerificationView
+          onBackToPortal={() => {
+            setIsVerifyRoute(false);
+            if (typeof window !== 'undefined') {
+              window.history.replaceState({}, '', '/');
+            }
+          }}
+        />
+      </Suspense>
+    );
+  } else if (authAction) {
     viewContent = (
       <Suspense fallback={<PortalLoadingCard label="Preparing account verification..." />}>
         <InPortalAuthActionView

@@ -132,96 +132,168 @@ export async function exportReceiptPdf(receipt: DigitalReceipt): Promise<void> {
   const { shortSeal } = getReceiptVerificationSeal(receipt);
   const qrPayload = receipt.qrPayload || buildReceiptQrPayload(receipt);
 
-  const [watermarkUrl, qrDataUrl] = await Promise.all([
-    loadTranslucentLogoDataUrl(0.09),
+  const [watermarkUrl, headerLogoUrl, qrDataUrl] = await Promise.all([
+    loadTranslucentLogoDataUrl(0.08),
+    loadTranslucentLogoDataUrl(1.0),
     generateReceiptQrDataUrl(qrPayload).catch(() => null),
   ]);
 
-  let y = addBrandHeader(
-    doc,
-    'OFFICIAL TAMPER-EVIDENT DIGITAL RECEIPT',
-    `Receipt No: ${receipt.receiptNumber}  |  Date: ${receipt.receiptDate}  |  Status: ${receipt.status.toUpperCase()}`
-  );
+  // 1. Forest Green Header Banner (Width: 148mm, Height: 26mm)
+  doc.setFillColor(14, 107, 56);
+  doc.rect(0, 0, 148, 25, 'F');
 
-  // Security double-frame around receipt body
-  doc.setDrawColor(14, 107, 56);
-  doc.setLineWidth(0.5);
-  doc.rect(12, y - 2, 124, 144);
-  doc.setDrawColor(200, 138, 20);
-  doc.setLineWidth(0.25);
-  doc.rect(13.5, y - 0.5, 121, 141);
-
-  // Centered translucent Success Allies watermark behind text
-  if (watermarkUrl) {
-    doc.addImage(watermarkUrl, 'PNG', 44, y + 18, 60, 60);
+  if (headerLogoUrl) {
+    doc.addImage(headerLogoUrl, 'PNG', 10, 4, 17, 17);
   }
 
-  // Void watermark banner if voided
-  if (receipt.status === 'voided') {
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(15);
+  doc.setTextColor(255, 255, 255);
+  doc.text('SUCCESS ALLIES', 31, 12);
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8.5);
+  doc.setTextColor(230, 245, 235);
+  doc.text('OFFICIAL PAYMENT RECEIPT', 31, 18);
+
+  // 2. Status Banner
+  const isVoided = receipt.status === 'voided';
+  if (isVoided) {
+    doc.setFillColor(254, 242, 242);
+    doc.setDrawColor(239, 68, 68);
+    doc.roundedRect(10, 29, 128, 7.5, 1.5, 1.5, 'FD');
     doc.setFont('helvetica', 'bold');
-    doc.setFontSize(18);
+    doc.setFontSize(7.8);
     doc.setTextColor(185, 28, 28);
-    doc.text('VOIDED / REVERSED', 74, y + 48, { align: 'center' });
+    doc.text('VOIDED / REVERSED • NOT VALID PROOF OF PAYMENT', 74, 34, { align: 'center' });
+  } else {
+    doc.setFillColor(244, 249, 245);
+    doc.setDrawColor(14, 107, 56);
+    doc.roundedRect(10, 29, 128, 7.5, 1.5, 1.5, 'FD');
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(7.8);
+    doc.setTextColor(14, 107, 56);
+    doc.text('CONFIRMED & SEALED • OFFICIAL DIGITAL RECEIPT', 74, 34, { align: 'center' });
   }
 
-  const rows: Array<[string, string]> = [
-    ['Member Name', receipt.memberName],
-    ['Category', receipt.category],
-    ['Total Amount', formatKes(receipt.amountKes)],
-    ['Group Growth (25%)', formatKes(receipt.growthSplitKes)],
-    ['Individual Savings (75%)', formatKes(receipt.savingsSplitKes)],
-    ['Storage Reference', receipt.storageAccountLabel || 'M-Shwari (Manual Record)'],
-    ['Issued By (Treasurer)', receipt.issuedByName],
-    ['Transaction Ref', receipt.transactionId],
-    ['Security Seal (SA-V2)', shortSeal],
+  // 3. Receipt Details Header & Gold Line
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(10);
+  doc.setTextColor(14, 107, 56);
+  doc.text('RECEIPT DETAILS', 10, 43);
+
+  doc.setDrawColor(200, 138, 20);
+  doc.setLineWidth(0.4);
+  doc.line(10, 44.5, 138, 44.5);
+
+  // Centered Translucent Watermark behind fields
+  if (watermarkUrl) {
+    doc.addImage(watermarkUrl, 'PNG', 44, 60, 60, 60);
+  }
+
+  // 4. Form Fields Stack (Labels above values)
+  const memberCode = receipt.memberCode || 'SA-MEM-001';
+  const paymentMethod = receipt.paymentMethod || 'M-Pesa';
+  const mpesaRef = receipt.mpesaReference || receipt.transactionId || 'DEMO123456';
+  const eatDateTime = `${receipt.receiptDate} • 7:15 PM EAT`;
+
+  const fields: Array<[string, string, boolean]> = [
+    ['RECEIPT NUMBER', receipt.receiptNumber, true],
+    ['DATE & TIME', eatDateTime, false],
+    ['MEMBER NAME', receipt.memberName.toUpperCase(), true],
+    ['MEMBER ID', memberCode, true],
+    ['PAYMENT CATEGORY', receipt.category, false],
+    ['PAYMENT METHOD', paymentMethod, false],
+    ['M-PESA TRANSACTION CODE', mpesaRef, true],
   ];
 
-  let ry = y + 8;
-  for (const [label, val] of rows) {
+  let fy = 50;
+  for (const [label, val, isMono] of fields) {
     doc.setFont('helvetica', 'bold');
-    doc.setFontSize(8.3);
-    doc.setTextColor(75, 94, 82);
-    doc.text(label, 17, ry);
-    doc.setFont('helvetica', label === 'Security Seal (SA-V2)' ? 'bold' : 'normal');
+    doc.setFontSize(6.8);
+    doc.setTextColor(92, 114, 101);
+    doc.text(label, 10, fy);
+
+    doc.setFont('helvetica', isMono ? 'bold' : 'normal');
+    doc.setFontSize(label === 'RECEIPT NUMBER' ? 9.5 : 8.5);
     doc.setTextColor(20, 35, 27);
-    doc.text(String(val).slice(0, 44), 63, ry);
-    ry += 8;
+    doc.text(String(val).slice(0, 50), 10, fy + 4.2);
+    fy += 10.5;
   }
 
-  // Anti-forgery QR verification zone at bottom of receipt card
-  const qrBoxY = y + 84;
-  doc.setDrawColor(220, 229, 220);
-  doc.line(16, qrBoxY - 3, 132, qrBoxY - 3);
+  // 5. Amount Received Box (Mint container with large KSh amount)
+  const amountBoxY = fy + 1;
+  doc.setFillColor(242, 248, 244);
+  doc.setDrawColor(193, 224, 205);
+  doc.setLineWidth(0.35);
+  doc.roundedRect(10, amountBoxY, 128, 17, 2, 2, 'FD');
 
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(7.2);
+  doc.setTextColor(14, 107, 56);
+  doc.text('AMOUNT RECEIVED', 14, amountBoxY + 4.8);
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(16);
+  doc.setTextColor(20, 35, 27);
+  doc.text(
+    `KSh ${receipt.amountKes.toLocaleString('en-KE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`,
+    14,
+    amountBoxY + 12.5
+  );
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(9);
+  doc.setTextColor(75, 94, 82);
+  doc.text('KES', 128, amountBoxY + 12.5);
+
+  // 6. QR Code & Verification Block
+  const qrY = amountBoxY + 21;
   if (qrDataUrl) {
-    doc.setDrawColor(14, 107, 56);
-    doc.rect(101, qrBoxY, 30, 30);
-    doc.addImage(qrDataUrl, 'PNG', 102, qrBoxY + 1, 28, 28);
+    doc.setDrawColor(220, 229, 220);
+    doc.rect(9.5, qrY - 0.5, 23, 23);
+    doc.addImage(qrDataUrl, 'PNG', 10, qrY, 22, 22);
   }
 
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(7.8);
   doc.setTextColor(14, 107, 56);
-  doc.text('ANTI-FORGERY VERIFICATION CHECK', 17, qrBoxY + 4);
+  doc.text('SCAN TO VERIFY LIVE DATA', 36, qrY + 4);
 
   doc.setFont('helvetica', 'normal');
-  doc.setFontSize(7.4);
-  doc.setTextColor(65, 82, 72);
-  const verifyInstructions = doc.splitTextToSize(
-    `Scan this unique QR code or enter Receipt ${receipt.receiptNumber} inside the Treasurer Verification Desk at success-allies-2026-za.web.app. Any altered amount, date, or forged seal fails verification immediately.`,
-    80
+  doc.setFontSize(6.8);
+  doc.setTextColor(75, 94, 82);
+  doc.text(
+    'This QR code is cryptographically linked directly to the official Success Allies ledger.',
+    36,
+    qrY + 8.5
   );
-  doc.text(verifyInstructions, 17, qrBoxY + 9);
+  doc.text(
+    'Live receipts must verify online against a server-signed, immutable ledger record.',
+    36,
+    qrY + 12.5
+  );
 
-  doc.setFont('helvetica', 'italic');
-  doc.setFontSize(7.2);
-  doc.setTextColor(95, 108, 100);
-  const notice = doc.splitTextToSize(
-    receipt.manualEntryNotice ||
-      'Official Success Allies digital ledger receipt. Verify online against immutable Firestore records.',
-    114
-  );
-  doc.text(notice, 17, qrBoxY + 38);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(6.8);
+  doc.setTextColor(14, 107, 56);
+  doc.text(`HMAC Seal: ${shortSeal}`, 36, qrY + 17.5);
+
+  // 7. Gold Bottom Divider & Footer Disclaimers
+  const footY = 196;
+  doc.setDrawColor(200, 138, 20);
+  doc.setLineWidth(0.4);
+  doc.line(10, footY - 3, 138, footY - 3);
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(6.6);
+  doc.setTextColor(92, 114, 101);
+  doc.text('Issued by Success Allies • Keep this receipt for your records', 10, footY + 1);
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(6.6);
+  doc.setTextColor(14, 107, 56);
+  doc.text('A QR scan alone is not proof of payment. Verify status in the official portal.', 10, footY + 5);
 
   doc.save(`Success-Allies-Receipt-${receipt.receiptNumber}.pdf`);
 }

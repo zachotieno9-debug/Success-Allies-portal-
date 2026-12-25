@@ -91,7 +91,15 @@ export type ReceiptCoreFields = Pick<
   | 'savingsSplitKes'
   | 'receiptDate'
   | 'issuedByUid'
->;
+> & {
+  memberName?: string;
+  memberCode?: string;
+  category?: string;
+  paymentMethod?: string;
+  mpesaReference?: string;
+  signature?: string;
+  status?: 'valid' | 'voided';
+};
 
 export function buildCanonicalReceiptFingerprintInput(receipt: ReceiptCoreFields): string {
   return [
@@ -99,11 +107,13 @@ export function buildCanonicalReceiptFingerprintInput(receipt: ReceiptCoreFields
     (receipt.receiptNumber || '').trim().toUpperCase(),
     (receipt.transactionId || '').trim(),
     (receipt.memberUid || '').trim(),
+    (receipt.memberCode || '').trim().toUpperCase(),
     Math.round(Number(receipt.amountKes || 0) * 100),
     Math.round(Number(receipt.growthSplitKes || 0) * 100),
     Math.round(Number(receipt.savingsSplitKes || 0) * 100),
     (receipt.receiptDate || '').trim(),
     (receipt.issuedByUid || '').trim(),
+    (receipt.mpesaReference || '').trim().toUpperCase(),
   ].join('|');
 }
 
@@ -113,14 +123,21 @@ export function computeReceiptVerificationHash(receipt: ReceiptCoreFields): stri
 
 export function formatShortVerificationSeal(fullHash: string): string {
   const clean = (fullHash || '').replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 12);
-  if (clean.length < 12) return `SA2-${clean}`;
+  if (clean.length < 12) return `SA2-${clean.padEnd(12, '0')}`;
   return `SA2-${clean.slice(0, 4)}-${clean.slice(4, 8)}-${clean.slice(8, 12)}`;
 }
 
-export function getReceiptVerificationSeal(receipt: ReceiptCoreFields & { verificationHash?: string }): {
+export function getReceiptVerificationSeal(receipt: ReceiptCoreFields & { verificationHash?: string; signature?: string }): {
   fullHash: string;
   shortSeal: string;
 } {
+  if (receipt.signature && receipt.signature.length >= 16) {
+    const fullHash = receipt.signature.toUpperCase();
+    return {
+      fullHash,
+      shortSeal: formatShortVerificationSeal(fullHash),
+    };
+  }
   const computed = computeReceiptVerificationHash(receipt);
   const fullHash =
     receipt.verificationHash && receipt.verificationHash.length >= 16
@@ -133,18 +150,19 @@ export function getReceiptVerificationSeal(receipt: ReceiptCoreFields & { verifi
 }
 
 export function buildReceiptQrPayload(
-  receipt: ReceiptCoreFields & { verificationHash?: string; qrPayload?: string },
+  receipt: ReceiptCoreFields & { verificationHash?: string; signature?: string; qrPayload?: string },
   baseOrigin: string = PORTAL_VERIFY_BASE_URL
 ): string {
   const origin = (baseOrigin || PORTAL_VERIFY_BASE_URL).replace(/\/+$/, '');
   const { shortSeal } = getReceiptVerificationSeal(receipt);
+  const txRef = (receipt.mpesaReference || receipt.transactionId || '').trim();
   const params = new URLSearchParams({
-    verifyReceipt: (receipt.receiptNumber || '').trim(),
+    receipt: (receipt.receiptNumber || '').trim(),
     seal: shortSeal,
     amt: String(Math.round(Number(receipt.amountKes || 0))),
-    tx: (receipt.transactionId || '').trim(),
+    tx: txRef,
   });
-  return `${origin}/?${params.toString()}`;
+  return `${origin}/verify?${params.toString()}`;
 }
 
 export function stampReceiptSecurityFields<T extends ReceiptCoreFields>(
@@ -159,6 +177,48 @@ export function stampReceiptSecurityFields<T extends ReceiptCoreFields>(
     verificationHash,
     qrPayload,
   };
+}
+
+export async function requestServerIssuedReceipt(params: {
+  transactionId: string;
+  memberUid: string;
+  memberName: string;
+  memberCode?: string;
+  category: string;
+  amountKes: number;
+  paymentMethod?: string;
+  mpesaReference?: string;
+  receiptDate?: string;
+  status?: 'valid' | 'voided';
+}): Promise<{
+  receiptNumber: string;
+  signature?: string;
+  shortSeal: string;
+  qrPayload: string;
+} | null> {
+  if (typeof window === 'undefined') return null;
+  try {
+    const res = await fetch('/api/receipts/issue', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params),
+      signal: AbortSignal.timeout(3000),
+    });
+    if (res.ok) {
+      const data = await res.json();
+      if (data?.receiptNumber) {
+        return {
+          receiptNumber: data.receiptNumber,
+          signature: data.signature,
+          shortSeal: data.shortSeal,
+          qrPayload: data.qrPayload,
+        };
+      }
+    }
+  } catch {
+    // Backend offline or timeout; graceful fallback to client issuance
+  }
+  return null;
 }
 
 export async function generateReceiptQrDataUrl(qrText: string): Promise<string> {
@@ -187,22 +247,24 @@ export function parseReceiptVerificationInput(rawInput: string): ParsedReceiptVe
   }
 
   // Handle full URL or query string scanned from QR code
-  if (trimmed.includes('verifyReceipt=')) {
+  if (trimmed.includes('verifyReceipt=') || trimmed.includes('receipt=')) {
     try {
       const url = trimmed.startsWith('http')
         ? new URL(trimmed)
         : new URL(`https://success-allies-2026-za.web.app/?${trimmed.replace(/^\?/, '')}`);
-      const receiptNumber = (url.searchParams.get('verifyReceipt') || '').trim().toUpperCase();
+      const receiptNumber = (url.searchParams.get('receipt') || url.searchParams.get('verifyReceipt') || '').trim().toUpperCase();
       const claimedSeal = (url.searchParams.get('seal') || '').trim().toUpperCase() || undefined;
       const rawAmt = url.searchParams.get('amt');
       const claimedAmountKes = rawAmt && !Number.isNaN(Number(rawAmt)) ? Number(rawAmt) : undefined;
       const claimedTxId = (url.searchParams.get('tx') || '').trim() || undefined;
-      return {
-        receiptNumber,
-        claimedSeal,
-        claimedAmountKes,
-        claimedTxId,
-      };
+      if (receiptNumber) {
+        return {
+          receiptNumber,
+          claimedSeal,
+          claimedAmountKes,
+          claimedTxId,
+        };
+      }
     } catch {
       // Fall through to plain receipt token parsing
     }

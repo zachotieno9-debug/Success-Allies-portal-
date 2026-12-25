@@ -213,11 +213,14 @@ export interface DigitalReceipt {
   transactionId: string;
   memberUid: string;
   memberName: string;
+  memberCode?: string;
   category: string;
   amountKes: number;
   growthSplitKes: number;
   savingsSplitKes: number;
   storageAccountLabel: string;
+  paymentMethod?: string;
+  mpesaReference?: string;
   manualEntryNotice: string;
   issuedByUid: string;
   issuedByName: string;
@@ -225,6 +228,7 @@ export interface DigitalReceipt {
   status: 'valid' | 'voided';
   securityVersion?: string;
   verificationHash?: string;
+  signature?: string;
   qrPayload?: string;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;

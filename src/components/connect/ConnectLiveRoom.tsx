@@ -58,7 +58,11 @@ import type {
   DirectoryMember,
   UserAccount,
 } from '../../types/portal';
-import { openAllyMemberPresentationBridge } from '../../lib/companionApps';
+import {
+  buildAllyMemberPipUri,
+  buildAllyMemberScreenShareUri,
+  openAllyMemberPresentationBridge,
+} from '../../lib/companionApps';
 import {
   computeConnectMeetingCountdown,
   CONNECT_QUICK_REACTIONS,
@@ -217,7 +221,8 @@ function RemoteAudioElement({
 
     track.attach(el);
     el.muted = muted;
-    el.volume = muted ? 0 : Math.min(1, Math.max(0.1, gainBoost));
+    el.volume = muted ? 0 : 1.0;
+    el.setAttribute('playsinline', 'true');
 
     if (sinkId && typeof el.setSinkId === 'function') {
       void el.setSinkId(sinkId).catch(() => undefined);
@@ -250,7 +255,8 @@ function RemoteAudioElement({
     const el = audioRef.current;
     if (!el) return;
     el.muted = muted;
-    el.volume = muted ? 0 : Math.min(1, Math.max(0.1, gainBoost));
+    el.volume = muted ? 0 : 1.0;
+    el.setAttribute('playsinline', 'true');
     if (!muted && el.paused) {
       void el.play().catch(() => {
         onPlaybackBlocked?.();
