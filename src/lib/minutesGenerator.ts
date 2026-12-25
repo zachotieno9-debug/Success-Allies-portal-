@@ -102,7 +102,7 @@ export function deriveAttendanceRosterForDate(
   const cleanFallback = fallbackApologiesNote.trim();
   const absentSections: string[] = [];
   if (apologyNames.length > 0) absentSections.push(`Absent with Apology: ${apologyNames.join('; ')}`);
-  if (absentNames.length > 0) absentSections.push(`Absent (Did Not Attend): ${absentNames.join(', ')}`);
+  if (absentNames.length > 0) absentSections.push(`Absent Without Apology: ${absentNames.join(', ')}`);
   const absentText =
     absentSections.length > 0 ? absentSections.join(' | ') : 'None (All approved members attended)';
   const absentApologiesText =
@@ -112,7 +112,7 @@ export function deriveAttendanceRosterForDate(
   if (presentNames.length > 0) summaryParts.push(`Present: ${presentNames.join(', ')}`);
   if (lateNames.length > 0) summaryParts.push(`Late: ${lateNames.join(', ')}`);
   if (apologyNames.length > 0) summaryParts.push(`Absent with Apology: ${apologyNames.join('; ')}`);
-  if (absentNames.length > 0) summaryParts.push(`Absent (Did Not Attend): ${absentNames.join(', ')}`);
+  if (absentNames.length > 0) summaryParts.push(`Absent Without Apology: ${absentNames.join(', ')}`);
 
   return {
     presentNames,

@@ -55,6 +55,7 @@ import type {
   ConnectConsentRecord,
   ConnectMeetingRecord,
   ConnectParticipantRecord,
+  DirectoryMember,
   UserAccount,
 } from '../../types/portal';
 import { openAllyMemberPresentationBridge } from '../../lib/companionApps';
@@ -83,6 +84,7 @@ import {
 interface ConnectLiveRoomProps {
   meeting: ConnectMeetingRecord;
   currentUser: UserAccount;
+  directory?: DirectoryMember[];
   participants: ConnectParticipantRecord[];
   consents: ConnectConsentRecord[];
   chatMessages: ConnectChatMessageRecord[];
@@ -277,6 +279,7 @@ function qualityLabel(q: ConnectionQuality): { text: string; color: string } {
 export function ConnectLiveRoom({
   meeting,
   currentUser,
+  directory = [],
   participants,
   consents,
   chatMessages,
@@ -378,6 +381,8 @@ export function ConnectLiveRoom({
     'none' | 'chat' | 'participants' | 'present' | 'controls'
   >('none');
   const [chatInput, setChatInput] = useState('');
+  const [unreadChatCount, setUnreadChatCount] = useState(0);
+  const prevRoomMessagesCountRef = useRef(chatMessages.filter((c) => c.meetingId === meeting.meetingId).length);
 
   // Video Presentation State
   const [localPresentationUrl, setLocalPresentationUrl] = useState('');
@@ -397,7 +402,26 @@ export function ConnectLiveRoom({
   const engageHoldModeRef = useRef<((reason: 'manual' | 'phone_call') => Promise<void>) | null>(
     null
   );
+  const handleToggleMicRef = useRef<(() => Promise<void>) | null>(null);
+  const [failedAvatarUids, setFailedAvatarUids] = useState<Record<string, boolean>>({});
+  const [pipActive, setPipActive] = useState(false);
+  const pipWindowRef = useRef<Window | null>(null);
   const screenShareSupport = useMemo(() => detectBrowserScreenShareSupport(), []);
+
+  const avatarByUid = useMemo(() => {
+    const map = new Map<string, string>();
+    const isSafeAvatarUrl = (raw?: string): string => {
+      const cleaned = typeof raw === 'string' ? raw.trim() : '';
+      return /^https?:\/\/.+/i.test(cleaned) ? cleaned : '';
+    };
+    for (const member of directory) {
+      const safe = isSafeAvatarUrl(member.profilePictureUrl);
+      if (safe) map.set(member.uid, safe);
+    }
+    const selfSafe = isSafeAvatarUrl(currentUser.profilePictureUrl);
+    if (selfSafe) map.set(currentUser.uid, selfSafe);
+    return map;
+  }, [currentUser.profilePictureUrl, currentUser.uid, directory]);
 
   useEffect(() => {
     currentUserRef.current = currentUser;
@@ -476,6 +500,7 @@ export function ConnectLiveRoom({
     document.addEventListener('visibilitychange', handleVisibilityRestore);
 
     // Register MediaSession so mobile OS treats meeting as active audio call
+    // and supports background/lock-screen mute/unmute controls cleanly.
     try {
       if ('mediaSession' in navigator) {
         navigator.mediaSession.metadata = new MediaMetadata({
@@ -484,6 +509,12 @@ export function ConnectLiveRoom({
           album: `${meeting.scheduledDate} · ${meeting.startTime} EAT`,
         });
         navigator.mediaSession.playbackState = localHoldRef.current ? 'paused' : 'playing';
+        navigator.mediaSession.setActionHandler('pause', () => {
+          if (handleToggleMicRef.current) void handleToggleMicRef.current();
+        });
+        navigator.mediaSession.setActionHandler('play', () => {
+          if (handleToggleMicRef.current) void handleToggleMicRef.current();
+        });
       }
     } catch {
       // Optional API
@@ -502,14 +533,17 @@ export function ConnectLiveRoom({
         silentGain.connect(keepAliveCtx.destination);
         osc.start();
         keepAliveCtx.onstatechange = () => {
-          // Unexpected OS audio interruption (e.g., incoming GSM/WhatsApp call) triggers automatic Hold
+          // On transient OS audio interruptions (screen lock, notification chime),
+          // prompt to resume incoming audio rather than force-muting the entire call into Hold.
           if (
             keepAliveCtx &&
             (keepAliveCtx.state as string) === 'interrupted' &&
-            !localHoldRef.current &&
-            engageHoldModeRef.current
+            !localHoldRef.current
           ) {
-            void engageHoldModeRef.current('phone_call');
+            setAudioPlaybackBlocked(true);
+            setStatusNotice(
+              'Audio was briefly interrupted by your device. Tap "Enable Audio" to restore incoming voices.'
+            );
           }
         };
       } catch {
@@ -959,6 +993,19 @@ export function ConnectLiveRoom({
       setWaitingAdmission(false);
       setConnState(ConnectionState.Connecting);
 
+      // Unlock browser audio playback synchronously inside the Join tap gesture
+      // BEFORE awaiting Firestore consent or LiveKit token fetches so mobile Safari/Chrome
+      // do not block incoming meeting voices.
+      try {
+        const ctx = getSharedConnectAudioContext();
+        if (ctx && ctx.state === 'suspended') {
+          void ctx.resume().catch(() => undefined);
+        }
+        void room.startAudio().catch(() => undefined);
+      } catch {
+        // Fallback banner handles strict autoplay policies after connect
+      }
+
       try {
         await upsertConnectConsent({
           meetingId: meeting.meetingId,
@@ -1153,6 +1200,10 @@ export function ConnectLiveRoom({
     }
   };
 
+  useEffect(() => {
+    handleToggleMicRef.current = handleToggleMic;
+  });
+
   const handleToggleCam = async () => {
     const next = !camOn;
     try {
@@ -1191,7 +1242,7 @@ export function ConnectLiveRoom({
 
   const handleLaunchAllyMemberPresentation = useCallback(
     async (mode: 'screenshare' | 'video_presentation') => {
-      setAllyMemberLaunchStatus('Opening AllyMember Companion app...');
+      setAllyMemberLaunchStatus('Opening AllyMember in translucent overlay mode...');
       const res = await openAllyMemberPresentationBridge({
         meetingId: meeting.meetingId,
         meetingTitle: meeting.title,
@@ -1204,11 +1255,11 @@ export function ConnectLiveRoom({
       });
       if (res.launched) {
         setAllyMemberLaunchStatus(
-          'AllyMember opened. Return here anytime — your seat stays active in the meeting room.'
+          'AllyMember opened in translucent background overlay. Keep this meeting tab open so members continue seeing and hearing you live.'
         );
       } else {
         setAllyMemberLaunchStatus(
-          'Your phone did not open a screen-share handler in AllyMember yet. Update AllyMember when v1.3.0+ is released, or use "Present Video" right here.'
+          'AllyMember overlay bridge signal sent without closing this tab. If the app did not appear, update AllyMember or use "Present Video" right here.'
         );
       }
     },
@@ -1224,11 +1275,14 @@ export function ConnectLiveRoom({
     }
     if (!screenOn && !screenShareSupport.supported) {
       setShowAllyMemberSharePrompt(screenShareSupport.isAndroid);
-      setStatusNotice(
-        screenShareSupport.isAndroid
-          ? `${screenShareSupport.reason} Tap "Share via AllyMember App" or "Present Video" below.`
-          : screenShareSupport.reason
-      );
+      if (screenShareSupport.isAndroid) {
+        setStatusNotice(
+          'Launching AllyMember translucent overlay to share your screen while keeping this website meeting tab open...'
+        );
+        void handleLaunchAllyMemberPresentation('screenshare');
+      } else {
+        setStatusNotice(screenShareSupport.reason);
+      }
       return;
     }
     const next = !screenOn;
@@ -1253,7 +1307,7 @@ export function ConnectLiveRoom({
       }
       setStatusNotice(
         screenShareSupport.isAndroid
-          ? `Android screen share notice: ${msg}. Tap "Share via AllyMember App" or use "Present Video".`
+          ? `Android screen share notice: ${msg}. Tap "Share via AllyMember App" for translucent overlay or use "Present Video".`
           : msg
       );
     }
@@ -1563,6 +1617,15 @@ export function ConnectLiveRoom({
   const handleLeave = async () => {
     explicitLeavingRef.current = true;
     setConnectMeetingKeepAlive(false);
+    if (pipWindowRef.current && !pipWindowRef.current.closed) {
+      try {
+        pipWindowRef.current.close();
+      } catch {
+        // Ignore
+      }
+      pipWindowRef.current = null;
+      setPipActive(false);
+    }
     try {
       speechRecognitionRef.current?.stop();
     } catch {
@@ -1655,10 +1718,215 @@ export function ConnectLiveRoom({
 
   const activeScreenShareTile = remoteTiles.find((t) => Boolean(t.screenTrack));
   const roomMessages = chatMessages.filter((c) => c.meetingId === meeting.meetingId);
+  const activeSpeakerTile = remoteTiles.find((t) => t.isSpeaking && !t.audioMuted);
   const myQualityBadge = qualityLabel(localQuality);
   const participantCount =
     connState === ConnectionState.Connected ? remoteTiles.length + 1 : remoteTiles.length;
   const activeHandList = Object.entries(raisedHands);
+
+  useEffect(() => {
+    const curLen = roomMessages.length;
+    const prevLen = prevRoomMessagesCountRef.current;
+    if (curLen > prevLen && drawerTab !== 'chat') {
+      setUnreadChatCount((prev) => prev + (curLen - prevLen));
+    }
+    prevRoomMessagesCountRef.current = curLen;
+  }, [drawerTab, roomMessages.length]);
+
+  const activeSpeakerSummary = activeScreenShareTile
+    ? `Presenting: ${activeScreenShareTile.name}`
+    : activeSpeakerTile
+      ? `Speaking: ${activeSpeakerTile.name}`
+      : micOn && !localHold
+        ? 'Your mic is live'
+        : 'Room audio active';
+
+  const syncPipWindowContents = useCallback(
+    (win: Window) => {
+      try {
+        const doc = win.document;
+        const speakerEl = doc.getElementById('sa-pip-speaker');
+        const countEl = doc.getElementById('sa-pip-count');
+        const micBtn = doc.getElementById('sa-pip-mic-btn');
+        if (speakerEl) speakerEl.textContent = activeSpeakerSummary;
+        if (countEl) countEl.textContent = `${participantCount} in room`;
+        if (micBtn) {
+          micBtn.textContent = localHold
+            ? 'Resume Meeting'
+            : micOn
+              ? 'Mute Mic'
+              : 'Unmute Mic';
+          (micBtn as HTMLButtonElement).style.backgroundColor =
+            micOn && !localHold ? '#0E6B38' : '#DC2626';
+        }
+      } catch {
+        // Ignore closed PiP window errors
+      }
+    },
+    [activeSpeakerSummary, localHold, micOn, participantCount]
+  );
+
+  useEffect(() => {
+    if (pipActive && pipWindowRef.current && !pipWindowRef.current.closed) {
+      syncPipWindowContents(pipWindowRef.current);
+    }
+  }, [pipActive, syncPipWindowContents]);
+
+  useEffect(() => {
+    return () => {
+      if (pipWindowRef.current && !pipWindowRef.current.closed) {
+        try {
+          pipWindowRef.current.close();
+        } catch {
+          // Ignore
+        }
+      }
+    };
+  }, []);
+
+  const handleToggleMiniControls = async () => {
+    if (pipActive && pipWindowRef.current && !pipWindowRef.current.closed) {
+      pipWindowRef.current.close();
+      pipWindowRef.current = null;
+      setPipActive(false);
+      return;
+    }
+
+    const docPip = (
+      window as unknown as {
+        documentPictureInPicture?: {
+          requestWindow: (opts?: { width?: number; height?: number }) => Promise<Window>;
+        };
+      }
+    ).documentPictureInPicture;
+
+    if (!docPip || typeof docPip.requestWindow !== 'function') {
+      setStatusNotice(
+        'Floating Mini Bar requires desktop/Android Chrome Document Picture-in-Picture. On Android, your meeting audio stays live automatically in notification controls.'
+      );
+      return;
+    }
+
+    try {
+      const pipWin = await docPip.requestWindow({ width: 320, height: 165 });
+      pipWindowRef.current = pipWin;
+      setPipActive(true);
+      const doc = pipWin.document;
+      doc.body.style.margin = '0';
+      doc.body.style.padding = '12px';
+      doc.body.style.fontFamily = 'system-ui, -apple-system, sans-serif';
+      doc.body.style.backgroundColor = '#0F1A13';
+      doc.body.style.color = '#EAF2EC';
+      doc.body.style.display = 'flex';
+      doc.body.style.flexDirection = 'column';
+      doc.body.style.justifyContent = 'space-between';
+      doc.body.style.height = '100vh';
+      doc.body.style.boxSizing = 'border-box';
+
+      const header = doc.createElement('div');
+      header.style.display = 'flex';
+      header.style.justifyContent = 'space-between';
+      header.style.alignItems = 'center';
+      header.style.gap = '8px';
+
+      const titleEl = doc.createElement('div');
+      titleEl.textContent = meeting.title;
+      titleEl.style.fontWeight = '700';
+      titleEl.style.fontSize = '13px';
+      titleEl.style.overflow = 'hidden';
+      titleEl.style.textOverflow = 'ellipsis';
+      titleEl.style.whiteSpace = 'nowrap';
+
+      const countEl = doc.createElement('span');
+      countEl.id = 'sa-pip-count';
+      countEl.style.fontSize = '11px';
+      countEl.style.color = '#6EE7A0';
+      countEl.style.flexShrink = '0';
+
+      header.appendChild(titleEl);
+      header.appendChild(countEl);
+
+      const speakerEl = doc.createElement('div');
+      speakerEl.id = 'sa-pip-speaker';
+      speakerEl.style.fontSize = '12px';
+      speakerEl.style.color = '#9DB0A2';
+      speakerEl.style.marginTop = '6px';
+
+      const actions = doc.createElement('div');
+      actions.style.display = 'flex';
+      actions.style.gap = '8px';
+      actions.style.marginTop = '12px';
+
+      const micBtn = doc.createElement('button');
+      micBtn.id = 'sa-pip-mic-btn';
+      micBtn.type = 'button';
+      micBtn.style.flex = '1';
+      micBtn.style.padding = '9px 12px';
+      micBtn.style.border = 'none';
+      micBtn.style.borderRadius = '10px';
+      micBtn.style.color = '#FFFFFF';
+      micBtn.style.fontWeight = '700';
+      micBtn.style.fontSize = '12px';
+      micBtn.style.cursor = 'pointer';
+      micBtn.addEventListener('click', () => {
+        if (handleToggleMicRef.current) void handleToggleMicRef.current();
+      });
+
+      const closeBtn = doc.createElement('button');
+      closeBtn.type = 'button';
+      closeBtn.textContent = 'Close';
+      closeBtn.style.padding = '9px 12px';
+      closeBtn.style.border = '1px solid #2A3D30';
+      closeBtn.style.borderRadius = '10px';
+      closeBtn.style.backgroundColor = '#1E3125';
+      closeBtn.style.color = '#EAF2EC';
+      closeBtn.style.fontWeight = '600';
+      closeBtn.style.fontSize = '12px';
+      closeBtn.style.cursor = 'pointer';
+      closeBtn.addEventListener('click', () => {
+        pipWin.close();
+      });
+
+      actions.appendChild(micBtn);
+      actions.appendChild(closeBtn);
+
+      doc.body.replaceChildren(header, speakerEl, actions);
+      syncPipWindowContents(pipWin);
+      pipWin.addEventListener('pagehide', () => {
+        pipWindowRef.current = null;
+        setPipActive(false);
+      });
+    } catch {
+      setStatusNotice('Unable to open floating Mini Bar in this browser window.');
+    }
+  };
+
+  const renderMemberAvatar = (
+    uid: string,
+    displayName: string,
+    sizeClass = 'w-14 h-14 text-lg',
+    fallbackClass = 'bg-[#223528] border border-[#3B5944] text-[#EAF2EC]'
+  ) => {
+    const avatarUrl = avatarByUid.get(uid);
+    const hasValidAvatar = Boolean(avatarUrl && !failedAvatarUids[uid]);
+    if (hasValidAvatar && avatarUrl) {
+      return (
+        <img
+          src={avatarUrl}
+          alt={displayName}
+          onError={() => setFailedAvatarUids((prev) => ({ ...prev, [uid]: true }))}
+          className={`${sizeClass} rounded-full object-cover border border-emerald-400/50 shadow-sm shrink-0`}
+        />
+      );
+    }
+    return (
+      <div
+        className={`${sizeClass} rounded-full ${fallbackClass} font-display font-bold flex items-center justify-center shrink-0`}
+      >
+        {(displayName || 'SA').trim().slice(0, 2).toUpperCase()}
+      </div>
+    );
+  };
 
   // Screen 1: Pre-Join Consent & Audio-Only Option
   if (!consentConfirmed || (connState === ConnectionState.Disconnected && !waitingAdmission)) {
@@ -1876,6 +2144,20 @@ export function ConnectLiveRoom({
           >
             <Copy className="w-3.5 h-3.5" />
             Copy Link
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void handleToggleMiniControls()}
+            title="Float active speaker & mic mute mini-bar while viewing other tabs"
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-[11px] font-semibold cursor-pointer ${
+              pipActive
+                ? 'bg-[#0E6B38] border-emerald-400 text-white'
+                : 'bg-[#1E3125] hover:bg-[#274030] border-[#2A3D30] text-[#EAF2EC]'
+            }`}
+          >
+            <Volume2 className="w-3.5 h-3.5" />
+            {pipActive ? 'Mini Bar On' : 'Mini Bar'}
           </button>
 
           {(isChairOrAdmin || isSecretary) && (
@@ -2112,9 +2394,12 @@ export function ConnectLiveRoom({
                 <RemoteVideoCanvas track={localCameraTrack} muted />
               ) : (
                 <div className="flex flex-col items-center gap-2 p-4 text-center">
-                  <div className="w-14 h-14 rounded-full bg-[#0E6B38] text-white font-display font-bold text-lg flex items-center justify-center">
-                    {currentUser.displayName.slice(0, 2).toUpperCase()}
-                  </div>
+                  {renderMemberAvatar(
+                    currentUser.uid,
+                    currentUser.displayName,
+                    'w-14 h-14 text-lg',
+                    'bg-[#0E6B38] text-white'
+                  )}
                   <span className="text-xs text-[#9DB0A2]">
                     {localHold ? 'On Hold' : camOn ? 'Initializing camera...' : 'Audio-Only Mode'}
                   </span>
@@ -2172,17 +2457,20 @@ export function ConnectLiveRoom({
                     <RemoteVideoCanvas track={tile.cameraTrack} muted />
                   ) : (
                     <div className="flex flex-col items-center gap-2 p-4 text-center">
-                      <div className="w-14 h-14 rounded-full bg-[#223528] border border-[#3B5944] text-[#EAF2EC] font-display font-bold text-lg flex items-center justify-center">
-                        {tile.name.slice(0, 2).toUpperCase()}
-                      </div>
+                      {renderMemberAvatar(tile.identity, tile.name, 'w-14 h-14 text-lg')}
                       <span className="text-[11px] text-[#9DB0A2]">
                         {tileHold ? 'On Hold (Call / Break)' : 'Camera off'}
                       </span>
                     </div>
                   )}
 
-                  {(tileHand || tileHold) && (
+                  {(tileHand || tileHold || (tile.isSpeaking && !tile.audioMuted && !tileHold)) && (
                     <div className="absolute top-2 left-2 flex flex-wrap gap-1">
+                      {tile.isSpeaking && !tile.audioMuted && !tileHold && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-500 text-black text-[10px] font-bold">
+                          <Mic className="w-3 h-3" /> Speaking
+                        </span>
+                      )}
                       {tileHand && (
                         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500 text-black text-[10px] font-bold">
                           <Hand className="w-3 h-3" /> Hand Raised
@@ -2318,16 +2606,24 @@ export function ConnectLiveRoom({
 
             {drawerTab === 'participants' && (
               <div className="flex-1 overflow-y-auto p-3 space-y-2 text-xs">
-                <div className="rounded-xl bg-[#1E3125] p-3 flex items-center justify-between">
-                  <div>
-                    <div className="font-bold flex items-center gap-1.5">
-                      <span>{currentUser.displayName} (You)</span>
-                      {localHandRaised && <Hand className="w-3.5 h-3.5 text-amber-400" />}
-                      {localHold && <PauseCircle className="w-3.5 h-3.5 text-amber-400" />}
+                <div className="rounded-xl bg-[#1E3125] p-3 flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    {renderMemberAvatar(
+                      currentUser.uid,
+                      currentUser.displayName,
+                      'w-8 h-8 text-xs',
+                      'bg-[#0E6B38] text-white'
+                    )}
+                    <div className="min-w-0">
+                      <div className="font-bold flex items-center gap-1.5 truncate">
+                        <span className="truncate">{currentUser.displayName} (You)</span>
+                        {localHandRaised && <Hand className="w-3.5 h-3.5 text-amber-400 shrink-0" />}
+                        {localHold && <PauseCircle className="w-3.5 h-3.5 text-amber-400 shrink-0" />}
+                      </div>
+                      <div className="text-[11px] text-[#9DB0A2] capitalize">{currentUser.role}</div>
                     </div>
-                    <div className="text-[11px] text-[#9DB0A2] capitalize">{currentUser.role}</div>
                   </div>
-                  <span className="text-[11px] text-[#6EE7A0] font-semibold">
+                  <span className="text-[11px] text-[#6EE7A0] font-semibold shrink-0">
                     {localHold ? 'On Hold' : 'Connected'}
                   </span>
                 </div>
@@ -2336,15 +2632,23 @@ export function ConnectLiveRoom({
                     key={tile.identity}
                     className="rounded-xl bg-[#1E3125] p-3 flex items-center justify-between gap-2"
                   >
-                    <div className="min-w-0">
-                      <div className="font-semibold truncate flex items-center gap-1.5">
-                        <span>{tile.name}</span>
-                        {raisedHands[tile.identity] && <Hand className="w-3.5 h-3.5 text-amber-400" />}
-                        {heldParticipants[tile.identity]?.held && (
-                          <PauseCircle className="w-3.5 h-3.5 text-amber-400" />
-                        )}
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      {renderMemberAvatar(tile.identity, tile.name, 'w-8 h-8 text-xs')}
+                      <div className="min-w-0">
+                        <div className="font-semibold truncate flex items-center gap-1.5">
+                          <span className="truncate">{tile.name}</span>
+                          {tile.isSpeaking && !tile.audioMuted && (
+                            <Mic className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                          )}
+                          {raisedHands[tile.identity] && (
+                            <Hand className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                          )}
+                          {heldParticipants[tile.identity]?.held && (
+                            <PauseCircle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                          )}
+                        </div>
+                        <div className="text-[11px] text-[#9DB0A2] capitalize">{tile.role}</div>
                       </div>
-                      <div className="text-[11px] text-[#9DB0A2] capitalize">{tile.role}</div>
                     </div>
                     {canModerate && (
                       <div className="flex items-center gap-1.5 shrink-0">
@@ -2421,7 +2725,7 @@ export function ConnectLiveRoom({
                       className="inline-flex items-center justify-center gap-2 w-full px-3 py-2.5 rounded-xl bg-[#1E3125] hover:bg-[#274030] border border-[#0E6B38] text-[#6EE7A0] font-semibold cursor-pointer"
                     >
                       <Smartphone className="w-4 h-4" />
-                      Open AllyMember to Share Screen
+                      Share via AllyMember (Translucent Overlay)
                     </button>
                     {allyMemberLaunchStatus && (
                       <p className="text-[11px] text-[#9DB0A2] leading-relaxed">
@@ -2515,20 +2819,20 @@ export function ConnectLiveRoom({
 
             {drawerTab === 'controls' && (
               <div className="flex-1 overflow-y-auto p-3.5 space-y-3 text-xs">
-                {/* Automatic Voice Equalizer Level */}
+                {/* Meeting Speaker Level */}
                 <div className="space-y-2 rounded-xl bg-[#1E3125] p-3 border border-[#2A3D30]">
                   <div className="font-semibold flex items-center gap-1.5">
                     <Volume2 className="w-4 h-4 text-[#6EE7A0]" />
-                    Balanced Voice Equalizer
+                    Incoming Audio Volume
                   </div>
                   <p className="text-[11px] text-[#9DB0A2]">
-                    Dynamic voice compression is active to lift quiet speakers and level loud peaks automatically.
+                    Direct 48 kHz WebRTC audio with echo cancellation, noise suppression, auto-gain control, and packet-loss redundancy (RED). Use your phone volume buttons for extra loudness.
                   </p>
                   <div className="flex gap-1.5">
                     {[
-                      { label: 'Normal (100%)', val: 1.0 },
-                      { label: 'Balanced (125%)', val: 1.25 },
-                      { label: 'Loud Boost (160%)', val: 1.6 },
+                      { label: 'Quiet (70%)', val: 0.7 },
+                      { label: 'Balanced (85%)', val: 0.85 },
+                      { label: 'Full (100%)', val: 1.0 },
                     ].map((opt) => (
                       <button
                         key={opt.val}
@@ -2792,8 +3096,11 @@ export function ConnectLiveRoom({
 
         <button
           type="button"
-          onClick={() => setDrawerTab((d) => (d === 'chat' ? 'none' : 'chat'))}
-          className={`inline-flex items-center gap-1.5 px-3.5 py-2.5 min-h-[46px] rounded-xl text-xs font-bold cursor-pointer ${
+          onClick={() => {
+            setDrawerTab((d) => (d === 'chat' ? 'none' : 'chat'));
+            setUnreadChatCount(0);
+          }}
+          className={`inline-flex items-center gap-1.5 px-3.5 py-2.5 min-h-[46px] rounded-xl text-xs font-bold cursor-pointer relative ${
             drawerTab === 'chat'
               ? 'bg-[#0E6B38] text-white'
               : 'bg-[#1E3125] hover:bg-[#274030] text-white'
@@ -2801,6 +3108,11 @@ export function ConnectLiveRoom({
         >
           <MessageSquare className="w-4 h-4" />
           <span>Chat ({roomMessages.length})</span>
+          {unreadChatCount > 0 && (
+            <span className="absolute -top-1.5 -right-1.5 px-1.5 py-0.5 rounded-full bg-red-600 text-white text-[10px] font-bold animate-pulse">
+              {unreadChatCount}
+            </span>
+          )}
         </button>
 
         <button

@@ -31,6 +31,7 @@ import {
   deriveAttendanceRosterForDate,
   generateNextMeetingCode,
 } from '../../lib/minutesGenerator';
+import { getApproved2027MeetingByDate } from '../../lib/fortnightly2027Calendar';
 
 interface ConnectSavaMinutesModalProps {
   meeting: ConnectMeetingRecord;
@@ -90,6 +91,10 @@ export function ConnectSavaMinutesModal({
 
   const meetingAttendance = attendance.filter((a) => a.meetingId === meeting.meetingId);
   const connectPresentNames = meetingAttendance.map((a) => a.memberName).filter(Boolean);
+  const connectPresentUidSet = new Set(meetingAttendance.map((a) => a.memberUid).filter(Boolean));
+  const connectPresentNameSet = new Set(
+    connectPresentNames.map((n) => n.trim().toLowerCase()).filter(Boolean)
+  );
   const approvedMembers = directory.filter((d) => d.status === 'approved');
   const chairRoster = deriveAttendanceRosterForDate(
     meeting.scheduledDate,
@@ -102,8 +107,53 @@ export function ConnectSavaMinutesModal({
     new Set([...chairRoster.presentNames, ...connectPresentNames].filter(Boolean))
   );
   const presentUids = Array.from(
-    new Set(meetingAttendance.map((a) => a.memberUid).filter(Boolean))
+    new Set([...chairRoster.presentUids, ...meetingAttendance.map((a) => a.memberUid)].filter(Boolean))
   );
+
+  // Cross-check non-present approved members against Chairperson dashboard attendance & apologies
+  const chairByUid = new Map(
+    attendanceRecords
+      .filter((a) => a.weekDate === meeting.scheduledDate)
+      .map((a) => [a.memberUid, a])
+  );
+  const rsvpByUid = new Map(
+    meetingResponses
+      .filter((r) => r.meetingDate === meeting.scheduledDate)
+      .map((r) => [r.memberUid, r])
+  );
+  const effectiveApologyList: string[] = [];
+  const effectiveAbsentWithoutApologyList: string[] = [];
+  for (const member of approvedMembers) {
+    const isPresentInConnectOrChair =
+      presentUids.includes(member.uid) ||
+      connectPresentUidSet.has(member.uid) ||
+      connectPresentNameSet.has(member.displayName.trim().toLowerCase());
+    if (isPresentInConnectOrChair) continue;
+    const cRec = chairByUid.get(member.uid);
+    const rRec = rsvpByUid.get(member.uid);
+    if (cRec?.status === 'absent_apology' || rRec?.responseStatus === 'apology') {
+      const reason = cRec?.notes || rRec?.apologyReason || 'Apology submitted';
+      effectiveApologyList.push(`${member.displayName} (${reason})`);
+    } else {
+      effectiveAbsentWithoutApologyList.push(member.displayName);
+    }
+  }
+  const combinedApologiesText = [
+    effectiveApologyList.length > 0 ? `Absent with Apology: ${effectiveApologyList.join('; ')}` : '',
+    effectiveAbsentWithoutApologyList.length > 0
+      ? `Absent Without Apology: ${effectiveAbsentWithoutApologyList.join(', ')}`
+      : '',
+  ]
+    .filter(Boolean)
+    .join(' | ') || 'None (All approved members attended)';
+
+  const resolvedDayAgenda =
+    (meeting.agenda && !/^none(\s+specified)?$/i.test(meeting.agenda.trim())
+      ? meeting.agenda.trim()
+      : '') ||
+    existingMeetings.find((m) => m.date === meeting.scheduledDate)?.agenda?.trim() ||
+    getApproved2027MeetingByDate(meeting.scheduledDate)?.defaultAgenda ||
+    '';
 
   const handleUploadTranscriptFile = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -176,8 +226,11 @@ export function ConnectSavaMinutesModal({
     }
     setSaving(true);
     try {
+      const effectiveMeeting = resolvedDayAgenda
+        ? { ...meeting, agenda: resolvedDayAgenda }
+        : meeting;
       const minutesId = await saveConnectTranscriptAndMinutesDraft({
-        meeting,
+        meeting: effectiveMeeting,
         user: currentUser,
         transcriptText,
         source,
@@ -195,7 +248,7 @@ export function ConnectSavaMinutesModal({
         existingMinutes,
         attendanceRecords,
         meetingResponses,
-        apologiesOverrideText: chairRoster.absentApologiesText,
+        apologiesOverrideText: combinedApologiesText,
       });
       onSavedMinutes(minutesId, submitToChairperson);
     } catch (err: unknown) {
@@ -278,14 +331,33 @@ export function ConnectSavaMinutesModal({
                   ? presentNames.join(', ')
                   : 'No attendance logged yet — Secretary will confirm.'}
               </p>
-              {chairRoster.apologyNames.length > 0 && (
+              {effectiveApologyList.length > 0 && (
                 <p className="text-[#4B5E52] dark:text-[#9DB0A2] leading-relaxed">
-                  <strong>Apologies ({chairRoster.apologyNames.length}):</strong>{' '}
-                  {chairRoster.absentApologiesText}
+                  <strong>Absent with Apology ({effectiveApologyList.length}):</strong>{' '}
+                  {effectiveApologyList.join('; ')}
+                </p>
+              )}
+              {effectiveAbsentWithoutApologyList.length > 0 && (
+                <p className="text-amber-700 dark:text-amber-300 leading-relaxed">
+                  <strong>
+                    Absent Without Apology ({effectiveAbsentWithoutApologyList.length} — per Chairperson dashboard):
+                  </strong>{' '}
+                  {effectiveAbsentWithoutApologyList.join(', ')}
                 </p>
               )}
             </div>
           </div>
+
+          {resolvedDayAgenda && (
+            <div className="rounded-xl border border-[#DCE5DC] dark:border-[#2A3D30] p-3.5 bg-[#FAFAF8] dark:bg-[#132018] space-y-1">
+              <div className="font-semibold text-[#0E6B38] dark:text-[#6EE7A0]">
+                Day&apos;s Scheduled Agenda Loaded for SAVA ({meeting.scheduledDate})
+              </div>
+              <pre className="whitespace-pre-wrap font-sans text-[11px] text-[#4B5E52] dark:text-[#9DB0A2] leading-relaxed">
+                {resolvedDayAgenda}
+              </pre>
+            </div>
+          )}
 
           {error && (
             <div

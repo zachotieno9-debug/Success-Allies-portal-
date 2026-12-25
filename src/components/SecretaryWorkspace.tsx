@@ -387,11 +387,11 @@ export function SecretaryWorkspace({
       });
       const skippedCount = Math.max(0, 4 - result.createdCount - result.updatedCount);
       setMeetingMsg(
-        `Weekly Scheduler complete: created ${result.createdCount} Monday meeting(s), updated ${result.updatedCount} Meet link(s), skipped ${skippedCount} already-scheduled date(s).`
+        `Fortnightly Scheduler complete: created ${result.createdCount} meeting(s), updated ${result.updatedCount} agenda/link(s), skipped ${skippedCount} already-scheduled date(s).`
       );
     } catch (err) {
       setMeetingMsg(
-        err instanceof Error ? err.message : 'Unable to auto-schedule upcoming Monday meetings.'
+        err instanceof Error ? err.message : 'Unable to auto-schedule upcoming fortnightly meetings.'
       );
     } finally {
       setScheduleNextFourBusy(false);
@@ -411,7 +411,7 @@ export function SecretaryWorkspace({
         actor: currentUser,
       });
       setMeetingMsg(
-        `Approved 2027 Fortnightly Calendar synced: created ${result.createdCount} meeting(s), preserved ${result.skippedCount} existing meeting(s) (27 total slots including Dec 27 Annual Review).`
+        `2027–2028 Fortnightly Calendar & Agendas synced: created ${result.createdCount}, updated ${result.updatedCount} agenda(s), preserved ${result.skippedCount} existing meeting(s) (33 sequenced slots from Jan 2027 through Mar 2028).`
       );
     } catch (err) {
       setMeetingMsg(
@@ -908,7 +908,7 @@ export function SecretaryWorkspace({
                 maxLength={140}
                 value={mTitle}
                 onChange={(e) => setMTitle(e.target.value)}
-                placeholder="e.g. Weekly Cooperative Review"
+                placeholder="e.g. Fortnightly Cooperative Review"
                 className="w-full px-3 py-2 min-h-[40px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#121F17] text-[#14231B] dark:text-[#EAF2EC] text-xs"
               />
             </div>
@@ -935,7 +935,7 @@ export function SecretaryWorkspace({
                   maxLength={24}
                   value={mTime}
                   onChange={(e) => setMTime(e.target.value)}
-                  placeholder="8:00 PM EAT"
+                  placeholder="9:10 PM EAT"
                   className="w-full px-3 py-2 min-h-[40px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#121F17] text-[#14231B] dark:text-[#EAF2EC] text-xs"
                 />
               </div>
@@ -957,13 +957,13 @@ export function SecretaryWorkspace({
             <div className="space-y-2">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <label className="block text-xs font-semibold text-[#14231B] dark:text-[#EAF2EC]">
-                  Google Meet Link (9:00 PM EAT Notice · 9:10 PM EAT Bell)
+                  Google Meet / Backup Link (8:10 AM &amp; 9:00 PM EAT Notices · 9:10 PM Start)
                 </label>
                 <div className="flex flex-wrap items-center gap-3">
                   <a
                     href={getGoogleCalendarWeeklyMeetUrl({
                       mondayIso: mDate || clockState.mondayIso,
-                      meetingTitle: mTitle.trim() || 'Success Allies Weekly Cooperative Meeting',
+                      meetingTitle: mTitle.trim() || 'Success Allies Fortnightly Cooperative Meeting',
                       portalUrl:
                         typeof window !== 'undefined'
                           ? window.location.origin
@@ -974,7 +974,7 @@ export function SecretaryWorkspace({
                     className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#0E6B38] dark:text-[#6EE7A0] hover:underline"
                   >
                     <CalendarPlus className="w-3 h-3" />
-                    Recurring Weekly Meet
+                    Recurring Fortnightly (14d)
                     <ExternalLink className="w-3 h-3" />
                   </a>
                   <a
@@ -1006,7 +1006,7 @@ export function SecretaryWorkspace({
                 className="w-full px-3 py-2 min-h-[40px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#121F17] text-[#14231B] dark:text-[#EAF2EC] text-xs font-mono-num"
               />
               <p className="text-[11px] text-[#4B5E52] dark:text-[#9DB0A2]">
-                Pasting a full invite auto-extracts the Meet URL. Every Monday at 9:00 PM EAT, this link is sent as an Official Notice and AllyMember notification for the 9:10 PM EAT sound alert.
+                On scheduled fortnightly meeting Mondays (every 14 days from 4 Jan 2027), the portal posts the day&apos;s agenda &amp; unique link at 8:10 AM EAT &amp; 9:00 PM EAT across Portal, AllyMember &amp; Allies Dispatch SMS for the 9:10 PM EAT meeting.
               </p>
             </div>
 
@@ -1103,8 +1103,8 @@ export function SecretaryWorkspace({
             >
               <CalendarPlus className="w-3.5 h-3.5" />
               {seed2027Busy
-                ? 'Syncing 2027 Schedule...'
-                : 'Sync All 27 Approved 2027 Fortnightly Meetings'}
+                ? 'Syncing 2027–2028 Schedule...'
+                : 'Sync All 33 Fortnightly Meetings (2027–2028)'}
             </button>
           </form>
 
@@ -1194,7 +1194,7 @@ export function SecretaryWorkspace({
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-2 pt-1">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-2 pt-1">
                 {getMondayMeetScheduleStages(clockState).map((stage) => (
                   <div
                     key={stage.key}

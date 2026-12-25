@@ -162,7 +162,8 @@ service cloud.firestore {
           'meetingDay', 'meetingTime', 'mshwariNote', 'loanInterestConfigured',
           'loanInterestRatePercent', 'loanInterestPolicyNote', 'groupStartDate',
           'provisionalLoanSavingsMultiplier', 'formallyApprovedLoanCeilingKes',
-          'loanCalculationMethod', 'mondayMeetLink', 'updatedByUid', 'updatedByName', 'updatedAt'
+          'loanCalculationMethod', 'loanActivationDateIso', 'loanActivationChangeReason',
+          'mondayMeetLink', 'updatedByUid', 'updatedByName', 'updatedAt'
         ]) &&
         data.weeklyContributionKes is number && data.weeklyContributionKes > 0 &&
         data.growthPercentage is number && data.growthPercentage >= 0 && data.growthPercentage <= 100 &&
@@ -181,6 +182,8 @@ service cloud.firestore {
         (!('provisionalLoanSavingsMultiplier' in data) || (data.provisionalLoanSavingsMultiplier is number && data.provisionalLoanSavingsMultiplier >= 0 && data.provisionalLoanSavingsMultiplier <= 10)) &&
         (!('formallyApprovedLoanCeilingKes' in data) || (data.formallyApprovedLoanCeilingKes is number && data.formallyApprovedLoanCeilingKes >= 0)) &&
         (!('loanCalculationMethod' in data) || (data.loanCalculationMethod is string && data.loanCalculationMethod.size() <= 120)) &&
+        (!('loanActivationDateIso' in data) || isValidDateString(data.loanActivationDateIso, 4, 20)) &&
+        (!('loanActivationChangeReason' in data) || (data.loanActivationChangeReason is string && data.loanActivationChangeReason.size() <= 300)) &&
         (!('mondayMeetLink' in data) || (data.mondayMeetLink is string && data.mondayMeetLink.size() <= 200)) &&
         isValidId(data.updatedByUid) &&
         data.updatedByName is string && data.updatedByName.size() >= 2 && data.updatedByName.size() <= 80 &&
@@ -811,33 +814,47 @@ service cloud.firestore {
           'userId', 'consentGranted', 'cashflowStabilityScore', 'createdAt', 'updatedAt'
         ]) &&
         data.keys().hasOnly([
-          'userId', 'consentGranted', 'cashflowStabilityScore',
-          'declaredIncomeBand', 'monthlyObligationsKes', 'notes',
-          'smsCollectionStartDate', 'analysisWindowMonths', 'mpesaMonthlyInflowKes',
+          'userId', 'consentGranted', 'consentUpdatedAtIso', 'consentMethod',
+          'cashflowStabilityScore', 'declaredIncomeBand', 'monthlyObligationsKes',
+          'externalDebtEstimatedKes', 'averageNetMonthlyDisposableKes', 'notes',
+          'smsCollectionStartDate', 'analysisWindowMonths', 'smsMonthsWithData',
+          'smsTransactionCount6m', 'processedTxHashes', 'mpesaMonthlyInflowKes',
           'fulizaUsageCount6m', 'fulizaRepaidOnTimeRatio', 'hustlerFundRepaymentScore',
-          'bankCashflowConsistencyScore', 'savaCombinedLoanRating', 'recommendedLoanLimitKes',
-          'anniversaryUnlockDate', 'savaReasoningSummary', 'lastSmsSyncAtIso', 'sourceApp',
-          'createdAt', 'updatedAt'
+          'bankCashflowConsistencyScore', 'savaCombinedLoanRating', 'creditScoreOutOf100',
+          'creditScoreCategory', 'recommendedLoanLimitKes', 'anniversaryUnlockDate',
+          'preferredExplanationLanguage', 'savaReasoningSummary', 'lastSmsSyncAtIso',
+          'sourceApp', 'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.userId) &&
         data.userId == userId &&
         data.consentGranted is bool &&
+        (!('consentUpdatedAtIso' in data) || (data.consentUpdatedAtIso is string && data.consentUpdatedAtIso.size() <= 40)) &&
+        (!('consentMethod' in data) || data.consentMethod in ['website', 'ally_member', 'revoked']) &&
         data.cashflowStabilityScore is number &&
         data.cashflowStabilityScore >= 0 &&
         data.cashflowStabilityScore <= 100 &&
         (!('declaredIncomeBand' in data) || (data.declaredIncomeBand is string && data.declaredIncomeBand.size() <= 80)) &&
         (!('monthlyObligationsKes' in data) || (data.monthlyObligationsKes is number && data.monthlyObligationsKes >= 0 && data.monthlyObligationsKes <= 10000000)) &&
+        (!('externalDebtEstimatedKes' in data) || (data.externalDebtEstimatedKes is number && data.externalDebtEstimatedKes >= 0 && data.externalDebtEstimatedKes <= 10000000)) &&
+        (!('averageNetMonthlyDisposableKes' in data) || (data.averageNetMonthlyDisposableKes is number && data.averageNetMonthlyDisposableKes >= 0 && data.averageNetMonthlyDisposableKes <= 10000000)) &&
         (!('notes' in data) || (data.notes is string && data.notes.size() <= 400)) &&
         (!('smsCollectionStartDate' in data) || (data.smsCollectionStartDate is string && data.smsCollectionStartDate.size() <= 20)) &&
         (!('analysisWindowMonths' in data) || (data.analysisWindowMonths is number && data.analysisWindowMonths >= 1 && data.analysisWindowMonths <= 24)) &&
+        (!('smsMonthsWithData' in data) || (data.smsMonthsWithData is number && data.smsMonthsWithData >= 0 && data.smsMonthsWithData <= 12)) &&
+        (!('smsTransactionCount6m' in data) || (data.smsTransactionCount6m is number && data.smsTransactionCount6m >= 0 && data.smsTransactionCount6m <= 50000)) &&
+        (!('processedTxHashes' in data) || (data.processedTxHashes is list && data.processedTxHashes.size() <= 200 &&
+          (data.processedTxHashes.size() == 0 || (data.processedTxHashes[0] is string && data.processedTxHashes[0].size() <= 80)))) &&
         (!('mpesaMonthlyInflowKes' in data) || (data.mpesaMonthlyInflowKes is number && data.mpesaMonthlyInflowKes >= 0 && data.mpesaMonthlyInflowKes <= 10000000)) &&
         (!('fulizaUsageCount6m' in data) || (data.fulizaUsageCount6m is number && data.fulizaUsageCount6m >= 0 && data.fulizaUsageCount6m <= 5000)) &&
         (!('fulizaRepaidOnTimeRatio' in data) || (data.fulizaRepaidOnTimeRatio is number && data.fulizaRepaidOnTimeRatio >= 0 && data.fulizaRepaidOnTimeRatio <= 100)) &&
         (!('hustlerFundRepaymentScore' in data) || (data.hustlerFundRepaymentScore is number && data.hustlerFundRepaymentScore >= 0 && data.hustlerFundRepaymentScore <= 100)) &&
         (!('bankCashflowConsistencyScore' in data) || (data.bankCashflowConsistencyScore is number && data.bankCashflowConsistencyScore >= 0 && data.bankCashflowConsistencyScore <= 100)) &&
         (!('savaCombinedLoanRating' in data) || (data.savaCombinedLoanRating is number && data.savaCombinedLoanRating >= 0 && data.savaCombinedLoanRating <= 100)) &&
+        (!('creditScoreOutOf100' in data) || (data.creditScoreOutOf100 is number && data.creditScoreOutOf100 >= 0 && data.creditScoreOutOf100 <= 100)) &&
+        (!('creditScoreCategory' in data) || data.creditScoreCategory in ['Excellent', 'Good', 'Moderate', 'High Risk', 'Very High Risk']) &&
         (!('recommendedLoanLimitKes' in data) || (data.recommendedLoanLimitKes is number && data.recommendedLoanLimitKes >= 0 && data.recommendedLoanLimitKes <= 10000000)) &&
         (!('anniversaryUnlockDate' in data) || (data.anniversaryUnlockDate is string && data.anniversaryUnlockDate.size() <= 20)) &&
+        (!('preferredExplanationLanguage' in data) || data.preferredExplanationLanguage in ['en', 'sw', 'sheng']) &&
         (!('savaReasoningSummary' in data) || (data.savaReasoningSummary is string && data.savaReasoningSummary.size() <= 1500)) &&
         (!('lastSmsSyncAtIso' in data) || (data.lastSmsSyncAtIso is string && data.lastSmsSyncAtIso.size() <= 40)) &&
         (!('sourceApp' in data) || data.sourceApp in ['ally_member', 'website']) &&
@@ -853,7 +870,8 @@ service cloud.firestore {
           'memberUid', 'memberName', 'memberCode', 'category',
           'categoryId', 'categoryName', 'amountKes', 'currency',
           'memberMpesaName', 'targetAccount', 'expiresAtIso', 'schemaVersion',
-          'ussdStatus', 'reconciliationStatus', 'notes',
+          'paymentProvider', 'ussdStatus', 'preparationNote', 'requestCreatedAtIso',
+          'reconciliationStatus', 'notes',
           'relatedEntityType', 'relatedEntityId', 'treasurerName', 'treasurerPhone',
           'source', 'selectedSimSlot', 'status', 'mpesaCode', 'rejectionReason',
           'submittedAt', 'verifiedByUid', 'verifiedByName', 'verifiedAt',
@@ -871,7 +889,14 @@ service cloud.firestore {
         (!('targetAccount' in data) || (data.targetAccount is string && data.targetAccount.size() <= 80)) &&
         (!('expiresAtIso' in data) || (data.expiresAtIso is string && data.expiresAtIso.size() <= 40)) &&
         (!('schemaVersion' in data) || (data.schemaVersion is string && data.schemaVersion.size() <= 16)) &&
-        (!('ussdStatus' in data) || data.ussdStatus in ['not_started', 'ussd_triggered', 'member_confirmed', 'cancelled']) &&
+        (!('paymentProvider' in data) || data.paymentProvider in ['assisted_ussd_ally_member', 'safaricom_daraja_stk']) &&
+        (!('ussdStatus' in data) || data.ussdStatus in [
+          'not_started', 'ussd_triggered', 'request_received', 'preparing_ussd',
+          'waiting_mpesa_confirmation', 'payment_confirmed', 'member_confirmed',
+          'cancelled', 'failed', 'timed_out'
+        ]) &&
+        (!('preparationNote' in data) || (data.preparationNote is string && data.preparationNote.size() <= 200)) &&
+        (!('requestCreatedAtIso' in data) || (data.requestCreatedAtIso is string && data.requestCreatedAtIso.size() <= 40)) &&
         (!('reconciliationStatus' in data) || data.reconciliationStatus in ['pending', 'sms_detected', 'matched_needs_review', 'verified_posted', 'rejected', 'expired']) &&
         (!('notes' in data) || (data.notes is string && data.notes.size() <= 300)) &&
         (!('relatedEntityType' in data) || data.relatedEntityType in ['', 'loan', 'attendance', 'contribution']) &&
@@ -1048,7 +1073,8 @@ service cloud.firestore {
           'meeting_reminder_910pm', 'contribution_overdue', 'penalty_overdue',
           'loan_overdue', 'consistency_praise', 'onboarding_interview_link',
           'onboarding_submitted', 'onboarding_approved', 'sava_encouragement',
-          'sava_congratulation', 'payment_pending_patience', 'manual_broadcast'
+          'sava_congratulation', 'payment_pending_patience', 'loan_qualification_status',
+          'manual_broadcast'
         ] &&
         data.message is string && data.message.size() >= 3 && data.message.size() <= 640 &&
         data.source in ['allies_dispatch', 'sava_web', 'secretary_web', 'treasurer_web', 'chairperson_web', 'member_web'] &&
@@ -2234,6 +2260,12 @@ service cloud.firestore {
             isValidPaymentRequest(incoming()) &&
             existing().memberUid == request.auth.uid &&
             existing().status in ['initiated', 'awaiting_verification'] &&
+            (!('paymentProvider' in existing()) || incoming().paymentProvider == existing().paymentProvider) &&
+            (!('requestCreatedAtIso' in existing()) || incoming().requestCreatedAtIso == existing().requestCreatedAtIso) &&
+            (!('categoryId' in existing()) || incoming().categoryId == existing().categoryId) &&
+            (!('categoryName' in existing()) || incoming().categoryName == existing().categoryName) &&
+            (!('targetAccount' in existing()) || incoming().targetAccount == existing().targetAccount) &&
+            (!('currency' in existing()) || incoming().currency == existing().currency) &&
             (!('treasurerName' in existing()) || incoming().treasurerName == existing().treasurerName) &&
             (!('treasurerPhone' in existing()) || incoming().treasurerPhone == existing().treasurerPhone) &&
             (!('notes' in existing()) || incoming().notes == existing().notes) &&
@@ -2251,7 +2283,10 @@ service cloud.firestore {
                 incoming().status == 'awaiting_verification' &&
                 incoming().mpesaCode.size() >= 4 &&
                 incoming().submittedAt == request.time &&
-                (!('ussdStatus' in incoming()) || incoming().ussdStatus in ['not_started', 'ussd_triggered', 'member_confirmed']) &&
+                (!('ussdStatus' in incoming()) || incoming().ussdStatus in [
+                  'not_started', 'ussd_triggered', 'request_received', 'preparing_ussd',
+                  'waiting_mpesa_confirmation', 'payment_confirmed', 'member_confirmed'
+                ]) &&
                 incoming().diff(existing()).affectedKeys().hasOnly([
                   'mpesaCode', 'submittedAt', 'status', 'ussdStatus', 'updatedAt'
                 ])
@@ -2260,9 +2295,13 @@ service cloud.firestore {
                 incoming().status == existing().status &&
                 (!('mpesaCode' in existing()) || incoming().mpesaCode == existing().mpesaCode) &&
                 (!('submittedAt' in existing()) || incoming().submittedAt == existing().submittedAt) &&
-                incoming().ussdStatus in ['not_started', 'ussd_triggered', 'member_confirmed'] &&
+                incoming().ussdStatus in [
+                  'not_started', 'ussd_triggered', 'request_received', 'preparing_ussd',
+                  'waiting_mpesa_confirmation', 'payment_confirmed', 'member_confirmed',
+                  'cancelled', 'failed', 'timed_out'
+                ] &&
                 incoming().diff(existing()).affectedKeys().hasOnly([
-                  'ussdStatus', 'updatedAt'
+                  'ussdStatus', 'preparationNote', 'updatedAt'
                 ])
               ) ||
               (
@@ -2527,6 +2566,16 @@ service cloud.firestore {
             incoming().relatedEntityId.size() >= 3 &&
             exists(/databases/$(database)/documents/paymentRequests/$(incoming().relatedEntityId)) &&
             get(/databases/$(database)/documents/paymentRequests/$(incoming().relatedEntityId)).data.memberUid == request.auth.uid
+          ) ||
+          (
+            isApprovedUser() &&
+            incoming().category == 'loan_qualification_status' &&
+            incoming().source == 'member_web' &&
+            incoming().status == 'queued' &&
+            incoming().memberUid == request.auth.uid &&
+            incoming().recipientPhone == 'PROTECTED' &&
+            incoming().relatedEntityType == 'loan_assessment' &&
+            incoming().relatedEntityId == request.auth.uid
           )
         );
 

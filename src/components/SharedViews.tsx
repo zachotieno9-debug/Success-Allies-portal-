@@ -5,6 +5,7 @@ import {
   Bell,
   Calendar,
   CalendarPlus,
+  Camera,
   CheckCircle2,
   Clock,
   Download,
@@ -28,11 +29,17 @@ import type {
   UserPrivateProfile,
 } from '../types/portal';
 import { auth, sendPortalPasswordResetEmail } from '../lib/firebase';
-import { buildMondayReminderIcs, getGoogleCalendarReminderUrl } from '../lib/attendanceSchedule';
+import {
+  buildMondayReminderIcs,
+  buildWeeklyContributionReminderIcs,
+  getGoogleCalendarReminderUrl,
+  getGoogleCalendarWeeklyContributionUrl,
+} from '../lib/attendanceSchedule';
 import {
   APPROVED_2027_MEETINGS,
   build2027FortnightlyMeetingsIcs,
   getNextApproved2027Meeting,
+  RECOMMENDED_ADDITIONAL_AGENDA_ITEMS,
 } from '../lib/fortnightly2027Calendar';
 import { formatKes, getTodayNairobiIso } from '../lib/accounting';
 import {
@@ -44,6 +51,7 @@ import {
   updateAnnouncementPin,
   updateOwnProfile,
 } from '../lib/portalService';
+import { CompanionAppsHubCard } from './CompanionAppsHubCard';
 
 interface AnnouncementsAndCalendarProps {
   currentUser: UserAccount;
@@ -81,6 +89,8 @@ export function AnnouncementsAndCalendarView({
   const [ackBusyId, setAckBusyId] = useState('');
   const [archiveBusyId, setArchiveBusyId] = useState('');
   const [showAll2027Schedule, setShowAll2027Schedule] = useState(false);
+  const [expanded2027Slot, setExpanded2027Slot] = useState<string>('');
+  const [showRecommendedAgenda, setShowRecommendedAgenda] = useState(false);
 
   const next2027Slot = useMemo(
     () => getNextApproved2027Meeting(getTodayNairobiIso()),
@@ -514,29 +524,32 @@ export function AnnouncementsAndCalendarView({
         <div>
           <h2 className="font-display text-base font-bold text-[#14231B] dark:text-[#EAF2EC] flex items-center gap-2">
             <Calendar className="w-4 h-4 text-[#0E6B38] dark:text-[#6EE7A0]" />
-            Meeting Calendar & Weekly Check-In
+            Fortnightly Meetings &amp; Weekly Savings Schedule
           </h2>
           <p className="text-xs text-[#4B5E52] dark:text-[#9DB0A2] mt-0.5">
-            Regular Schedule: {groupConfig.meetingDay}s · {groupConfig.meetingTime}
+            Meetings: Every 14 days on {groupConfig.meetingDay}s · 9:10 PM EAT (from 4 Jan 2027) · Contributions: Strictly Weekly
           </p>
         </div>
 
         <div className="rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-[#FAFAF8] dark:bg-[#132018] p-3.5 space-y-2.5 text-xs">
           <div className="font-semibold text-[#0E6B38] dark:text-[#6EE7A0]">
-            Weekly Monday Attendance Schedule (EAT)
+            Fortnightly Meeting Schedule &amp; Weekly Contribution Alerts (EAT)
           </div>
           <ul className="space-y-1 text-[#4B5E52] dark:text-[#9DB0A2]">
             <li>
-              <strong className="text-[#14231B] dark:text-[#EAF2EC]">7:00 PM EAT:</strong> Portal reminder opens & Present check-in unlocks
+              <strong className="text-[#14231B] dark:text-[#EAF2EC]">8:10 AM EAT (Meeting Mondays):</strong> Agenda, unique link &amp; notice post automatically to Portal, AllyMember &amp; Allies Dispatch SMS
             </li>
             <li>
-              <strong className="text-[#14231B] dark:text-[#EAF2EC]">Before 9:10 PM EAT:</strong> Log in & register Present (KSh 0)
+              <strong className="text-[#14231B] dark:text-[#EAF2EC]">7:00 PM EAT:</strong> Check-in &amp; apologies open
             </li>
             <li>
-              <strong className="text-[#14231B] dark:text-[#EAF2EC]">9:10:01 – 9:15:00 PM:</strong> Late arrival fee ({formatKes(groupConfig.latePenaltyKes)})
+              <strong className="text-[#14231B] dark:text-[#EAF2EC]">9:00 PM EAT:</strong> Second-wave agenda &amp; link reminder dispatched
             </li>
             <li>
-              <strong className="text-[#14231B] dark:text-[#EAF2EC]">Past 9:15:00 PM:</strong> Automatic cutoff fee ({formatKes(groupConfig.absencePenaltyKes)})
+              <strong className="text-[#14231B] dark:text-[#EAF2EC]">9:10 PM EAT:</strong> Official meeting start &amp; AllyMember bell (Late {formatKes(groupConfig.latePenaltyKes)} · Cutoff 9:15 PM {formatKes(groupConfig.absencePenaltyKes)})
+            </li>
+            <li>
+              <strong className="text-[#14231B] dark:text-[#EAF2EC]">Weekly Every Monday:</strong> KSh {groupConfig.weeklyContributionKes} savings contributions remain weekly (including off-meeting Mondays)
             </li>
           </ul>
           <div className="flex flex-wrap gap-2 pt-1">
@@ -552,14 +565,14 @@ export function AnnouncementsAndCalendarView({
                 const url = URL.createObjectURL(blob);
                 const a = document.createElement('a');
                 a.href = url;
-                a.download = 'success-allies-monday-reminder.ics';
+                a.download = 'success-allies-fortnightly-meeting-reminder.ics';
                 a.click();
                 URL.revokeObjectURL(url);
               }}
               className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[38px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#18271D] text-xs font-semibold text-[#14231B] dark:text-[#EAF2EC] hover:bg-[#F3F6F3] dark:hover:bg-[#1E3125] cursor-pointer"
             >
               <Download className="w-3.5 h-3.5" />
-              Monday 7 PM Alarm (.ics)
+              Fortnightly Meeting (.ics)
             </button>
             <a
               href={getGoogleCalendarReminderUrl(
@@ -572,32 +585,81 @@ export function AnnouncementsAndCalendarView({
               className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[38px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#18271D] text-xs font-semibold text-[#0E6B38] dark:text-[#6EE7A0] hover:bg-[#F3F6F3] dark:hover:bg-[#1E3125]"
             >
               <CalendarPlus className="w-3.5 h-3.5" />
-              Google Calendar
+              Meeting Calendar
+            </a>
+            <button
+              type="button"
+              onClick={() => {
+                const origin =
+                  typeof window !== 'undefined'
+                    ? window.location.origin
+                    : 'https://success-allies-2026-za.web.app';
+                const ics = buildWeeklyContributionReminderIcs(origin);
+                const blob = new Blob([ics], { type: 'text/calendar;charset=utf-8' });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = 'success-allies-weekly-contribution-reminder.ics';
+                a.click();
+                URL.revokeObjectURL(url);
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[38px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#18271D] text-xs font-semibold text-[#14231B] dark:text-[#EAF2EC] hover:bg-[#F3F6F3] dark:hover:bg-[#1E3125] cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" />
+              Weekly Contribution (.ics)
+            </button>
+            <a
+              href={getGoogleCalendarWeeklyContributionUrl(
+                typeof window !== 'undefined'
+                  ? window.location.origin
+                  : 'https://success-allies-2026-za.web.app'
+              )}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[38px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#18271D] text-xs font-semibold text-[#0E6B38] dark:text-[#6EE7A0] hover:bg-[#F3F6F3] dark:hover:bg-[#1E3125]"
+            >
+              <CalendarPlus className="w-3.5 h-3.5" />
+              Weekly Savings Cal
             </a>
           </div>
         </div>
 
-        {/* 2027 Approved Fortnightly Calendar Card */}
+        {/* 2027–2028 Fortnightly Calendar & Sequenced Agendas Card */}
         <div className="rounded-lg border border-[#0E6B38]/30 dark:border-[#6EE7A0]/30 bg-emerald-50/50 dark:bg-emerald-950/20 p-3.5 space-y-2.5 text-xs">
           <div className="flex items-start justify-between gap-2">
             <div>
               <div className="font-semibold text-[#0E6B38] dark:text-[#6EE7A0]">
-                Approved 2027 Fortnightly Calendar (27 Meetings)
+                2027–2028 Fortnightly Meeting Roadmap (33 Sequenced Agendas)
               </div>
               <p className="text-[11px] text-[#4B5E52] dark:text-[#9DB0A2] mt-0.5">
-                Every 14 days from <strong>2027-01-04</strong> to <strong>2027-12-20</strong> plus <strong>2027-12-27</strong> Annual Year-End Review. 7:00 AM EAT agenda prep · 9:00 PM EAT meeting start.
+                Every 14 days from <strong>2027-01-04</strong> through <strong>2028-03-27</strong> (27 roadmap topics + 6 integrated additions, reordered by priority), then continuing biweekly. Notices &amp; links post at <strong>8:10 AM EAT</strong> &amp; <strong>9:00 PM EAT</strong> for <strong>9:10 PM EAT</strong> start. Topics become binding policy only after member vote.
               </p>
             </div>
           </div>
           {next2027Slot && (
-            <div className="p-2.5 rounded-lg bg-white dark:bg-[#18271D] border border-[#DCE5DC] dark:border-[#2A3D30] text-[11px]">
-              <span className="font-semibold text-[#14231B] dark:text-[#EAF2EC]">
-                Next 2027 Slot:
-              </span>{' '}
-              <span className="font-mono-num text-[#0E6B38] dark:text-[#6EE7A0] font-bold">
-                {next2027Slot.date}
-              </span>{' '}
-              — {next2027Slot.title} ({next2027Slot.startEatTime})
+            <div className="p-2.5 rounded-lg bg-white dark:bg-[#18271D] border border-[#DCE5DC] dark:border-[#2A3D30] text-[11px] space-y-1">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="font-semibold text-[#14231B] dark:text-[#EAF2EC]">
+                  Next Scheduled Sitting:
+                </span>{' '}
+                <span className="font-mono-num text-[#0E6B38] dark:text-[#6EE7A0] font-bold">
+                  {next2027Slot.date}
+                </span>{' '}
+                <span>
+                  (#{next2027Slot.sequenceNumber} — {next2027Slot.title}, 9:10 PM EAT)
+                </span>
+                {next2027Slot.isRecommendedAddition && (
+                  <span className="px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-900/40 text-amber-900 dark:text-amber-200 text-[10px] font-semibold">
+                    Added &amp; Integrated
+                  </span>
+                )}
+              </div>
+              <div className="text-[10px] font-semibold text-[#0E6B38] dark:text-[#6EE7A0]">
+                {next2027Slot.phaseLabel}
+              </div>
+              <div className="text-[#4B5E52] dark:text-[#9DB0A2] whitespace-pre-line">
+                {next2027Slot.defaultAgenda}
+              </div>
             </div>
           )}
           <div className="flex flex-wrap gap-2">
@@ -616,39 +678,107 @@ export function AnnouncementsAndCalendarView({
                 const url = URL.createObjectURL(blob);
                 const a = document.createElement('a');
                 a.href = url;
-                a.download = 'success-allies-2027-fortnightly-meetings.ics';
+                a.download = 'success-allies-2027-2028-fortnightly-meetings.ics';
                 a.click();
                 URL.revokeObjectURL(url);
               }}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[34px] rounded-lg bg-[#0E6B38] hover:bg-[#0B572D] text-white text-[11px] font-semibold cursor-pointer"
             >
               <Download className="w-3.5 h-3.5" />
-              2027 Fortnightly Calendar (.ics)
+              2027–2028 Calendar (.ics)
             </button>
             <button
               type="button"
               onClick={() => setShowAll2027Schedule((prev) => !prev)}
               className="inline-flex items-center gap-1 px-3 py-1.5 min-h-[34px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#18271D] text-[11px] font-semibold text-[#14231B] dark:text-[#EAF2EC] cursor-pointer"
             >
-              {showAll2027Schedule ? 'Hide 27 Dates' : 'View All 27 Dates'}
+              {showAll2027Schedule ? 'Hide 33 Agendas' : 'View All 33 Agendas'}
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowRecommendedAgenda((prev) => !prev)}
+              className="inline-flex items-center gap-1 px-3 py-1.5 min-h-[34px] rounded-lg border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/30 text-[11px] font-semibold text-amber-900 dark:text-amber-200 cursor-pointer"
+            >
+              {showRecommendedAgenda
+                ? 'Hide Integrated Summary'
+                : `${RECOMMENDED_ADDITIONAL_AGENDA_ITEMS.length} Integrated Additions`}
             </button>
           </div>
           {showAll2027Schedule && (
-            <div className="max-h-56 overflow-y-auto divide-y divide-[#DCE5DC] dark:divide-[#2A3D30] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#18271D] px-2.5">
-              {APPROVED_2027_MEETINGS.map((slot) => (
-                <div
-                  key={slot.meetingNumber}
-                  className="py-1.5 flex items-center justify-between gap-2 text-[11px]"
-                >
-                  <div>
-                    <span className="font-mono-num font-bold text-[#0E6B38] dark:text-[#6EE7A0]">
-                      {slot.date}
-                    </span>{' '}
-                    <span className="text-[#14231B] dark:text-[#EAF2EC]">{slot.title}</span>
+            <div className="max-h-72 overflow-y-auto divide-y divide-[#DCE5DC] dark:divide-[#2A3D30] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#18271D] px-2.5">
+              {APPROVED_2027_MEETINGS.map((slot) => {
+                const isExpanded = expanded2027Slot === slot.meetingNumber;
+                return (
+                  <div key={slot.meetingNumber} className="py-2 text-[11px] space-y-1.5">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setExpanded2027Slot(isExpanded ? '' : slot.meetingNumber)
+                      }
+                      className="w-full flex items-center justify-between gap-2 text-left cursor-pointer"
+                    >
+                      <div className="space-y-0.5">
+                        <div>
+                          <span className="font-mono-num font-bold text-[#0E6B38] dark:text-[#6EE7A0]">
+                            {slot.date}
+                          </span>{' '}
+                          <span className="font-semibold text-[#14231B] dark:text-[#EAF2EC]">
+                            {slot.title}
+                          </span>
+                          {slot.isRecommendedAddition && (
+                            <span className="ml-1.5 px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-900/40 text-amber-900 dark:text-amber-200 text-[10px] font-semibold">
+                              Added &amp; Integrated
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[10px] text-[#4B5E52] dark:text-[#9DB0A2]">
+                          {slot.phaseLabel}
+                        </div>
+                      </div>
+                      <span className="text-[#4B5E52] dark:text-[#9DB0A2] shrink-0">
+                        {slot.isYearEndSpecial ? `#${slot.sequenceNumber} · Year-End` : `#${slot.sequenceNumber}`} ·{' '}
+                        {isExpanded ? 'Hide' : 'Agenda'}
+                      </span>
+                    </button>
+                    {isExpanded && (
+                      <div className="pl-2 border-l-2 border-[#0E6B38]/40 dark:border-[#6EE7A0]/40 space-y-1 text-[#4B5E52] dark:text-[#9DB0A2]">
+                        <div className="text-[10px] font-semibold text-amber-700 dark:text-amber-300">
+                          Status: Proposed for Member Ratification · Notices 8:10 AM &amp; 9:00 PM EAT
+                        </div>
+                        <ul className="list-disc pl-4 space-y-0.5">
+                          {slot.agendaPoints.map((pt) => (
+                            <li key={pt}>{pt}</li>
+                          ))}
+                        </ul>
+                        <p className="text-[#14231B] dark:text-[#EAF2EC]">
+                          <strong>Expected decision/output:</strong> {slot.expectedDecisionOutput}
+                        </p>
+                      </div>
+                    )}
                   </div>
-                  <span className="text-[#4B5E52] dark:text-[#9DB0A2] shrink-0">
-                    {slot.isYearEndSpecial ? 'Year-End' : `#${slot.sequenceNumber}`}
-                  </span>
+                );
+              })}
+            </div>
+          )}
+          {showRecommendedAgenda && (
+            <div className="max-h-72 overflow-y-auto divide-y divide-amber-200 dark:divide-amber-800 rounded-lg border border-amber-300 dark:border-amber-700 bg-white dark:bg-[#18271D] p-2.5 space-y-2 text-[11px]">
+              <div className="font-semibold text-amber-900 dark:text-amber-200">
+                6 Approved Additions Integrated into the 2027–2028 Schedule (Ratified by Member Vote on Sitting Day)
+              </div>
+              {RECOMMENDED_ADDITIONAL_AGENDA_ITEMS.map((item) => (
+                <div key={item.id} className="pt-2 space-y-1">
+                  <div className="font-semibold text-[#14231B] dark:text-[#EAF2EC]">
+                    {item.title} ({item.suggestedMeetingNumber} · {item.suggestedDate})
+                  </div>
+                  <p className="text-[#4B5E52] dark:text-[#9DB0A2]">{item.whyItMatters}</p>
+                  <ul className="list-disc pl-4 text-[#4B5E52] dark:text-[#9DB0A2] space-y-0.5">
+                    {item.discussionPoints.map((pt) => (
+                      <li key={pt}>{pt}</li>
+                    ))}
+                  </ul>
+                  <p className="text-[#0E6B38] dark:text-[#6EE7A0]">
+                    <strong>Expected output:</strong> {item.expectedDecisionOutput}
+                  </p>
                 </div>
               ))}
             </div>
@@ -788,6 +918,7 @@ export function ProfileSettingsView({
 }) {
   const [displayName, setDisplayName] = useState(currentUser.displayName);
   const [mpesaName, setMpesaName] = useState(currentUser.mpesaName || '');
+  const [profilePictureUrl, setProfilePictureUrl] = useState(currentUser.profilePictureUrl || '');
   const [privateInfo, setPrivateInfo] = useState<UserPrivateProfile | null>(null);
   const [phone, setPhone] = useState('');
   const [nextOfKin, setNextOfKin] = useState('');
@@ -808,9 +939,12 @@ export function ProfileSettingsView({
         if (p.mpesaName || currentUser.mpesaName) {
           setMpesaName(p.mpesaName || currentUser.mpesaName || '');
         }
+        if (p.profilePictureUrl || currentUser.profilePictureUrl) {
+          setProfilePictureUrl(p.profilePictureUrl || currentUser.profilePictureUrl || '');
+        }
       }
     });
-  }, [currentUser.uid, currentUser.mpesaName]);
+  }, [currentUser.mpesaName, currentUser.profilePictureUrl, currentUser.uid]);
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -822,6 +956,7 @@ export function ProfileSettingsView({
         uid: currentUser.uid,
         displayName,
         mpesaName,
+        profilePictureUrl,
         phone,
         nextOfKin,
         email: auth.currentUser?.email || privateInfo?.email || '',
@@ -949,6 +1084,91 @@ export function ProfileSettingsView({
           </div>
         </div>
         <div>
+          <label className="block text-xs font-semibold text-[#14231B] dark:text-[#EAF2EC] mb-1.5">
+            Profile Photo (Avatar Icon for Dashboard & Meetings)
+          </label>
+          <div className="flex items-center gap-4">
+            <div className="w-14 h-14 rounded-full overflow-hidden bg-[#0E6B38]/20 flex items-center justify-center border border-[#DCE5DC] dark:border-[#2A3D30] shrink-0">
+              {profilePictureUrl ? (
+                <img src={profilePictureUrl} alt="Avatar" className="w-full h-full object-cover" />
+              ) : (
+                <span className="font-display font-bold text-sm text-[#0E6B38] dark:text-[#6EE7A0]">
+                  {currentUser.displayName.slice(0, 2).toUpperCase()}
+                </span>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <label className="cursor-pointer px-3 py-2 min-h-[40px] bg-[#0E6B38] hover:bg-[#0B542C] text-white text-xs font-semibold rounded-lg flex items-center gap-2 shadow-sm transition">
+                <Camera className="w-4 h-4" />
+                <span>Upload / Take Photo</span>
+                <input
+                  type="file"
+                  accept="image/*"
+                  capture="user"
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    e.target.value = '';
+                    if (!file) return;
+                    if (!file.type.startsWith('image/')) {
+                      setErr('Please select a valid image file (JPG/PNG).');
+                      return;
+                    }
+                    const reader = new FileReader();
+                    reader.onload = () => {
+                      const dataUrl = typeof reader.result === 'string' ? reader.result : '';
+                      if (!dataUrl) return;
+                      const img = new Image();
+                      img.onload = () => {
+                        const canvas = document.createElement('canvas');
+                        const maxDim = 320;
+                        let w = img.width;
+                        let h = img.height;
+                        if (w > h) {
+                          if (w > maxDim) {
+                            h = Math.round((h * maxDim) / w);
+                            w = maxDim;
+                          }
+                        } else {
+                          if (h > maxDim) {
+                            w = Math.round((w * maxDim) / h);
+                            h = maxDim;
+                          }
+                        }
+                        canvas.width = w;
+                        canvas.height = h;
+                        const ctx = canvas.getContext('2d');
+                        if (ctx) {
+                          ctx.drawImage(img, 0, 0, w, h);
+                          const compressed = canvas.toDataURL('image/jpeg', 0.8);
+                          setProfilePictureUrl(compressed);
+                          setMsg('Photo captured/uploaded successfully! Tap "Save Profile Updates" below to store it.');
+                        } else {
+                          setProfilePictureUrl(dataUrl);
+                        }
+                      };
+                      img.src = dataUrl;
+                    };
+                    reader.readAsDataURL(file);
+                  }}
+                  className="hidden"
+                />
+              </label>
+              {profilePictureUrl && (
+                <button
+                  type="button"
+                  onClick={() => setProfilePictureUrl('')}
+                  className="px-3 py-2 min-h-[40px] border border-red-200 dark:border-red-900 text-red-600 dark:text-red-400 text-xs font-semibold rounded-lg hover:bg-red-50 dark:hover:bg-red-950/30 transition"
+                >
+                  Remove Photo
+                </button>
+              )}
+            </div>
+          </div>
+          <p className="text-[11px] text-[#4B5E52] dark:text-[#9DB0A2] mt-1.5">
+            Upload from your device or take a live photo using your camera. This icon displays across your dashboard and during Success Allies Connect video meetings.
+          </p>
+        </div>
+        <div>
           <label className="block text-xs font-semibold text-[#14231B] dark:text-[#EAF2EC] mb-1">
             Verified Email
           </label>
@@ -1066,6 +1286,8 @@ export function ProfileSettingsView({
           {pwBusy ? 'Updating Password...' : 'Update Password'}
         </button>
       </form>
+
+      <CompanionAppsHubCard userRole={currentUser.role} />
 
       <div className="border-t border-[#DCE5DC] dark:border-[#2A3D30] pt-4 text-xs text-[#4B5E52] dark:text-[#9DB0A2] flex items-center gap-2">
         <Shield className="w-4 h-4 text-[#0E6B38] dark:text-[#6EE7A0] shrink-0" />

@@ -17,10 +17,14 @@ import {
   normalizeEffectiveGroupConfig,
 } from './accounting';
 import { getNormalizedChairDecision } from './attendanceSchedule';
+import {
+  getApproved2027MeetingByDate,
+  isScheduledMeetingMonday,
+} from './fortnightly2027Calendar';
 
 export const PORTAL_URL = 'https://success-allies-2026-za.web.app';
 export const ALLY_MEMBER_APK_URL =
-  'https://github.com/zachotieno9-debug/Success-allies-apps/releases/download/v1.2.1/AllyMember.apk';
+  'https://github.com/zachotieno9-debug/Success-allies-apps/releases/download/v1.3.1/AllyMember.apk';
 
 export interface SavaSmsRecommendation {
   eventKey: string;
@@ -175,20 +179,32 @@ export function buildSavaSmsRecommendations(params: {
       .map((r) => r.memberUid)
   );
 
+  const hasMeetingThisMonday = isScheduledMeetingMonday(mondayIso, params.meetings);
+  const approved2027Slot = getApproved2027MeetingByDate(mondayIso);
+  const resolvedMeetingTitle =
+    activeMeeting?.title || approved2027Slot?.title || 'Fortnightly Members Meeting';
+  const resolvedAgendaHint =
+    activeMeeting?.agenda || approved2027Slot?.defaultAgenda || '';
+  const agendaSnippet = resolvedAgendaHint
+    ? ` Agenda: ${resolvedAgendaHint.replace(/\s+/g, ' ').slice(0, 110)}.`
+    : '';
+
   for (const member of approvedMembers) {
     const fName = firstName(member.displayName);
 
-    // 4. Monday 9:10 PM EAT Meeting Reminder (only if NOT registered or RSVP'd)
-    if (!attendanceByUid.has(member.uid) && !rsvpUids.has(member.uid)) {
-      const meetUrlPart = activeMeeting?.meetLink ? ` Meet: ${activeMeeting.meetLink}` : '';
+    // 4. Fortnightly (14-Day) Monday 9:10 PM EAT Meeting Reminder (suppressed on off-week Mondays; only if NOT registered or RSVP'd)
+    if (hasMeetingThisMonday && !attendanceByUid.has(member.uid) && !rsvpUids.has(member.uid)) {
+      const meetUrlPart = activeMeeting?.meetLink
+        ? ` Join Link: ${activeMeeting.meetLink}`
+        : ` Join: ${PORTAL_URL}`;
       pushRec({
         eventKey: `meet_910pm_${mondayIso}_${member.uid}`,
         memberUid: member.uid,
         memberName: member.displayName,
         memberCode: member.memberCode,
         category: 'meeting_reminder_910pm',
-        categoryLabel: 'Monday 9:10 PM Meeting Reminder',
-        message: `Hi ${fName} (${member.memberCode}), Success Allies Monday meeting is on at 9:10 PM EAT (${mondayIso}). We noticed you have not checked in yet. Join & mark attendance at ${PORTAL_URL}.${meetUrlPart}`,
+        categoryLabel: 'Fortnightly Monday 9:10 PM Meeting Reminder',
+        message: `Hi ${fName} (${member.memberCode}), Success Allies fortnightly meeting "${resolvedMeetingTitle}" starts tonight at 9:10 PM EAT (${mondayIso}).${agendaSnippet} Check in on AllyMember / ${PORTAL_URL}.${meetUrlPart}`,
         scheduledForIso: mondayIso,
         relatedEntityType: 'meeting',
         relatedEntityId: activeMeeting?.id || mondayIso,
@@ -340,7 +356,7 @@ export function buildSavaManualSmsDraft(params: {
       return `Hongera {name} ({memberCode})! SAVA inakupongeza kwa michango yako ya uaminifu katika Success Allies. Akiba yako (${effectiveConfig.savingsPercentage}%) na Mfuko wa Kikundi (${effectiveConfig.growthPercentage}%) vinaendelea kukua. Endelea hivyo!`;
     }
     if (/meet|monday|9:10|kikao/.test(q)) {
-      return `Habari {name} ({memberCode}), kikumbusho cha kikao cha Success Allies Jumatatu saa 9:10 usiku EAT. Tafadhali jiunge na uthibitishe mahudhurio mapema kupitia ${PORTAL_URL}.`;
+      return `Habari {name} ({memberCode}), kikumbusho cha kikao chetu cha kila siku 14 (Jumatatu) saa 9:10 usiku EAT. Ajenda na kiungo viko ${PORTAL_URL} na AllyMember.`;
     }
     return `Habari {name} ({memberCode}), SAVA inakukumbusha kwa upendo kuchangia hata kiasi chochote ulicho nacho wiki hii (lengo KSh ${effectiveConfig.weeklyContributionKes}) kupitia *334# / AllyMember: ${PORTAL_URL}. Kila mchango unajenga akiba yako!`;
   }
@@ -353,8 +369,8 @@ export function buildSavaManualSmsDraft(params: {
 
   if (/meet|monday|9:10|attend|check/.test(q)) {
     return params.tone === 'urgent'
-      ? `Urgent reminder {name} ({memberCode}): Success Allies Monday meeting starts at 9:10 PM EAT. Please check in now on ${PORTAL_URL} to avoid late/absence penalties.`
-      : `Hi {name} ({memberCode}), reminder that our Success Allies Monday meeting is at 9:10 PM EAT. Please check in or send an apology in advance at ${PORTAL_URL}.`;
+      ? `Urgent reminder {name} ({memberCode}): Our fortnightly Success Allies Monday meeting starts at 9:10 PM EAT. Check the agenda & join link on AllyMember or ${PORTAL_URL}.`
+      : `Hi {name} ({memberCode}), reminder that our fortnightly Success Allies Monday meeting is tonight at 9:10 PM EAT. View the uploaded agenda & join link at ${PORTAL_URL} or AllyMember.`;
   }
 
   if (/loan|repay/.test(q)) {
@@ -371,3 +387,31 @@ export function buildSavaManualSmsDraft(params: {
 
   return `Hi {name} ({memberCode})! SAVA checking in from Success Allies. Don't forget your weekly contribution — even paying any amount you have keeps your ${effectiveConfig.savingsPercentage}% personal savings growing. Pay via *334# / AllyMember: ${PORTAL_URL}`;
 }
+
+/**
+ * Generates privacy-safe, clear Allies Dispatch SMS explaining a member's loan qualification status,
+ * credit score, current available limit (KSh 0.00 before 26 Oct 2027), and concise reason.
+ */
+export function buildLoanQualificationSmsText(params: {
+  memberName: string;
+  memberCode: string;
+  eligibleNow: boolean;
+  creditScoreOutOf100: number;
+  creditScoreCategory: string;
+  currentAvailableLimitKes: number;
+  futureEstimatedLimitKes: number;
+  activationDateIso: string;
+  reason: string;
+}): string {
+  const fName = firstName(params.memberName);
+  const scoreLabel = `${Math.round(params.creditScoreOutOf100)}/100 (${params.creditScoreCategory})`;
+  if (!params.eligibleNow) {
+    return clampSms(
+      `Success Allies SAVA: Hi ${fName} (${params.memberCode}), Status: NOT YET ELIGIBLE. Loan disbursements begin ${params.activationDateIso} (26 Oct 2027). Current Limit: KSh 0.00. SAVA Score: ${scoreLabel}. Est. Future Eligibility: ${formatKes(params.futureEstimatedLimitKes)}. Reason: ${params.reason}`
+    );
+  }
+  return clampSms(
+    `Success Allies SAVA: Hi ${fName} (${params.memberCode}), Status: QUALIFIED. SAVA Score: ${scoreLabel}. Current Available Loan Limit: ${formatKes(params.currentAvailableLimitKes)}. Reason: ${params.reason}. Apply on ${PORTAL_URL}`
+  );
+}
+

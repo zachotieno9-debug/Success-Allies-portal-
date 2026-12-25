@@ -59,6 +59,7 @@ import {
   broadcastNineTenMeetBellNotifications,
   createInAppNotification,
   emitDeduplicatedRepaymentReminders,
+  ensureAndBroadcastFortnightlyMeetingNotice,
   fetchMemberPhonesForOfficer,
   finalizeMatchedPaymentRequestAsVerified,
   isWithinExternalAppLaunchWindow,
@@ -69,8 +70,12 @@ import {
   verifyAndPostPaymentRequest,
   verifyAndPostTreasurerSubmissionDirect,
 } from '../lib/portalService';
+import { createConnectMeetingApi } from '../lib/connectService';
 import { isConnectMeetingKeepAliveActive } from '../lib/connectHelpers';
-import { isScheduledMeetingMonday } from '../lib/fortnightly2027Calendar';
+import {
+  getApproved2027MeetingByDate,
+  isScheduledMeetingMonday,
+} from '../lib/fortnightly2027Calendar';
 import {
   buildRequestAutoCloseSignature,
   buildSubmissionAutoReconcileSignature,
@@ -88,6 +93,7 @@ import {
   type AnnouncementRecord,
   type AttendanceCheckInRecord,
   type AuditLogRecord,
+  type ConnectMeetingRecord,
   type ContributionRecord,
   type DigitalReceipt,
   type DirectoryMember,
@@ -261,6 +267,8 @@ export function AuthenticatedPortal({
   const [directory, setDirectory] = useState<DirectoryMember[]>([]);
   const [allUsers, setAllUsers] = useState<UserAccount[]>([]);
   const [meetings, setMeetings] = useState<MeetingRecord[]>([]);
+  const [connectMeetings, setConnectMeetings] = useState<ConnectMeetingRecord[]>([]);
+  const [connectMeetingsLoaded, setConnectMeetingsLoaded] = useState(false);
   const [minutes, setMinutes] = useState<MinutesRecord[]>([]);
   const [contributions, setContributions] = useState<ContributionRecord[]>([]);
   const [transactions, setTransactions] = useState<LedgerTransaction[]>([]);
@@ -314,6 +322,11 @@ export function AuthenticatedPortal({
   const meetBroadcastKeyRef = useRef<string>('');
   const meetBellBroadcastKeyRef = useRef<string>('');
   const weeklyScheduleKeyRef = useRef<string>('');
+  const notice810KeyRef = useRef<string>('');
+  const notice2100KeyRef = useRef<string>('');
+  const connectAutoCreateRef = useRef<
+    Map<string, Promise<{ meeting: ConnectMeetingRecord; joinUrl: string } | null>>
+  >(new Map());
   const patienceSmsAttemptedRef = useRef<Set<string>>(new Set());
   const [meetBellMuted, setMeetBellMuted] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
@@ -1127,6 +1140,31 @@ export function AuthenticatedPortal({
       setDispatchApplications([]);
     }
 
+    // 23. Success Allies Connect Meetings (used for auto link generation & 8:10 AM / 9:00 PM EAT notices)
+    unsubs.push(
+      onSnapshot(
+        collection(db, 'connectMeetings'),
+        (snap) => {
+          const list = snap.docs.map((d) => ({
+            ...(d.data() as ConnectMeetingRecord),
+            meetingId: d.id,
+          }));
+          setConnectMeetings(list);
+          setConnectMeetingsLoaded(true);
+        },
+        (err) => {
+          const code = (err as { code?: string })?.code;
+          if (code === 'permission-denied') {
+            setConnectMeetings([]);
+            setConnectMeetingsLoaded(true);
+            return;
+          }
+          setConnectMeetingsLoaded(true);
+          handleFirestoreError(err, OperationType.LIST, 'connectMeetings');
+        }
+      )
+    );
+
     return () => {
       for (const u of unsubs) u();
     };
@@ -1358,11 +1396,71 @@ export function AuthenticatedPortal({
     [meetings, clockState.mondayIso]
   );
 
+  const activeApproved2027Slot = useMemo(
+    () => getApproved2027MeetingByDate(clockState.mondayIso),
+    [clockState.mondayIso]
+  );
+
+  const activeConnectMondayMeeting = useMemo(
+    () =>
+      connectMeetings.find(
+        (cm) =>
+          cm.scheduledDate === clockState.mondayIso &&
+          cm.status !== 'ended' &&
+          cm.status !== 'cancelled'
+      ) || null,
+    [connectMeetings, clockState.mondayIso]
+  );
+
   const activeMondayMeetLink = useMemo(
     () =>
       normalizeGoogleMeetUrl(activeMondayMeeting?.meetLink) ||
       normalizeGoogleMeetUrl(effectiveGroupConfig.mondayMeetLink),
     [activeMondayMeeting?.meetLink, effectiveGroupConfig.mondayMeetLink]
+  );
+
+  const activePrimaryJoinLink = useMemo(
+    () => activeConnectMondayMeeting?.joinUrl || activeMondayMeetLink,
+    [activeConnectMondayMeeting?.joinUrl, activeMondayMeetLink]
+  );
+
+  const ensureConnectMeetingForDate = useCallback(
+    async (input: {
+      title: string;
+      description: string;
+      agenda: string;
+      scheduledDate: string;
+      startTime: string;
+    }) => {
+      const existing = connectMeetings.find(
+        (cm) =>
+          cm.scheduledDate === input.scheduledDate &&
+          cm.status !== 'ended' &&
+          cm.status !== 'cancelled'
+      );
+      if (existing?.joinUrl) {
+        return { meeting: existing, joinUrl: existing.joinUrl };
+      }
+      const existingPromise = connectAutoCreateRef.current.get(input.scheduledDate);
+      if (existingPromise) return existingPromise;
+
+      const promise = createConnectMeetingApi({
+        title: input.title,
+        description: input.description,
+        agenda: input.agenda,
+        scheduledDate: input.scheduledDate,
+        startTime: input.startTime,
+        expectedDurationMinutes: 60,
+        admissionMode: 'approved_members',
+        allowMemberScreenShare: true,
+        secretaryCanRecord: true,
+      })
+        .then((res) => res)
+        .catch(() => null);
+      connectAutoCreateRef.current.set(input.scheduledDate, promise);
+      return promise;
+    },
+    [connectMeetings]
   );
 
   const officialTreasurerPhoneResolved = useMemo(
@@ -1744,26 +1842,26 @@ export function AuthenticatedPortal({
   ]);
 
   // Automatic Scheduled Meeting Ensuring:
-  // Ensures upcoming active meeting Monday exists in Firestore with the standing Google Meet link (respects 2027 fortnightly calendar).
+  // Ensures upcoming active meeting Monday exists in Firestore with 2027 agenda & 9:10 PM EAT start (strictly fortnightly).
   useEffect(() => {
     const canSchedule =
       userAccount.status === 'approved' &&
       ['secretary', 'chairperson', 'admin'].includes(userAccount.role);
     if (!canSchedule || !meetingsLoaded || !directoryLoaded || !isActiveMeetingMonday) return;
     const standingLink = normalizeGoogleMeetUrl(effectiveGroupConfig.mondayMeetLink);
-    if (!standingLink) return;
 
-    const alreadyScheduled = meetings.some(
-      (m) => m.date === clockState.mondayIso && normalizeGoogleMeetUrl(m.meetLink)
-    );
-    if (alreadyScheduled) return;
+    const existingToday = meetings.find((m) => m.date === clockState.mondayIso);
+    const hasLinkOrStandingNotNeeded =
+      Boolean(existingToday) &&
+      (!standingLink || Boolean(normalizeGoogleMeetUrl(existingToday?.meetLink)));
+    if (hasLinkOrStandingNotNeeded) return;
 
     const scheduleKey = `${clockState.mondayIso}:${standingLink}:${userAccount.uid}`;
     if (weeklyScheduleKeyRef.current === scheduleKey) return;
     weeklyScheduleKeyRef.current = scheduleKey;
 
     void autoScheduleWeeklyMeetings({
-      weeksCount: 1,
+      weeksCount: 2,
       meetLink: standingLink,
       existingMeetings: meetings,
       directory,
@@ -1782,18 +1880,104 @@ export function AuthenticatedPortal({
     userAccount,
   ]);
 
-  // Monday 9:00 PM EAT Google Meet Notification Trigger (Notice + AllyMember Fan-Out + Prep Chime)
+  // Automated 8:10 AM EAT Fortnightly Agenda + Unique Link + AllyMember + Allies Dispatch SMS Trigger
   useEffect(() => {
     if (
       userAccount.status !== 'approved' ||
       !isActiveMeetingMonday ||
-      !clockState.isNinePmMeetWindow ||
-      !activeMondayMeetLink
+      !clockState.isEightTenAmWindow ||
+      !meetingsLoaded ||
+      !directoryLoaded ||
+      !connectMeetingsLoaded
     ) {
       return;
     }
 
-    const meetKey = `${clockState.mondayIso}:${activeMondayMeetLink}:${userAccount.uid}`;
+    const waveKey = `0810:${clockState.mondayIso}:${userAccount.uid}`;
+    if (notice810KeyRef.current === waveKey) return;
+    notice810KeyRef.current = waveKey;
+
+    const portalOrigin =
+      typeof window !== 'undefined'
+        ? window.location.origin
+        : 'https://success-allies-2026-za.web.app';
+
+    void ensureAndBroadcastFortnightlyMeetingNotice({
+      wave: '08:10_EAT',
+      mondayIso: clockState.mondayIso,
+      approvedMembers: directory.filter((m) => m.status === 'approved'),
+      meetings,
+      connectMeetings,
+      existingDispatchLogs: smsDispatchLogs,
+      groupConfig: effectiveGroupConfig,
+      actor: userAccount,
+      portalUrl: portalOrigin,
+      ensureConnectMeeting: ['chairperson', 'secretary', 'admin'].includes(userAccount.role)
+        ? ensureConnectMeetingForDate
+        : undefined,
+    }).catch(() => {
+      // Non-fatal
+    });
+  }, [
+    clockState.isEightTenAmWindow,
+    clockState.mondayIso,
+    connectMeetings,
+    connectMeetingsLoaded,
+    directory,
+    directoryLoaded,
+    effectiveGroupConfig,
+    ensureConnectMeetingForDate,
+    isActiveMeetingMonday,
+    meetings,
+    meetingsLoaded,
+    smsDispatchLogs,
+    userAccount,
+  ]);
+
+  // Monday 9:00 PM EAT Second-Wave Agenda + Link + AllyMember + Allies Dispatch SMS + Prep Chime
+  useEffect(() => {
+    if (
+      userAccount.status !== 'approved' ||
+      !isActiveMeetingMonday ||
+      !clockState.isNinePmMeetWindow
+    ) {
+      return;
+    }
+
+    const portalOrigin =
+      typeof window !== 'undefined'
+        ? window.location.origin
+        : 'https://success-allies-2026-za.web.app';
+
+    if (meetingsLoaded && directoryLoaded && connectMeetingsLoaded) {
+      const wave2Key = `2100:${clockState.mondayIso}:${userAccount.uid}`;
+      if (notice2100KeyRef.current !== wave2Key) {
+        notice2100KeyRef.current = wave2Key;
+        void ensureAndBroadcastFortnightlyMeetingNotice({
+          wave: '21:00_EAT',
+          mondayIso: clockState.mondayIso,
+          approvedMembers: directory.filter((m) => m.status === 'approved'),
+          meetings,
+          connectMeetings,
+          existingDispatchLogs: smsDispatchLogs,
+          groupConfig: effectiveGroupConfig,
+          actor: userAccount,
+          portalUrl: portalOrigin,
+          ensureConnectMeeting: ['chairperson', 'secretary', 'admin'].includes(userAccount.role)
+            ? ensureConnectMeetingForDate
+            : undefined,
+        }).catch(() => {
+          // Non-fatal
+        });
+      }
+    }
+
+    const resolvedLink = activePrimaryJoinLink;
+    if (!resolvedLink) {
+      return;
+    }
+
+    const meetKey = `${clockState.mondayIso}:${resolvedLink}:${userAccount.uid}`;
     if (meetBroadcastKeyRef.current !== meetKey) {
       meetBroadcastKeyRef.current = meetKey;
       const expectedDedupe = `monday_meet_9pm_${clockState.mondayIso}_${userAccount.uid}`;
@@ -1807,9 +1991,14 @@ export function AuthenticatedPortal({
       ) {
         void broadcastMondayMeetNotifications({
           mondayIso: clockState.mondayIso,
-          meetingId: activeMondayMeeting?.id,
-          meetingTitle: activeMondayMeeting?.title || 'Monday Cooperative Meeting',
-          meetLink: activeMondayMeetLink,
+          meetingId: activeConnectMondayMeeting?.meetingId || activeMondayMeeting?.id,
+          meetingTitle:
+            activeMondayMeeting?.title ||
+            activeApproved2027Slot?.title ||
+            'Fortnightly Cooperative Meeting',
+          meetLink: resolvedLink,
+          agendaSummary:
+            activeMondayMeeting?.agenda || activeApproved2027Slot?.defaultAgenda || '',
           approvedMembers: directory.filter((m) => m.status === 'approved'),
           actor: userAccount,
         });
@@ -1820,10 +2009,11 @@ export function AuthenticatedPortal({
           senderUid: userAccount.uid,
           senderName: userAccount.displayName,
           category: 'system',
-          title: `Monday 9:00 PM EAT Google Meet (${clockState.mondayIso})`,
-          message: `Google Meet opens at 9:00 PM EAT: ${activeMondayMeetLink} · Meeting Bell & Sound Alert: 9:10 PM EAT. Open AllyMember or the Portal and register as Present before 9:10 PM EAT. [ALLYMEMBER_SCHEDULE | NOTICE=21:00_EAT | SOUND_ALERT=21:10_EAT | PROFILE=COOP_BELL_2X]`,
+          title: `Monday 9:00 PM EAT Agenda & Meeting Link (${clockState.mondayIso})`,
+          message: `Meeting opens at 9:00 PM EAT: ${resolvedLink} · Meeting Bell & Sound Alert: 9:10 PM EAT. Open AllyMember or the Portal and register as Present before 9:10 PM EAT. [ALLYMEMBER_SCHEDULE | NOTICE=21:00_EAT | SOUND_ALERT=21:10_EAT | PROFILE=COOP_BELL_2X | CADENCE=FORTNIGHTLY_14D]`,
           relatedEntityType: 'meeting',
-          relatedEntityId: activeMondayMeeting?.id || clockState.mondayIso,
+          relatedEntityId:
+            activeConnectMondayMeeting?.meetingId || activeMondayMeeting?.id || clockState.mondayIso,
           dedupeKey: expectedDedupe,
         });
       }
@@ -1848,14 +2038,14 @@ export function AuthenticatedPortal({
       const sent9Pm = window.localStorage.getItem('sa-last-9pm-meet-week');
       if (sent9Pm !== clockState.mondayIso) {
         window.localStorage.setItem('sa-last-9pm-meet-week', clockState.mondayIso);
-        const browserNotif = new Notification('Success Allies 9:00 PM EAT Google Meet Open', {
-          body: `Join Google Meet now (${activeMondayMeetLink}). AllyMember sound bell rings at 9:10 PM EAT — register Present on time.`,
+        const browserNotif = new Notification('Success Allies 9:00 PM EAT Meeting Ready', {
+          body: `Agenda & link ready (${resolvedLink}). Sound bell rings at 9:10 PM EAT — register Present on time.`,
           icon: '/success-allies-logo.jpg',
           tag: `sa-monday-meet-${clockState.mondayIso}`,
         });
         browserNotif.onclick = () => {
           try {
-            window.open(activeMondayMeetLink, '_blank', 'noopener,noreferrer');
+            window.open(resolvedLink, '_blank', 'noopener,noreferrer');
           } catch {
             // Ignore popup restriction
           }
@@ -1867,13 +2057,13 @@ export function AuthenticatedPortal({
         if (sent905Pm !== clockState.mondayIso) {
           window.localStorage.setItem('sa-last-905pm-final-week', clockState.mondayIso);
           const finalCall = new Notification('5 Minutes Left Before 9:10 PM EAT Meeting Bell', {
-            body: `Join Google Meet (${activeMondayMeetLink}) and tap Present before 9:10 PM EAT to avoid a late penalty.`,
+            body: `Join meeting (${resolvedLink}) and tap Present before 9:10 PM EAT to avoid a late penalty.`,
             icon: '/success-allies-logo.jpg',
             tag: `sa-monday-meet-905-${clockState.mondayIso}`,
           });
           finalCall.onclick = () => {
             try {
-              window.open(activeMondayMeetLink, '_blank', 'noopener,noreferrer');
+              window.open(resolvedLink, '_blank', 'noopener,noreferrer');
             } catch {
               // Ignore popup restriction
             }
@@ -1884,19 +2074,30 @@ export function AuthenticatedPortal({
       // Ignore browser notification errors
     }
   }, [
-    activeMondayMeetLink,
+    activeApproved2027Slot?.defaultAgenda,
+    activeApproved2027Slot?.title,
+    activeConnectMondayMeeting?.meetingId,
+    activeMondayMeeting?.agenda,
     activeMondayMeeting?.id,
     activeMondayMeeting?.title,
+    activePrimaryJoinLink,
     alertsEnabled,
     clockState.isFiveMinutesToNineTenWindow,
     clockState.isNinePmMeetWindow,
     clockState.isNineTenMeetStartWindow,
     clockState.mondayIso,
+    connectMeetings,
+    connectMeetingsLoaded,
     directory,
     directoryLoaded,
+    effectiveGroupConfig,
+    ensureConnectMeetingForDate,
     isActiveMeetingMonday,
     meetBellMuted,
+    meetings,
+    meetingsLoaded,
     notifications,
+    smsDispatchLogs,
     userAccount,
   ]);
 
@@ -1907,12 +2108,12 @@ export function AuthenticatedPortal({
       !isActiveMeetingMonday ||
       !clockState.isNineTenMeetStartWindow ||
       clockState.secondsOfDay > 21 * 3600 + 20 * 60 ||
-      !activeMondayMeetLink
+      !activePrimaryJoinLink
     ) {
       return;
     }
 
-    const bellKey = `${clockState.mondayIso}:${activeMondayMeetLink}:${userAccount.uid}`;
+    const bellKey = `${clockState.mondayIso}:${activePrimaryJoinLink}:${userAccount.uid}`;
     if (meetBellBroadcastKeyRef.current !== bellKey) {
       meetBellBroadcastKeyRef.current = bellKey;
       const expectedBellDedupe = `monday_meet_910pm_bell_${clockState.mondayIso}_${userAccount.uid}`;
@@ -1926,9 +2127,12 @@ export function AuthenticatedPortal({
       ) {
         void broadcastNineTenMeetBellNotifications({
           mondayIso: clockState.mondayIso,
-          meetingId: activeMondayMeeting?.id,
-          meetingTitle: activeMondayMeeting?.title || 'Monday Cooperative Meeting',
-          meetLink: activeMondayMeetLink,
+          meetingId: activeConnectMondayMeeting?.meetingId || activeMondayMeeting?.id,
+          meetingTitle:
+            activeMondayMeeting?.title ||
+            activeApproved2027Slot?.title ||
+            'Fortnightly Cooperative Meeting',
+          meetLink: activePrimaryJoinLink,
           approvedMembers: directory.filter((m) => m.status === 'approved'),
           actor: userAccount,
         });
@@ -1940,9 +2144,10 @@ export function AuthenticatedPortal({
           senderName: userAccount.displayName,
           category: 'compliance_alert',
           title: `9:10 PM EAT Meeting Starting Now — Ring Alert (${clockState.mondayIso})`,
-          message: `It is 9:10 PM EAT! Tap to join Google Meet: ${activeMondayMeetLink} — Register Present immediately to avoid the 9:15 PM cutoff fee. [ALLYMEMBER_ALARM_NOW=21:10_EAT | SOUND=COOP_BELL_2X]`,
+          message: `It is 9:10 PM EAT! Tap to join meeting: ${activePrimaryJoinLink} — Register Present immediately to avoid the 9:15 PM cutoff fee. [ALLYMEMBER_ALARM_NOW=21:10_EAT | SOUND=COOP_BELL_2X]`,
           relatedEntityType: 'meeting_bell_910pm',
-          relatedEntityId: activeMondayMeeting?.id || clockState.mondayIso,
+          relatedEntityId:
+            activeConnectMondayMeeting?.meetingId || activeMondayMeeting?.id || clockState.mondayIso,
           dedupeKey: expectedBellDedupe,
         });
       }
@@ -1957,14 +2162,14 @@ export function AuthenticatedPortal({
       }
       if (alertsEnabled && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
         const n = new Notification('Success Allies Meeting Starting Now (9:10 PM EAT)', {
-          body: `Join Google Meet now: ${activeMondayMeetLink}`,
+          body: `Join meeting now: ${activePrimaryJoinLink}`,
           icon: '/success-allies-logo.jpg',
           tag: `sa-monday-meet-910-${clockState.mondayIso}`,
           requireInteraction: true,
         });
         n.onclick = () => {
           try {
-            window.open(activeMondayMeetLink, '_blank', 'noopener,noreferrer');
+            window.open(activePrimaryJoinLink, '_blank', 'noopener,noreferrer');
           } catch {
             // Ignore popup restriction
           }
@@ -1974,9 +2179,11 @@ export function AuthenticatedPortal({
       // Ignore storage/notification errors
     }
   }, [
-    activeMondayMeetLink,
+    activeApproved2027Slot?.title,
+    activeConnectMondayMeeting?.meetingId,
     activeMondayMeeting?.id,
     activeMondayMeeting?.title,
+    activePrimaryJoinLink,
     alertsEnabled,
     clockState.isNineTenMeetStartWindow,
     clockState.mondayIso,
@@ -2469,8 +2676,89 @@ export function AuthenticatedPortal({
 
         <main className="flex-1 p-4 sm:p-6 pb-24 lg:pb-6 max-w-6xl w-full mx-auto space-y-5">
           {isActiveMeetingMonday &&
+            clockState.isEightTenAmWindow &&
+            !clockState.isNinePmMeetWindow && (
+              <div
+                role="status"
+                className="rounded-xl border border-[#0E6B38]/40 dark:border-[#6EE7A0]/40 bg-emerald-50/80 dark:bg-emerald-950/35 p-4 flex flex-col gap-3"
+              >
+                <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+                  <div className="flex items-start gap-3">
+                    <Clock className="w-5 h-5 text-[#0E6B38] dark:text-[#6EE7A0] shrink-0 mt-0.5" />
+                    <div className="text-xs space-y-1">
+                      <div className="font-semibold text-sm text-[#14231B] dark:text-[#EAF2EC]">
+                        8:10 AM EAT Fortnightly Meeting Notice — Starts Tonight at 9:10 PM EAT ({clockState.mondayIso})
+                      </div>
+                      <p className="text-[#14231B] dark:text-[#D5E3D9] font-medium">
+                        Topic:{' '}
+                        {activeMondayMeeting?.title ||
+                          activeApproved2027Slot?.title ||
+                          'Fortnightly Cooperative Meeting'}
+                      </p>
+                      {(activeMondayMeeting?.agenda || activeApproved2027Slot?.defaultAgenda) && (
+                        <p className="text-[#4B5E52] dark:text-[#9DB0A2] whitespace-pre-line leading-relaxed">
+                          {activeMondayMeeting?.agenda || activeApproved2027Slot?.defaultAgenda}
+                        </p>
+                      )}
+                      {activePrimaryJoinLink && (
+                        <p className="text-[11px] font-mono-num text-[#0E6B38] dark:text-[#6EE7A0] break-all">
+                          Meeting Link: {activePrimaryJoinLink}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    {activeConnectMondayMeeting ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setConnectMeetingDeepLink(activeConnectMondayMeeting.meetingId);
+                          setActiveNav('connect');
+                        }}
+                        className="inline-flex items-center gap-1.5 px-4 py-2 min-h-[40px] rounded-lg bg-[#0E6B38] hover:bg-[#0B572D] text-white text-xs font-semibold cursor-pointer whitespace-nowrap"
+                      >
+                        <Video className="w-3.5 h-3.5" />
+                        Open Connect Room
+                      </button>
+                    ) : activePrimaryJoinLink ? (
+                      <a
+                        href={activePrimaryJoinLink}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1.5 px-4 py-2 min-h-[40px] rounded-lg bg-[#0E6B38] hover:bg-[#0B572D] text-white text-xs font-semibold whitespace-nowrap"
+                      >
+                        <Video className="w-3.5 h-3.5" />
+                        Meeting Link
+                        <ExternalLink className="w-3 h-3" />
+                      </a>
+                    ) : null}
+                    {activePrimaryJoinLink && (
+                      <a
+                        href={buildAllyMemberMeetAlertUri({
+                          mondayIso: clockState.mondayIso,
+                          meetLink: activePrimaryJoinLink,
+                          meetingTitle:
+                            activeMondayMeeting?.title || activeApproved2027Slot?.title,
+                          agendaSummary:
+                            activeMondayMeeting?.agenda ||
+                            activeApproved2027Slot?.defaultAgenda,
+                          stage: 'prep_9pm',
+                          noticeWave: '08:10_EAT',
+                        })}
+                        className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] rounded-lg border border-[#0E6B38] dark:border-[#6EE7A0] text-[#0E6B38] dark:text-[#6EE7A0] text-xs font-semibold hover:bg-white/60 dark:hover:bg-[#1E3125] whitespace-nowrap"
+                      >
+                        <Smartphone className="w-3.5 h-3.5" />
+                        Open in AllyMember
+                      </a>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+
+          {isActiveMeetingMonday &&
             clockState.isNinePmMeetWindow &&
-            !activeMondayMeetLink &&
+            !activePrimaryJoinLink &&
             ['chairperson', 'secretary', 'admin'].includes(userAccount.role) && (
               <div
                 role="status"
@@ -2480,68 +2768,113 @@ export function AuthenticatedPortal({
                   <Video className="w-5 h-5 text-amber-700 dark:text-amber-300 shrink-0 mt-0.5" />
                   <div className="text-xs space-y-0.5">
                     <div className="font-semibold text-sm text-[#14231B] dark:text-[#EAF2EC]">
-                      Monday 9:00 PM EAT — Generate Google Meet Link ({clockState.mondayIso})
+                      Monday 9:00 PM EAT — Generate Meeting Link ({clockState.mondayIso})
                     </div>
                     <p className="text-[#4B5E52] dark:text-[#9DB0A2]">
-                      No standing Monday Google Meet link is saved yet. Create a link now and paste it in Secretary or Chairperson Settings so AllyMember and the Portal broadcast it automatically for the 9:10 PM EAT meeting.
+                      Open Success Allies Connect to create tonight&apos;s room, or create a Google Meet backup link in Secretary / Chairperson Settings for the 9:10 PM EAT meeting.
                     </p>
                   </div>
                 </div>
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setActiveNav('connect')}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[40px] rounded-lg bg-[#0E6B38] hover:bg-[#0B572D] text-white text-xs font-semibold cursor-pointer whitespace-nowrap"
+                  >
+                    <Video className="w-3.5 h-3.5" />
+                    Open Connect
+                  </button>
                   <a
                     href="https://meet.google.com/new"
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[40px] rounded-lg bg-[#0E6B38] hover:bg-[#0B572D] text-white text-xs font-semibold whitespace-nowrap"
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[40px] rounded-lg border border-[#0E6B38] dark:border-[#6EE7A0] text-[#0E6B38] dark:text-[#6EE7A0] text-xs font-semibold whitespace-nowrap"
                   >
                     <Video className="w-3.5 h-3.5" />
-                    Generate Meet Link
+                    Google Meet
                     <ExternalLink className="w-3 h-3" />
                   </a>
                 </div>
               </div>
             )}
 
-          {isActiveMeetingMonday && clockState.isNinePmMeetWindow && activeMondayMeetLink && (
+          {isActiveMeetingMonday && clockState.isNinePmMeetWindow && activePrimaryJoinLink && (
             <div
               role="status"
               className="rounded-xl border border-[#0E6B38] dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/50 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
             >
               <div className="flex items-start gap-3">
                 <Video className="w-5 h-5 text-[#0E6B38] dark:text-[#6EE7A0] shrink-0 mt-0.5" />
-                <div className="text-xs space-y-0.5">
+                <div className="text-xs space-y-1">
                   <div className="font-semibold text-sm text-[#14231B] dark:text-[#EAF2EC]">
                     {clockState.isNineTenMeetStartWindow
-                      ? `9:10 PM EAT Meeting Starting Now — Bell Active (${clockState.mondayIso})`
+                      ? `9:10 PM EAT Fortnightly Meeting Starting Now — Bell Active (${clockState.mondayIso})`
                       : clockState.isFiveMinutesToNineTenWindow
                         ? `5-Minute Final Call — 9:10 PM EAT Bell Next (${clockState.mondayIso})`
-                        : `Monday 9:00 PM EAT Google Meet Is Ready — Bell at 9:10 PM EAT (${clockState.mondayIso})`}
+                        : `Monday 9:00 PM EAT Agenda & Link Drop — Starts 9:10 PM EAT (${clockState.mondayIso})`}
                   </div>
                   <p className="text-[#4B5E52] dark:text-[#9DB0A2]">
-                    {activeMondayMeeting?.title || 'Weekly Cooperative Meeting'} —{' '}
+                    {activeMondayMeeting?.title ||
+                      activeApproved2027Slot?.title ||
+                      'Fortnightly Cooperative Meeting'}{' '}
+                    —{' '}
                     {clockState.isNineTenMeetStartWindow
-                      ? 'AllyMember 9:10 PM EAT notification bell is active. Join now and verify attendance.'
-                      : 'Notice sent to AllyMember at 9:00 PM EAT for the 9:10 PM EAT sound alert. Join & register Present on time.'}
+                      ? 'AllyMember & Allies Dispatch alerts active. Join now and verify attendance.'
+                      : '8:10 AM & 9:00 PM EAT notices + Allies Dispatch SMS sent. Join & register Present before 9:10 PM EAT.'}
                   </p>
+                  {(activeMondayMeeting?.agenda || activeApproved2027Slot?.defaultAgenda) && (
+                    <p className="text-[11px] text-[#4B5E52] dark:text-[#9DB0A2] line-clamp-3 whitespace-pre-line">
+                      {activeMondayMeeting?.agenda || activeApproved2027Slot?.defaultAgenda}
+                    </p>
+                  )}
                 </div>
               </div>
               <div className="flex flex-wrap items-center gap-2 shrink-0">
-                <a
-                  href={activeMondayMeetLink}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1.5 px-4 py-2 min-h-[40px] rounded-lg bg-[#0E6B38] hover:bg-[#0B572D] text-white text-xs font-semibold whitespace-nowrap"
-                >
-                  <Video className="w-3.5 h-3.5" />
-                  Join Google Meet
-                  <ExternalLink className="w-3 h-3" />
-                </a>
+                {activeConnectMondayMeeting ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setConnectMeetingDeepLink(activeConnectMondayMeeting.meetingId);
+                      setActiveNav('connect');
+                    }}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 min-h-[40px] rounded-lg bg-[#0E6B38] hover:bg-[#0B572D] text-white text-xs font-semibold cursor-pointer whitespace-nowrap"
+                  >
+                    <Video className="w-3.5 h-3.5" />
+                    Join Connect Room
+                  </button>
+                ) : (
+                  <a
+                    href={activePrimaryJoinLink}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 px-4 py-2 min-h-[40px] rounded-lg bg-[#0E6B38] hover:bg-[#0B572D] text-white text-xs font-semibold whitespace-nowrap"
+                  >
+                    <Video className="w-3.5 h-3.5" />
+                    Join Meeting
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
+                )}
+                {activeMondayMeetLink && activeConnectMondayMeeting && (
+                  <a
+                    href={activeMondayMeetLink}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white/80 dark:bg-[#18271D] text-[#14231B] dark:text-[#EAF2EC] text-xs font-semibold whitespace-nowrap"
+                  >
+                    Google Meet
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
+                )}
                 <a
                   href={buildAllyMemberMeetAlertUri({
                     mondayIso: clockState.mondayIso,
-                    meetLink: activeMondayMeetLink,
-                    meetingTitle: activeMondayMeeting?.title,
+                    meetLink: activePrimaryJoinLink,
+                    meetingTitle:
+                      activeMondayMeeting?.title || activeApproved2027Slot?.title,
+                    agendaSummary:
+                      activeMondayMeeting?.agenda || activeApproved2027Slot?.defaultAgenda,
                     stage: clockState.isNineTenMeetStartWindow ? 'alarm_910pm' : 'prep_9pm',
+                    noticeWave: clockState.isNineTenMeetStartWindow ? '21:10_EAT' : '21:00_EAT',
                   })}
                   className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] rounded-lg border border-[#0E6B38] dark:border-[#6EE7A0] text-[#0E6B38] dark:text-[#6EE7A0] text-xs font-semibold hover:bg-white/60 dark:hover:bg-[#1E3125] whitespace-nowrap"
                 >
@@ -2553,8 +2886,14 @@ export function AuthenticatedPortal({
                     href={getWhatsAppShareUrl(
                       buildMondayMeetWhatsAppText({
                         mondayIso: clockState.mondayIso,
-                        meetingTitle: activeMondayMeeting?.title || 'Weekly Cooperative Meeting',
-                        meetLink: activeMondayMeetLink,
+                        meetingTitle:
+                          activeMondayMeeting?.title ||
+                          activeApproved2027Slot?.title ||
+                          'Fortnightly Cooperative Meeting',
+                        meetLink: activePrimaryJoinLink,
+                        agendaSummary:
+                          activeMondayMeeting?.agenda ||
+                          activeApproved2027Slot?.defaultAgenda,
                         latePenaltyKes: effectiveGroupConfig.latePenaltyKes,
                         absencePenaltyKes: effectiveGroupConfig.absencePenaltyKes,
                       })

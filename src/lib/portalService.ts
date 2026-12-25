@@ -22,6 +22,7 @@ import {
   type AttendanceCheckInRecord,
   type AttendanceCheckInStatus,
   type AuditLogRecord,
+  type ConnectMeetingRecord,
   type ContributionRecord,
   type DirectoryMember,
   type FraudAlertRecord,
@@ -44,6 +45,7 @@ import {
   type NotificationDeliverySourceApp,
   type NotificationDeliveryStatus,
   type SmsDispatchCategory,
+  type SmsDispatchLogRecord,
   type SmsDispatchSource,
   type SmsDispatchStatus,
   type OfficialContactsSupportDoc,
@@ -64,6 +66,9 @@ import {
   type UserAccount,
   type UserPrivateProfile,
   type UserRole,
+  type CreditScoreCategory,
+  type SavaCoachingLanguage,
+  type PaymentProviderId,
   type UssdSessionStatus,
 } from '../types/portal';
 import {
@@ -74,6 +79,7 @@ import {
   generateClearanceCertificateNumber,
   generateReceiptNumber,
   getTodayNairobiIso,
+  OFFICIAL_LOAN_ACTIVATION_DATE_ISO,
   WAITING_PERIOD_POLICY_MESSAGE,
 } from './accounting';
 import {
@@ -98,8 +104,21 @@ import {
 } from './attendanceSchedule';
 import { generateNextMeetingCode } from './minutesGenerator';
 import { stampReceiptSecurityFields } from './receiptSecurity';
-import { APPROVED_2027_MEETINGS } from './fortnightly2027Calendar';
-import { GROUP_ONE_YEAR_ANNIVERSARY_ISO, SMS_COLLECTION_START_ISO } from './loanScoringEngine';
+import {
+  APPROVED_2027_MEETINGS,
+  getApproved2027MeetingByDate,
+  isScheduledMeetingMonday,
+} from './fortnightly2027Calendar';
+import {
+  GROUP_ONE_YEAR_ANNIVERSARY_ISO,
+  sanitizeAndMergeStructuredSmsMetrics,
+  SMS_COLLECTION_START_ISO,
+} from './loanScoringEngine';
+import { buildLoanQualificationSmsText } from './savaSmsEngine';
+import {
+  PAYMENT_PREPARING_MESSAGE,
+  validateAuthoritativePaymentInitiation,
+} from './paymentProviders';
 
 function clamp(val: string, max: number): string {
   return val.trim().slice(0, max);
@@ -703,6 +722,7 @@ export async function updateOwnProfile(params: {
   phone: string;
   nextOfKin: string;
   mpesaName?: string;
+  profilePictureUrl?: string;
   email?: string;
 }): Promise<void> {
   const userRef = doc(db, 'users', params.uid);
@@ -712,12 +732,14 @@ export async function updateOwnProfile(params: {
     throw new Error('Display name must be at least 2 characters.');
   }
   const safeMpesaName = clamp(params.mpesaName || '', SCHEMA_LIMITS.DISPLAY_NAME_MAX);
+  const safePictureUrl = clamp(params.profilePictureUrl || '', 500);
   try {
     const privateSnap = await getDoc(privateRef);
     const batch = writeBatch(db);
     batch.update(userRef, {
       displayName: safeDisplayName,
       mpesaName: safeMpesaName,
+      profilePictureUrl: safePictureUrl,
       updatedAt: serverTimestamp(),
     });
     if (privateSnap.exists()) {
@@ -725,6 +747,7 @@ export async function updateOwnProfile(params: {
         phone: clamp(params.phone, SCHEMA_LIMITS.PHONE_MAX),
         nextOfKin: clamp(params.nextOfKin, SCHEMA_LIMITS.NEXT_OF_KIN_MAX),
         mpesaName: safeMpesaName,
+        profilePictureUrl: safePictureUrl,
         updatedAt: serverTimestamp(),
       });
     } else {
@@ -734,6 +757,7 @@ export async function updateOwnProfile(params: {
         phone: clamp(params.phone, SCHEMA_LIMITS.PHONE_MAX),
         nextOfKin: clamp(params.nextOfKin, SCHEMA_LIMITS.NEXT_OF_KIN_MAX),
         mpesaName: safeMpesaName,
+        profilePictureUrl: safePictureUrl,
         updatedAt: serverTimestamp(),
       });
     }
@@ -836,7 +860,31 @@ export async function saveGroupConfig(
   config: Omit<GroupConfig, 'updatedByUid' | 'updatedByName' | 'updatedAt'>,
   actor: UserAccount
 ): Promise<void> {
+  if (actor.role !== 'chairperson' && actor.role !== 'admin') {
+    throw new Error('Only authorized Chairperson or Admin can change group loan policy or activation date.');
+  }
+
+  const nextActivationDate =
+    config.loanActivationDateIso && /^\d{4}-\d{2}-\d{2}$/.test(config.loanActivationDateIso.trim())
+      ? config.loanActivationDateIso.trim()
+      : OFFICIAL_LOAN_ACTIVATION_DATE_ISO;
+  const activationReason = clamp(config.loanActivationChangeReason || '', 300);
+
   const ref = doc(db, 'groupConfig', 'settings');
+  const existingSnap = await getDoc(ref);
+  const prevActivationDate = existingSnap.exists()
+    ? String(
+        (existingSnap.data() as Partial<GroupConfig>).loanActivationDateIso ||
+          OFFICIAL_LOAN_ACTIVATION_DATE_ISO
+      )
+    : OFFICIAL_LOAN_ACTIVATION_DATE_ISO;
+
+  if (nextActivationDate !== prevActivationDate && activationReason.length < 8) {
+    throw new Error(
+      'Changing the official Loan Programme Activation Date requires a clear policy-change reason (at least 8 characters).'
+    );
+  }
+
   const auditRef = makeAuditRef();
   try {
     const batch = writeBatch(db);
@@ -867,16 +915,26 @@ export async function saveGroupConfig(
           `${config.loanInterestRatePercent || 3}% per month simple reducing balance`,
         120
       ),
+      loanActivationDateIso: nextActivationDate,
+      loanActivationChangeReason: activationReason,
       mondayMeetLink: clamp(config.mondayMeetLink || '', 200),
       updatedByUid: actor.uid,
       updatedByName: clamp(actor.displayName, SCHEMA_LIMITS.DISPLAY_NAME_MAX),
       updatedAt: serverTimestamp(),
     });
     batch.set(auditRef, {
-      action: 'GROUP_CONFIG_UPDATED',
+      action:
+        nextActivationDate !== prevActivationDate
+          ? 'LOAN_ACTIVATION_DATE_UPDATED'
+          : 'GROUP_CONFIG_UPDATED',
       entityType: 'groupConfig',
       entityId: 'settings',
-      summary: `Updated group policy: KSh ${config.weeklyContributionKes} weekly (${config.growthPercentage}%/${config.savingsPercentage}%), start ${config.groupStartDate}, loan interest ${config.loanInterestRatePercent}% reducing balance.`,
+      summary: clamp(
+        nextActivationDate !== prevActivationDate
+          ? `Loan activation date changed from ${prevActivationDate} to ${nextActivationDate} by ${actor.displayName}. Reason: ${activationReason}`
+          : `Updated group policy: KSh ${config.weeklyContributionKes} weekly (${config.growthPercentage}%/${config.savingsPercentage}%), start ${config.groupStartDate}, loan activation ${nextActivationDate}, loan interest ${config.loanInterestRatePercent}% reducing balance.`,
+        SCHEMA_LIMITS.AUDIT_SUMMARY_MAX
+      ),
       actorUid: actor.uid,
       actorName: clamp(actor.displayName, SCHEMA_LIMITS.DISPLAY_NAME_MAX),
       actorRole: actor.role,
@@ -978,29 +1036,49 @@ export async function autoScheduleWeeklyMeetings(params: {
   const touchedDates: string[] = [];
 
   for (const mondayIso of targetMondays) {
+    if (!isScheduledMeetingMonday(mondayIso, workingMeetings)) {
+      continue;
+    }
+    const approved2027Slot = getApproved2027MeetingByDate(mondayIso);
     const existingForDate = workingMeetings.find((m) => m.date === mondayIso);
     if (existingForDate) {
-      if (
-        existingForDate.id &&
-        existingForDate.status === 'scheduled' &&
-        !parseAndNormalizeGoogleMeetInput(existingForDate.meetLink) &&
-        cleanMeetLink
-      ) {
-        try {
-          await updateDoc(doc(db, 'meetings', existingForDate.id), {
-            meetLink: clamp(cleanMeetLink, 200),
-            updatedAt: serverTimestamp(),
-          });
-          updatedCount += 1;
-          touchedDates.push(mondayIso);
-        } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, `meetings/${existingForDate.id}`);
+      if (existingForDate.id && existingForDate.status === 'scheduled') {
+        const needsLinkUpdate =
+          !parseAndNormalizeGoogleMeetInput(existingForDate.meetLink) && Boolean(cleanMeetLink);
+        const needs2027AgendaBackfill =
+          Boolean(approved2027Slot) &&
+          (!existingForDate.agenda ||
+            existingForDate.agenda.includes('Opening Prayer & Quorum Roll Call') ||
+            existingForDate.title.startsWith('Weekly Cooperative Meeting'));
+        if (needsLinkUpdate || needs2027AgendaBackfill) {
+          try {
+            await updateDoc(doc(db, 'meetings', existingForDate.id), {
+              ...(needsLinkUpdate ? { meetLink: clamp(cleanMeetLink, 200) } : {}),
+              ...(needs2027AgendaBackfill && approved2027Slot
+                ? {
+                    meetingNumber: clamp(approved2027Slot.meetingNumber, 24),
+                    title: clamp(approved2027Slot.title, SCHEMA_LIMITS.TITLE_MAX),
+                    time: '9:10 PM EAT',
+                    agenda: clamp(approved2027Slot.defaultAgenda, SCHEMA_LIMITS.AGENDA_MAX),
+                  }
+                : {}),
+              updatedAt: serverTimestamp(),
+            });
+            updatedCount += 1;
+            touchedDates.push(mondayIso);
+          } catch (err) {
+            handleFirestoreError(err, OperationType.UPDATE, `meetings/${existingForDate.id}`);
+          }
         }
       }
       continue;
     }
 
-    const deterministicRef = doc(db, 'meetings', `monday_mtg_${mondayIso}`);
+    const deterministicRef = doc(
+      db,
+      'meetings',
+      approved2027Slot ? `monday_2027_${mondayIso}` : `monday_mtg_${mondayIso}`
+    );
     try {
       const existingDoc = await getDoc(deterministicRef);
       if (existingDoc.exists()) continue;
@@ -1008,20 +1086,29 @@ export async function autoScheduleWeeklyMeetings(params: {
       // Proceed cleanly
     }
 
-    const nextCode = generateNextMeetingCode(workingMeetings, [], 'SA-MTG');
+    const nextCode =
+      approved2027Slot?.meetingNumber || generateNextMeetingCode(workingMeetings, [], 'SA-MTG');
     const newRecord = {
       meetingNumber: clamp(nextCode, 24),
-      title: clamp(`Weekly Cooperative Meeting (${mondayIso})`, SCHEMA_LIMITS.TITLE_MAX),
+      title: clamp(
+        approved2027Slot?.title || `Fortnightly Cooperative Meeting (${mondayIso})`,
+        SCHEMA_LIMITS.TITLE_MAX
+      ),
       date: clamp(mondayIso, SCHEMA_LIMITS.DATE_MAX),
-      time: '9:00 PM EAT',
-      venue: cleanMeetLink ? 'Google Meet (Virtual)' : 'Google Meet / Online',
+      time: '9:10 PM EAT',
+      venue: cleanMeetLink
+        ? 'Success Allies Connect / Google Meet'
+        : 'Success Allies Connect (Online)',
       status: 'scheduled' as const,
       chairpersonName: clamp(chairName, 80),
       secretaryName: clamp(secName, 80),
       openingPrayerBy: '',
       closingPrayerBy: '',
-      agenda:
-        '1. Opening Prayer & Quorum Roll Call (9:10 PM EAT)\n2. Weekly Contributions & M-Shwari Report\n3. Loan Applications & Repayments Review\n4. General Matters & Closing',
+      agenda: clamp(
+        approved2027Slot?.defaultAgenda ||
+          '1. Opening Prayer & Quorum Roll Call (9:10 PM EAT)\n2. Weekly Contributions & M-Shwari Report\n3. Scheduled Fortnightly Policy & Governance Review\n4. General Matters & Closing',
+        SCHEMA_LIMITS.AGENDA_MAX
+      ),
       attendeesCount: 0,
       apologiesNote: '',
       meetLink: clamp(cleanMeetLink, 200),
@@ -1040,7 +1127,7 @@ export async function autoScheduleWeeklyMeetings(params: {
         entityType: 'meeting',
         entityId: deterministicRef.id,
         summary: clamp(
-          `Auto-scheduled Monday meeting ${newRecord.meetingNumber} for ${mondayIso}${
+          `Auto-scheduled fortnightly Monday meeting ${newRecord.meetingNumber} for ${mondayIso}${
             cleanMeetLink ? ' with Google Meet link' : ''
           }.`,
           SCHEMA_LIMITS.AUDIT_SUMMARY_MAX
@@ -1657,11 +1744,15 @@ export async function applyForLoan(params: {
   directory?: DirectoryMember[];
   existingOpenLoanId?: string;
 }): Promise<string> {
-  if (params.groupConfig) {
-    const elig = evaluateLoanEligibility(params.groupConfig, params.member.joinedDate);
-    if (!elig.eligible) {
-      throw new Error(WAITING_PERIOD_POLICY_MESSAGE);
-    }
+  const effectiveCfg =
+    params.groupConfig || {
+      ...DEFAULT_GROUP_CONFIG,
+      updatedByUid: 'system',
+      updatedByName: 'System',
+    };
+  const elig = evaluateLoanEligibility(effectiveCfg, params.member.joinedDate, getTodayNairobiIso());
+  if (!elig.isLoanProgrammeActive || !elig.eligible) {
+    throw new Error(WAITING_PERIOD_POLICY_MESSAGE);
   }
   const loanRef = doc(collection(db, 'loans'));
   try {
@@ -2068,12 +2159,24 @@ export async function disburseApprovedLoan(params: {
   referenceCode: string;
   nextDueDate?: string;
   nextInstallmentKes?: number;
+  groupConfig?: GroupConfig;
   actor: UserAccount;
   directory?: DirectoryMember[];
 }): Promise<{ receiptNumber: string }> {
   if (!params.loan.id) return { receiptNumber: '' };
   if (params.loan.memberUid === params.actor.uid) {
     throw new Error('Conflict of interest guard: You cannot disburse your own loan.');
+  }
+  const activationDateIso =
+    params.groupConfig?.loanActivationDateIso &&
+    /^\d{4}-\d{2}-\d{2}$/.test(params.groupConfig.loanActivationDateIso)
+      ? params.groupConfig.loanActivationDateIso
+      : OFFICIAL_LOAN_ACTIVATION_DATE_ISO;
+  const todayEat = getTodayNairobiIso();
+  if (todayEat < activationDateIso) {
+    throw new Error(
+      `Loan disbursements are locked until ${activationDateIso} (26 October 2027, Africa/Nairobi). Current available limit is KSh 0.00.`
+    );
   }
 
   const loanRef = doc(db, 'loans', params.loan.id);
@@ -3083,18 +3186,25 @@ export async function broadcastMondayMeetNotifications(params: {
   meetingId?: string;
   meetingTitle?: string;
   meetLink: string;
+  agendaSummary?: string;
   approvedMembers: DirectoryMember[];
   actor: UserAccount;
 }): Promise<number> {
   const cleanLink = clamp(params.meetLink || '', 200);
   if (!cleanLink) return 0;
   const targets = params.approvedMembers.filter((m) => m.status === 'approved' && m.uid);
+  const approvedSlot = getApproved2027MeetingByDate(params.mondayIso);
+  const resolvedAgenda = clamp(
+    params.agendaSummary || approvedSlot?.defaultAgenda || '',
+    420
+  );
   const title = clamp(
-    `Monday 9:00 PM EAT Google Meet (${params.mondayIso})`,
+    `Monday 9:00 PM EAT Agenda & Meeting Link (${params.mondayIso})`,
     140
   );
+  const agendaLine = resolvedAgenda ? ` Agenda: ${resolvedAgenda.replace(/\s+/g, ' ').slice(0, 180)} ·` : '';
   const message = clamp(
-    `${params.meetingTitle ? `${params.meetingTitle} — ` : ''}Google Meet opens at 9:00 PM EAT: ${cleanLink} · Meeting Bell & Sound Alert: 9:10 PM EAT. Open AllyMember or the Portal and register as Present before 9:10 PM EAT. [ALLYMEMBER_SCHEDULE | NOTICE=21:00_EAT | SOUND_ALERT=21:10_EAT | PROFILE=COOP_BELL_2X]`,
+    `${params.meetingTitle ? `${params.meetingTitle} — ` : ''}Meeting Link ready (9:00 PM EAT Notice): ${cleanLink} ·${agendaLine} Official Start & Bell: 9:10 PM EAT. [ALLYMEMBER_SCHEDULE | NOTICE=21:00_EAT | SOUND_ALERT=21:10_EAT | PROFILE=COOP_BELL_2X | CADENCE=FORTNIGHTLY_14D]`,
     600
   );
 
@@ -3122,17 +3232,19 @@ export async function broadcastMondayMeetNotifications(params: {
           params.actor.uid
         );
         const noticeBody = clamp(
-          `Official Monday Meeting Google Meet Notice (${params.mondayIso}).\n\n` +
-            `Join Google Meet (Opens 9:00 PM EAT): ${cleanLink}\n` +
-            `5-Minute Final Call: 9:05 PM EAT\n` +
+          `Official Fortnightly Monday Meeting Notice (${params.mondayIso}) — Starts 9:10 PM EAT.\n\n` +
+            `Meeting Title: ${params.meetingTitle || approvedSlot?.title || 'Fortnightly Members Meeting'}\n` +
+            `Join Meeting Link (Connect / Meet): ${cleanLink}\n` +
+            (resolvedAgenda ? `\nScheduled Agenda:\n${resolvedAgenda}\n` : '') +
+            `\n5-Minute Final Call: 9:05 PM EAT\n` +
             `Meeting Start & AllyMember Sound Alert: 9:10 PM EAT\n` +
-            `Please join the meeting and register as Present in AllyMember or the Success Allies Portal before 9:10 PM EAT.\n` +
-            `[ALLYMEMBER_SCHEDULE | NOTICE=21:00_EAT | SOUND_ALERT=21:10_EAT | PROFILE=COOP_BELL_2X]`,
+            `Please join on time and register as Present before 9:10 PM EAT.\n` +
+            `[ALLYMEMBER_SCHEDULE | NOTICE=21:00_EAT | SOUND_ALERT=21:10_EAT | PROFILE=COOP_BELL_2X | CADENCE=FORTNIGHTLY_14D]`,
           SCHEMA_LIMITS.BODY_MAX
         );
         const batch = writeBatch(db);
         batch.set(noticeRef, {
-          title: clamp(`Monday 9:00 PM EAT Google Meet Notice (${params.mondayIso})`, SCHEMA_LIMITS.TITLE_MAX),
+          title: clamp(`Monday 9:00 PM EAT Meeting Link & Agenda (${params.mondayIso})`, SCHEMA_LIMITS.TITLE_MAX),
           body: noticeBody,
           category: 'meeting',
           pinned: true,
@@ -4041,7 +4153,7 @@ export async function saveOfficialContacts(
 const configuredApkUrl = ((typeof import.meta !== 'undefined' && import.meta.env?.VITE_ALLY_MEMBER_APK_URL) || '').trim();
 export const ALLY_MEMBER_APK_URL =
   configuredApkUrl ||
-  'https://github.com/zachotieno9-debug/Success-allies-apps/releases/download/v1.2.1/AllyMember.apk';
+  'https://github.com/zachotieno9-debug/Success-allies-apps/releases/download/v1.3.1/AllyMember.apk';
 
 export function isAllyMemberApkConfigured(): boolean {
   return ALLY_MEMBER_APK_URL.startsWith('https://');
@@ -4054,10 +4166,13 @@ export function buildAllyMemberPayUri(params: {
   simSlot: PaymentSimSlot;
   treasurerPhone?: string;
   treasurerName?: string;
+  memberUid?: string;
   memberCode?: string;
   memberName?: string;
   targetFund?: string;
   mode?: 'background' | 'foreground';
+  createdAtIso?: string;
+  provider?: PaymentProviderId;
 }): string {
   const categoryMeta = resolvePaymentCategoryMetadata(params.category);
   const inferredTargetFund =
@@ -4074,12 +4189,19 @@ export function buildAllyMemberPayUri(params: {
     requestId: params.requestId,
     category: params.category,
     categoryId: categoryMeta.categoryId,
+    categoryName: categoryMeta.categoryName,
     targetFund: inferredTargetFund,
     amountKes: String(Math.round(params.amountKes)),
     currency: 'KES',
     sim: String(params.simSlot),
     ussd: '*334#',
     mode: params.mode || 'background',
+    overlay: 'translucent',
+    keepWebsiteOpen: 'true',
+    authoritativeSource: 'firestore',
+    provider: params.provider || 'assisted_ussd_ally_member',
+    preparingNotice: PAYMENT_PREPARING_MESSAGE,
+    createdAtIso: params.createdAtIso || new Date().toISOString(),
     patienceNoticeSec: String(PAYMENT_PATIENCE_NOTICE_DELAY_SEC),
     patienceNotice: PAYMENT_PATIENCE_NOTICE_MESSAGE,
   });
@@ -4088,6 +4210,9 @@ export function buildAllyMemberPayUri(params: {
   }
   if (params.treasurerName?.trim()) {
     qs.set('treasurerName', params.treasurerName.trim());
+  }
+  if (params.memberUid?.trim()) {
+    qs.set('memberUid', params.memberUid.trim());
   }
   if (params.memberCode?.trim()) {
     qs.set('memberCode', params.memberCode.trim());
@@ -4136,19 +4261,31 @@ export async function createPaymentRequest(params: {
   actor: UserAccount;
   category: PaymentCategory;
   amountKes: number;
+  lockedPolicyAmountKes?: number | null;
+  configuredTreasurerPhone?: string | null;
   notes: string;
   relatedEntityType?: '' | 'loan' | 'attendance' | 'contribution';
   relatedEntityId?: string;
   treasurerName: string;
   treasurerPhone: string;
   selectedSimSlot: PaymentSimSlot;
+  paymentProvider?: PaymentProviderId;
+  requestCreatedAtIso?: string;
   existingRequests?: PaymentRequestRecord[];
   customRequestId?: string;
 }): Promise<{ requestId: string; reusedExisting: boolean }> {
-  const roundedAmount = Math.round(Number(params.amountKes));
-  if (!Number.isFinite(roundedAmount) || roundedAmount <= 0 || roundedAmount > 10000000) {
-    throw new Error('Enter a valid payment amount in KES above 0.');
-  }
+  const safeName = ensureSafeMemberName(params.actor.displayName);
+  const validated = validateAuthoritativePaymentInitiation({
+    memberUid: params.actor.uid,
+    memberName: safeName,
+    category: params.category,
+    requestedAmountKes: params.amountKes,
+    lockedPolicyAmountKes: params.lockedPolicyAmountKes,
+    configuredTreasurerPhone: params.configuredTreasurerPhone ?? params.treasurerPhone,
+    requestedTreasurerPhone: params.treasurerPhone,
+    treasurerName: params.treasurerName,
+  });
+  const roundedAmount = validated.amountKes;
   const relType = params.relatedEntityType || '';
   const relId = clamp(params.relatedEntityId || '', 128);
 
@@ -4165,6 +4302,7 @@ export async function createPaymentRequest(params: {
       try {
         await updateDoc(doc(db, 'paymentRequests', reusableRequest.id), {
           ussdStatus: 'ussd_triggered',
+          preparationNote: '',
           updatedAt: serverTimestamp(),
         });
       } catch {
@@ -4188,8 +4326,8 @@ export async function createPaymentRequest(params: {
   const customId = params.customRequestId?.trim();
   const reqRef = customId ? doc(db, 'paymentRequests', customId) : doc(collection(db, 'paymentRequests'));
   const categoryMeta = resolvePaymentCategoryMetadata(params.category);
-  const safeName = ensureSafeMemberName(params.actor.displayName);
   const safeMpesaName = clamp(params.actor.mpesaName || '', SCHEMA_LIMITS.DISPLAY_NAME_MAX);
+  const nowIso = params.requestCreatedAtIso || new Date().toISOString();
   const expiresAtIso = new Date(Date.now() + 12 * 60 * 60 * 1000).toISOString();
 
   try {
@@ -4205,14 +4343,17 @@ export async function createPaymentRequest(params: {
       memberMpesaName: safeMpesaName,
       targetAccount: categoryMeta.targetAccount,
       expiresAtIso,
-      schemaVersion: '2.0',
+      schemaVersion: '2.1',
+      paymentProvider: params.paymentProvider || 'assisted_ussd_ally_member',
       ussdStatus: 'ussd_triggered',
+      preparationNote: '',
+      requestCreatedAtIso: clamp(nowIso, 40),
       reconciliationStatus: 'pending',
       notes: clamp(params.notes || '', SCHEMA_LIMITS.PAYMENT_NOTES_MAX),
       relatedEntityType: relType,
       relatedEntityId: relId,
-      treasurerName: clamp(params.treasurerName || '', SCHEMA_LIMITS.DISPLAY_NAME_MAX),
-      treasurerPhone: clamp(params.treasurerPhone || '', SCHEMA_LIMITS.PHONE_MAX),
+      treasurerName: clamp(validated.treasurerName, SCHEMA_LIMITS.DISPLAY_NAME_MAX),
+      treasurerPhone: clamp(validated.treasurerPhone, SCHEMA_LIMITS.PHONE_MAX),
       source: 'website',
       selectedSimSlot: params.selectedSimSlot,
       status: 'initiated',
@@ -4238,12 +4379,17 @@ export async function createPaymentRequest(params: {
 export async function updatePaymentRequestUssdStatus(params: {
   requestId: string;
   ussdStatus: UssdSessionStatus;
+  preparationNote?: string;
 }): Promise<void> {
   try {
-    await updateDoc(doc(db, 'paymentRequests', params.requestId), {
+    const payload: Record<string, unknown> = {
       ussdStatus: params.ussdStatus,
       updatedAt: serverTimestamp(),
-    });
+    };
+    if (typeof params.preparationNote === 'string') {
+      payload.preparationNote = clamp(params.preparationNote, 200);
+    }
+    await updateDoc(doc(db, 'paymentRequests', params.requestId), payload);
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, `paymentRequests/${params.requestId}`);
   }
@@ -5736,6 +5882,70 @@ export async function queuePendingPaymentPatienceSms(params: {
   }
 }
 
+export async function queueLoanQualificationSms(params: {
+  member: UserAccount;
+  eligibleNow: boolean;
+  creditScoreOutOf100: number;
+  creditScoreCategory: string;
+  currentAvailableLimitKes: number;
+  futureEstimatedLimitKes: number;
+  activationDateIso: string;
+  reason: string;
+  eventTag?: string;
+}): Promise<string> {
+  if (!params.member.uid) return '';
+  const todayEat = getTodayNairobiIso();
+  const safeTag = (params.eventTag || `${todayEat}_${Math.floor(Date.now() / 60000)}`)
+    .replace(/[^a-zA-Z0-9_-]/g, '_')
+    .slice(0, 40);
+  const safeId = `loan_qual_${params.member.uid}_${safeTag}`.slice(0, 128);
+  const ref = doc(db, 'smsDispatchLogs', safeId);
+
+  const msg = buildLoanQualificationSmsText({
+    memberName: params.member.displayName,
+    memberCode: params.member.memberCode || 'MEMBER',
+    eligibleNow: params.eligibleNow,
+    creditScoreOutOf100: params.creditScoreOutOf100,
+    creditScoreCategory: params.creditScoreCategory,
+    currentAvailableLimitKes: params.currentAvailableLimitKes,
+    futureEstimatedLimitKes: params.futureEstimatedLimitKes,
+    activationDateIso: params.activationDateIso,
+    reason: params.reason,
+  });
+
+  try {
+    const existing = await getDoc(ref);
+    if (existing.exists()) {
+      return safeId;
+    }
+
+    await setDoc(ref, {
+      eventKey: safeId,
+      memberUid: clamp(params.member.uid, 128),
+      memberName: ensureSafeMemberName(params.member.displayName),
+      memberCode: clamp(params.member.memberCode || 'MEMBER', SCHEMA_LIMITS.MEMBER_CODE_MAX) || 'MEMBER',
+      category: 'loan_qualification_status' as SmsDispatchCategory,
+      message: clamp(msg, 640),
+      source: 'member_web' as SmsDispatchSource,
+      status: 'queued' as SmsDispatchStatus,
+      triggeredByUid: clamp(params.member.uid, 128),
+      triggeredByName: ensureSafeActorName(params.member.displayName),
+      scheduledForIso: todayEat,
+      sentAtIso: '',
+      failureReason: '',
+      relatedEntityType: 'loan_assessment',
+      relatedEntityId: clamp(params.member.uid, 128),
+      simSlot: 0,
+      recipientPhone: 'PROTECTED',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return safeId;
+  } catch {
+    return '';
+  }
+}
+
 export async function getOwnPrivateLoanAssessment(
   uid: string
 ): Promise<LoanAssessmentRecord | null> {
@@ -5753,17 +5963,26 @@ export async function saveOwnPrivateLoanAssessment(params: {
   uid: string;
   existing?: LoanAssessmentRecord | null;
   consentGranted: boolean;
+  consentMethod?: 'website' | 'ally_member' | 'revoked';
   cashflowStabilityScore: number;
   declaredIncomeBand?: string;
   monthlyObligationsKes?: number;
+  externalDebtEstimatedKes?: number;
+  averageNetMonthlyDisposableKes?: number;
   notes?: string;
+  smsMonthsWithData?: number;
+  smsTransactionCount6m?: number;
+  processedTxHashes?: string[];
   mpesaMonthlyInflowKes?: number;
   fulizaUsageCount6m?: number;
   fulizaRepaidOnTimeRatio?: number;
   hustlerFundRepaymentScore?: number;
   bankCashflowConsistencyScore?: number;
   savaCombinedLoanRating?: number;
+  creditScoreOutOf100?: number;
+  creditScoreCategory?: CreditScoreCategory;
   recommendedLoanLimitKes?: number;
+  preferredExplanationLanguage?: SavaCoachingLanguage;
   savaReasoningSummary?: string;
   sourceApp?: 'ally_member' | 'website';
 }): Promise<void> {
@@ -5771,46 +5990,58 @@ export async function saveOwnPrivateLoanAssessment(params: {
   const ref = doc(db, 'users', params.uid, 'private', 'loanAssessment');
   const existing = params.existing ?? (await getOwnPrivateLoanAssessment(params.uid));
 
+  const sanitized = sanitizeAndMergeStructuredSmsMetrics({
+    existing,
+    uid: params.uid,
+    incoming: {
+      consentGranted: params.consentGranted,
+      cashflowStabilityScore: params.cashflowStabilityScore,
+      declaredIncomeBand: params.declaredIncomeBand,
+      monthlyObligationsKes: params.monthlyObligationsKes,
+      externalDebtEstimatedKes: params.externalDebtEstimatedKes,
+      averageNetMonthlyDisposableKes: params.averageNetMonthlyDisposableKes,
+      notes: params.notes,
+      smsMonthsWithData: params.smsMonthsWithData,
+      smsTransactionCount6m: params.smsTransactionCount6m,
+      processedTxHashes: params.processedTxHashes,
+      mpesaMonthlyInflowKes: params.mpesaMonthlyInflowKes,
+      fulizaUsageCount6m: params.fulizaUsageCount6m,
+      fulizaRepaidOnTimeRatio: params.fulizaRepaidOnTimeRatio,
+      hustlerFundRepaymentScore: params.hustlerFundRepaymentScore,
+      bankCashflowConsistencyScore: params.bankCashflowConsistencyScore,
+      sourceApp: params.sourceApp,
+    },
+  });
+  if (!sanitized.ok) {
+    throw new Error(sanitized.error);
+  }
+
+  const basePayload = sanitized.payload;
   const payload = {
-    userId: params.uid,
-    consentGranted: Boolean(params.consentGranted),
-    cashflowStabilityScore: Math.max(0, Math.min(100, Math.round(params.cashflowStabilityScore))),
-    ...(params.declaredIncomeBand !== undefined
-      ? { declaredIncomeBand: clamp(params.declaredIncomeBand, 80) }
-      : {}),
-    ...(params.monthlyObligationsKes !== undefined
-      ? { monthlyObligationsKes: Math.max(0, Math.round(params.monthlyObligationsKes)) }
-      : {}),
-    ...(params.notes !== undefined ? { notes: clamp(params.notes, 400) } : {}),
-    smsCollectionStartDate: existing?.smsCollectionStartDate || SMS_COLLECTION_START_ISO,
-    analysisWindowMonths: 6,
-    ...(params.mpesaMonthlyInflowKes !== undefined
-      ? { mpesaMonthlyInflowKes: Math.max(0, Math.round(params.mpesaMonthlyInflowKes)) }
-      : {}),
-    ...(params.fulizaUsageCount6m !== undefined
-      ? { fulizaUsageCount6m: Math.max(0, Math.round(params.fulizaUsageCount6m)) }
-      : {}),
-    ...(params.fulizaRepaidOnTimeRatio !== undefined
-      ? { fulizaRepaidOnTimeRatio: Math.max(0, Math.min(100, Math.round(params.fulizaRepaidOnTimeRatio))) }
-      : {}),
-    ...(params.hustlerFundRepaymentScore !== undefined
-      ? { hustlerFundRepaymentScore: Math.max(0, Math.min(100, Math.round(params.hustlerFundRepaymentScore))) }
-      : {}),
-    ...(params.bankCashflowConsistencyScore !== undefined
-      ? { bankCashflowConsistencyScore: Math.max(0, Math.min(100, Math.round(params.bankCashflowConsistencyScore))) }
-      : {}),
+    ...basePayload,
+    consentMethod:
+      params.consentMethod ||
+      (params.consentGranted ? (params.sourceApp === 'ally_member' ? 'ally_member' : 'website') : 'revoked'),
     ...(params.savaCombinedLoanRating !== undefined
       ? { savaCombinedLoanRating: Math.max(0, Math.min(100, Math.round(params.savaCombinedLoanRating))) }
       : {}),
+    ...(params.creditScoreOutOf100 !== undefined
+      ? { creditScoreOutOf100: Math.max(0, Math.min(100, Math.round(params.creditScoreOutOf100))) }
+      : {}),
+    ...(params.creditScoreCategory !== undefined
+      ? { creditScoreCategory: params.creditScoreCategory }
+      : {}),
     ...(params.recommendedLoanLimitKes !== undefined
       ? { recommendedLoanLimitKes: Math.max(0, Math.round(params.recommendedLoanLimitKes)) }
+      : {}),
+    ...(params.preferredExplanationLanguage !== undefined
+      ? { preferredExplanationLanguage: params.preferredExplanationLanguage }
       : {}),
     anniversaryUnlockDate: GROUP_ONE_YEAR_ANNIVERSARY_ISO,
     ...(params.savaReasoningSummary !== undefined
       ? { savaReasoningSummary: clamp(params.savaReasoningSummary, 1500) }
       : {}),
-    lastSmsSyncAtIso: new Date().toISOString(),
-    sourceApp: params.sourceApp || existing?.sourceApp || 'website',
+    smsCollectionStartDate: existing?.smsCollectionStartDate || SMS_COLLECTION_START_ISO,
     updatedAt: serverTimestamp(),
   };
 
@@ -5830,9 +6061,9 @@ export async function seedApproved2027FortnightlyMeetings(params: {
   directory: DirectoryMember[];
   meetLink?: string;
   actor: UserAccount;
-}): Promise<{ createdCount: number; skippedCount: number }> {
+}): Promise<{ createdCount: number; updatedCount: number; skippedCount: number }> {
   const cleanMeetLink = parseAndNormalizeGoogleMeetInput(params.meetLink);
-  const existingByDate = new Set(params.existingMeetings.map((m) => m.date));
+  const existingByDate = new Map(params.existingMeetings.map((m) => [m.date, m]));
   const chairName =
     params.directory.find((d) => d.status === 'approved' && d.role === 'chairperson')
       ?.displayName || 'Chairperson';
@@ -5842,20 +6073,46 @@ export async function seedApproved2027FortnightlyMeetings(params: {
 
   const batch = writeBatch(db);
   let createdCount = 0;
+  let updatedCount = 0;
   let skippedCount = 0;
 
   for (const slot of APPROVED_2027_MEETINGS) {
-    if (existingByDate.has(slot.date)) {
-      skippedCount += 1;
+    const existing = existingByDate.get(slot.date);
+    if (existing) {
+      const normalizedAgenda = clamp(slot.defaultAgenda, SCHEMA_LIMITS.AGENDA_MAX);
+      const needsSync =
+        Boolean(existing.id) &&
+        existing.status === 'scheduled' &&
+        (existing.agenda !== normalizedAgenda ||
+          existing.time !== '9:10 PM EAT' ||
+          existing.meetingNumber !== clamp(slot.meetingNumber, 24) ||
+          existing.title !== clamp(slot.title, SCHEMA_LIMITS.TITLE_MAX));
+      if (needsSync && existing.id) {
+        batch.update(doc(db, 'meetings', existing.id), {
+          meetingNumber: clamp(slot.meetingNumber, 24),
+          title: clamp(slot.title, SCHEMA_LIMITS.TITLE_MAX),
+          time: '9:10 PM EAT',
+          agenda: normalizedAgenda,
+          ...(cleanMeetLink && !parseAndNormalizeGoogleMeetInput(existing.meetLink)
+            ? { meetLink: clamp(cleanMeetLink, 200) }
+            : {}),
+          updatedAt: serverTimestamp(),
+        });
+        updatedCount += 1;
+      } else {
+        skippedCount += 1;
+      }
       continue;
     }
-    const ref = doc(db, 'meetings', `monday_2027_${slot.date}`);
+    const ref = doc(db, 'meetings', `monday_${slot.date.slice(0, 4)}_${slot.date}`);
     batch.set(ref, {
       meetingNumber: clamp(slot.meetingNumber, 24),
       title: clamp(slot.title, SCHEMA_LIMITS.TITLE_MAX),
       date: slot.date,
-      time: '9:00 PM EAT',
-      venue: cleanMeetLink ? 'Success Allies Connect / Google Meet' : 'Success Allies Connect (Online)',
+      time: '9:10 PM EAT',
+      venue: cleanMeetLink
+        ? 'Success Allies Connect / Google Meet'
+        : 'Success Allies Connect (Online)',
       status: 'scheduled' as const,
       chairpersonName: clamp(chairName, 80),
       secretaryName: clamp(secName, 80),
@@ -5872,13 +6129,13 @@ export async function seedApproved2027FortnightlyMeetings(params: {
     createdCount += 1;
   }
 
-  if (createdCount > 0) {
+  if (createdCount > 0 || updatedCount > 0) {
     batch.set(makeAuditRef(), {
       action: 'MEETINGS_2027_CALENDAR_SYNCED',
       entityType: 'meeting',
-      entityId: 'calendar_2027',
+      entityId: 'calendar_2027_2028',
       summary: clamp(
-        `Seeded ${createdCount} approved 2027 fortnightly meeting(s) (skipped ${skippedCount} already scheduled).`,
+        `Synced 2027–2028 fortnightly calendar (33 sittings): created ${createdCount}, updated ${updatedCount} agenda(s), preserved ${skippedCount}.`,
         SCHEMA_LIMITS.AUDIT_SUMMARY_MAX
       ),
       actorUid: params.actor.uid,
@@ -5893,7 +6150,273 @@ export async function seedApproved2027FortnightlyMeetings(params: {
     }
   }
 
-  return { createdCount, skippedCount };
+  return { createdCount, updatedCount, skippedCount };
+}
+
+/**
+ * Automates the 8:10 AM EAT and 9:00 PM EAT scheduled fortnightly Monday meeting dispatch:
+ * 1) Ensures the unique meeting link (Connect Room or Google Meet) and day's 2027 agenda exist,
+ * 2) Publishes the dashboard notice to all approved members (`announcements`),
+ * 3) Sends per-member push/in-app notifications for AllyMember app sync,
+ * 4) Automatically queues Allies Dispatch SMS to all approved members cleanly without duplicating already-logged keys.
+ */
+export async function ensureAndBroadcastFortnightlyMeetingNotice(params: {
+  wave: '08:10_EAT' | '21:00_EAT';
+  mondayIso: string;
+  approvedMembers: DirectoryMember[];
+  meetings: MeetingRecord[];
+  connectMeetings?: ConnectMeetingRecord[];
+  existingDispatchLogs?: SmsDispatchLogRecord[];
+  groupConfig: GroupConfig;
+  actor: UserAccount;
+  portalUrl?: string;
+  ensureConnectMeeting?: (input: {
+    title: string;
+    description: string;
+    agenda: string;
+    scheduledDate: string;
+    startTime: string;
+  }) => Promise<{ meeting: ConnectMeetingRecord; joinUrl: string } | null>;
+}): Promise<{
+  skippedOffWeek: boolean;
+  link: string;
+  agenda: string;
+  noticePublished: boolean;
+  notificationCount: number;
+  smsQueuedCount: number;
+}> {
+  if (!isScheduledMeetingMonday(params.mondayIso, params.meetings)) {
+    return {
+      skippedOffWeek: true,
+      link: '',
+      agenda: '',
+      noticePublished: false,
+      notificationCount: 0,
+      smsQueuedCount: 0,
+    };
+  }
+
+  const portal = (params.portalUrl || 'https://success-allies-2026-za.web.app').replace(/\/+$/, '');
+  const approvedSlot = getApproved2027MeetingByDate(params.mondayIso);
+  const activeGovMeeting =
+    params.meetings.find((m) => m.date === params.mondayIso && m.status === 'scheduled') ||
+    params.meetings.find((m) => m.date === params.mondayIso) ||
+    null;
+
+  const meetingTitle = clamp(
+    activeGovMeeting?.title || approvedSlot?.title || 'Success Allies Fortnightly Meeting',
+    140
+  );
+  const resolvedAgenda = clamp(
+    activeGovMeeting?.agenda ||
+      approvedSlot?.defaultAgenda ||
+      '1. Roll Call & Quorum (9:10 PM EAT)\n2. Weekly Savings & Financial Position\n3. Scheduled Group Business\n4. AOB & Closing',
+    SCHEMA_LIMITS.AGENDA_MAX
+  );
+
+  // Resolve or auto-generate unique live Connect meeting link
+  let connectMeeting = (params.connectMeetings || []).find(
+    (cm) =>
+      cm.scheduledDate === params.mondayIso &&
+      cm.status !== 'ended' &&
+      cm.status !== 'cancelled'
+  );
+  let connectJoinUrl = connectMeeting?.joinUrl || '';
+
+  const canAutoCreateConnect =
+    ['chairperson', 'secretary', 'admin'].includes(params.actor.role) &&
+    Boolean(params.ensureConnectMeeting);
+
+  if (!connectJoinUrl && canAutoCreateConnect && params.ensureConnectMeeting) {
+    try {
+      const created = await params.ensureConnectMeeting({
+        title: meetingTitle,
+        description: `Automated ${params.wave.replace('_', ' ')} fortnightly schedule (${params.mondayIso} at 9:10 PM EAT).`,
+        agenda: resolvedAgenda,
+        scheduledDate: params.mondayIso,
+        startTime: '21:10',
+      });
+      if (created?.joinUrl) {
+        connectMeeting = created.meeting;
+        connectJoinUrl = created.joinUrl;
+      }
+    } catch {
+      // Non-fatal: fall back cleanly to Google Meet / portal Connect link
+    }
+  }
+
+  const standingMeetLink =
+    parseAndNormalizeGoogleMeetInput(activeGovMeeting?.meetLink) ||
+    parseAndNormalizeGoogleMeetInput(params.groupConfig.mondayMeetLink);
+  const primaryLink = clamp(
+    connectJoinUrl || standingMeetLink || `${portal}/?connect=1`,
+    220
+  );
+
+  const targets = params.approvedMembers.filter((m) => m.status === 'approved' && m.uid);
+  const waveSlug = params.wave === '08:10_EAT' ? '0810' : '2100';
+  const dateSlug = params.mondayIso.replace(/[^a-zA-Z0-9_-]/g, '_');
+  const isOfficerActor = [
+    'chairperson',
+    'secretary',
+    'treasurer',
+    'assistant_treasurer',
+    'admin',
+  ].includes(params.actor.role);
+
+  const waveHeader =
+    params.wave === '08:10_EAT'
+      ? `8:10 AM EAT Meeting Notice, Agenda & Link — Tonight 9:10 PM EAT (${params.mondayIso})`
+      : `9:00 PM EAT Final Agenda & Link Drop — Meeting Starts 9:10 PM EAT (${params.mondayIso})`;
+
+  let noticePublished = false;
+  if (isOfficerActor) {
+    const noticeId = `monday_notice_${waveSlug}_${dateSlug}`;
+    const noticeRef = doc(db, 'announcements', noticeId);
+    try {
+      const existing = await getDoc(noticeRef);
+      if (!existing.exists()) {
+        const nowMs = Date.now();
+        const publishedAtIso = getNairobiIsoTimestamp(nowMs);
+        const publishedAtEatLabel = formatNairobiDateTimeLabel(nowMs);
+        const recipientUids = computeNoticeRecipientUids(
+          'all_approved',
+          targets,
+          params.actor.uid
+        );
+        const fallbackLine =
+          standingMeetLink && standingMeetLink !== primaryLink
+            ? `\nGoogle Meet Backup: ${standingMeetLink}`
+            : '';
+        const noticeBody = clamp(
+          `Official Success Allies Fortnightly Meeting Notice (${params.mondayIso}).\n` +
+            `Meeting Start Time: 9:10 PM EAT\n` +
+            `Topic: ${meetingTitle}\n` +
+            `Unique Meeting Link: ${primaryLink}${fallbackLine}\n\n` +
+            `Scheduled Agenda (Prepare Ahead):\n${resolvedAgenda}\n\n` +
+            `Note: Weekly KSh 200 contributions remain weekly every Monday.\n` +
+            `[ALLYMEMBER_MEETING_NOTICE | WAVE=${params.wave} | START=21:10_EAT | LINK=${primaryLink} | CADENCE=FORTNIGHTLY_14D]`,
+          SCHEMA_LIMITS.BODY_MAX
+        );
+        const batch = writeBatch(db);
+        batch.set(noticeRef, {
+          title: clamp(waveHeader, SCHEMA_LIMITS.TITLE_MAX),
+          body: noticeBody,
+          category: 'meeting',
+          pinned: true,
+          authorUid: params.actor.uid,
+          authorName: ensureSafeActorName(params.actor.displayName),
+          authorRole: params.actor.role,
+          intendedAudience: 'all_approved',
+          recipientUids,
+          publishedAtIso,
+          publishedAtEatLabel,
+          status: 'active',
+          archivedAtIso: '',
+          archivedByUid: '',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        batch.set(makeAuditRef(), {
+          action: 'ANNOUNCEMENT_PUBLISHED',
+          entityType: 'announcement',
+          entityId: noticeId,
+          summary: clamp(
+            `Published automated ${params.wave.replace('_', ' ')} meeting agenda & link notice for ${params.mondayIso} (${recipientUids.length} member(s)).`,
+            SCHEMA_LIMITS.AUDIT_SUMMARY_MAX
+          ),
+          actorUid: params.actor.uid,
+          actorName: ensureSafeActorName(params.actor.displayName),
+          actorRole: params.actor.role,
+          createdAt: serverTimestamp(),
+        });
+        await batch.commit();
+        noticePublished = true;
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  // 2. Per-member AllyMember notification dispatch
+  const agendaCompact = resolvedAgenda.replace(/\s+/g, ' ').slice(0, 220);
+  const notifMessage = clamp(
+    `${meetingTitle} (${params.mondayIso}) starts at 9:10 PM EAT. Link: ${primaryLink} · Agenda: ${agendaCompact} [ALLYMEMBER_MEETING_NOTICE | WAVE=${params.wave} | START=21:10_EAT | SOUND_ALERT=21:10_EAT | LINK=${primaryLink} | CADENCE=FORTNIGHTLY_14D]`,
+    600
+  );
+
+  const notifTargets = isOfficerActor
+    ? targets
+    : targets.filter((m) => m.uid === params.actor.uid);
+
+  const notifResults = await Promise.allSettled(
+    notifTargets.map((m) =>
+      createInAppNotification({
+        targetUid: m.uid,
+        targetRole: m.role,
+        senderUid: params.actor.uid,
+        senderName: ensureSafeActorName(params.actor.displayName),
+        category: 'system',
+        title: clamp(waveHeader, 140),
+        message: notifMessage,
+        relatedEntityType: 'meeting',
+        relatedEntityId: clamp(
+          connectMeeting?.meetingId || activeGovMeeting?.id || params.mondayIso,
+          128
+        ),
+        dedupeKey: `monday_meet_${waveSlug}_${params.mondayIso}_${m.uid}`,
+      })
+    )
+  );
+
+  // 3. Automatically queue Allies Dispatch SMS to all approved members (officers only, skip already-queued/sent keys)
+  let smsQueuedCount = 0;
+  if (isOfficerActor && targets.length > 0) {
+    const existingKeys = new Set(
+      (params.existingDispatchLogs || []).map((l) => l.eventKey)
+    );
+    const shortAgendaTopic = meetingTitle.slice(0, 80);
+    const itemsToQueue = targets
+      .map((m) => {
+        const firstName = (m.displayName || 'Member').trim().split(/\s+/)[0] || 'Member';
+        const eventKey = `sms_${waveSlug}_${dateSlug}_${m.uid}`
+          .replace(/[^a-zA-Z0-9_-]/g, '_')
+          .slice(0, 128);
+        const smsText =
+          params.wave === '08:10_EAT'
+            ? `Success Allies (${params.mondayIso}): Hi ${firstName}, our fortnightly meeting holds tonight at 9:10 PM EAT. Topic: ${shortAgendaTopic}. View agenda & join link on AllyMember or ${primaryLink}`
+            : `Success Allies 9:00 PM EAT Alert: Hi ${firstName}, meeting "${shortAgendaTopic}" starts in 10 mins (9:10 PM EAT). Join now: ${primaryLink}`;
+        return {
+          eventKey,
+          memberUid: m.uid,
+          memberName: m.displayName,
+          memberCode: m.memberCode || 'MEMBER',
+          category: 'meeting_reminder_910pm' as SmsDispatchCategory,
+          message: smsText,
+          scheduledForIso: params.mondayIso,
+          relatedEntityType: 'meeting',
+          relatedEntityId: connectMeeting?.meetingId || activeGovMeeting?.id || params.mondayIso,
+        };
+      })
+      .filter((item) => !existingKeys.has(item.eventKey));
+
+    if (itemsToQueue.length > 0) {
+      smsQueuedCount = await queueSavaSmsBatch({
+        items: itemsToQueue,
+        source: 'allies_dispatch',
+        actor: params.actor,
+      });
+    }
+  }
+
+  return {
+    skippedOffWeek: false,
+    link: primaryLink,
+    agenda: resolvedAgenda,
+    noticePublished,
+    notificationCount: notifResults.filter((r) => r.status === 'fulfilled').length,
+    smsQueuedCount,
+  };
 }
 
 export type { AttendanceCheckInRecord, AuditLogRecord };

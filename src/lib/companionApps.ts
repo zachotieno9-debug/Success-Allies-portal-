@@ -1,4 +1,5 @@
 import type { UserRole } from '../types/portal';
+import { markExternalAppLaunchWindow } from './portalService';
 
 export type CompanionAppId = 'ally_member' | 'allies_treasurer';
 
@@ -44,9 +45,9 @@ function readEnvString(value: unknown): string {
 }
 
 const OFFICIAL_ALLY_MEMBER_APK_URL =
-  'https://github.com/zachotieno9-debug/Success-allies-apps/releases/download/v1.2.1/AllyMember.apk';
+  'https://github.com/zachotieno9-debug/Success-allies-apps/releases/download/v1.3.1/AllyMember.apk';
 const OFFICIAL_ALLIES_TREASURER_APK_URL =
-  'https://github.com/zachotieno9-debug/Success-allies-apps/releases/download/v1.0.1/AlliesTreasurer.apk';
+  'https://github.com/zachotieno9-debug/Success-allies-apps/releases/download/v1.1.2/AlliesTreasurer.apk';
 
 const configuredAllyMemberApkUrl =
   typeof import.meta !== 'undefined' ? readEnvString(import.meta.env?.VITE_ALLY_MEMBER_APK_URL) : '';
@@ -324,20 +325,26 @@ export function buildAllyMemberPresentUri(params: AllyMemberPresentParams): stri
     name: params.memberName.slice(0, 80),
     role: params.role,
     mode: params.mode,
+    overlay: 'translucent',
+    backgroundMode: 'true',
+    keepWebsiteOpen: 'true',
+    autoStartShare: 'true',
+    floatingMic: 'true',
     portal: 'https://success-allies-2026-za.web.app',
   });
   return `allymember://present?${query.toString()}`;
 }
 
 /**
- * Attempts to launch the AllyMember Android companion app for screen sharing or
- * presenting. Resolves true if the OS switched away from the browser to handle
- * the deep link within 1.6s, or false if the installed app does not yet support it.
+ * Attempts to launch the AllyMember Android companion app in translucent
+ * overlay/background mode without closing or replacing the current browser tab.
+ * Resolves true if the OS handled the deep link within 1.6s.
  */
 export function openAllyMemberPresentationBridge(
   params: AllyMemberPresentParams
 ): Promise<{ launched: boolean; uri: string }> {
   const uri = buildAllyMemberPresentUri(params);
+  markExternalAppLaunchWindow(300_000);
   return new Promise((resolve) => {
     if (typeof window === 'undefined' || typeof document === 'undefined') {
       resolve({ launched: false, uri });
@@ -366,14 +373,15 @@ export function openAllyMemberPresentationBridge(
     const timer = window.setTimeout(() => finish(false), 1600);
 
     try {
-      const link = document.createElement('a');
-      link.href = uri;
-      link.style.display = 'none';
-      document.body.appendChild(link);
-      link.click();
+      // Use a hidden iframe rather than navigating the top window so the active
+      // Success Allies meeting tab remains open and uninterrupted.
+      const iframe = document.createElement('iframe');
+      iframe.style.display = 'none';
+      iframe.src = uri;
+      document.body.appendChild(iframe);
       window.setTimeout(() => {
         try {
-          link.remove();
+          iframe.remove();
         } catch {
           // Ignore cleanup error
         }

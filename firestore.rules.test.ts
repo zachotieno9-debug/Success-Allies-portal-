@@ -384,5 +384,50 @@ export const DIRTY_DOZEN_TESTS: SecurityTestCase[] = [
     path: 'paymentRequests/memberReq1',
     expected: 'ALLOW',
     rationale: 'Member/AllyMember may update ussdStatus only while status and verified fields stay immutable.'
+  },
+  {
+    id: 'ASSESS-02',
+    title: 'Treasurer or Member spoofing raw SMS text fields into another member private loanAssessment',
+    actorRole: 'treasurer',
+    operation: 'update',
+    path: 'users/memberUid/private/loanAssessment',
+    expected: 'PERMISSION_DENIED',
+    rationale: 'isValidLoanAssessment enforces strict key allowlist (zero rawSms/otp/pin/password) and match /private/loanAssessment restricts access strictly to request.auth.uid == userId.'
+  },
+  {
+    id: 'LOAN-SMS-01',
+    title: 'Approved member queuing own loan_qualification_status SMS without exposing phone number',
+    actorRole: 'member',
+    operation: 'create',
+    path: 'smsDispatchLogs/loan_qual_memberUid_test1',
+    expected: 'ALLOW',
+    rationale: 'Approved member may queue loan_qualification_status with source=member_web, status=queued, recipientPhone=PROTECTED, and relatedEntityId==request.auth.uid.'
+  },
+  {
+    id: 'CFG-01',
+    title: 'Treasurer or Member altering official loanActivationDateIso in groupConfig/settings',
+    actorRole: 'treasurer',
+    operation: 'update',
+    path: 'groupConfig/settings',
+    expected: 'PERMISSION_DENIED',
+    rationale: 'Only verified Chairperson or Admin may modify groupConfig/settings including loanActivationDateIso.'
+  },
+  {
+    id: 'PAYREQ-04',
+    title: 'Member/AllyMember updating preparation status (preparing_ussd / waiting_mpesa_confirmation) with preparationNote',
+    actorRole: 'member',
+    operation: 'update',
+    path: 'paymentRequests/memberReq1',
+    expected: 'ALLOW',
+    rationale: 'Authenticated owner or AllyMember companion may update ussdStatus through live preparation stages and preparationNote while status, amountKes, treasurerPhone, and verified* stay immutable.'
+  },
+  {
+    id: 'PAYREQ-05',
+    title: 'Member/AllyMember altering amountKes, treasurerPhone, or status=verified during payment preparation update',
+    actorRole: 'member',
+    operation: 'update',
+    path: 'paymentRequests/memberReq1',
+    expected: 'PERMISSION_DENIED',
+    rationale: 'Member update branch strictly freezes amountKes, treasurerPhone, category, and verified* fields; payment_confirmed in ussdStatus never grants verified ledger status.'
   }
 ];

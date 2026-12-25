@@ -46,6 +46,7 @@ import {
   computeGroupFinancialReport,
   computeLoanLivePosition,
   OFFICIAL_GROUP_START_DATE_ISO,
+  OFFICIAL_LOAN_ACTIVATION_DATE_ISO,
   formatKes,
   getTodayNairobiIso,
   simulateReducingBalanceSchedule,
@@ -82,6 +83,7 @@ import {
 } from '../lib/pdfExport';
 import { archiveMinuteKbIfExists, syncApprovedMinuteToKb } from '../lib/kbService';
 import { MondayAttendanceMarker } from './MondayAttendanceMarker';
+import { MoneyFlowCommandCenter } from './MoneyFlowCommandCenter';
 
 interface ChairpersonWorkspaceProps {
   currentUser: UserAccount;
@@ -242,6 +244,12 @@ export function ChairpersonWorkspace({
   );
   const [mondayMeetLinkInput, setMondayMeetLinkInput] = useState(
     groupConfig.mondayMeetLink || ''
+  );
+  const [loanActivationDate, setLoanActivationDate] = useState(
+    groupConfig.loanActivationDateIso || OFFICIAL_LOAN_ACTIVATION_DATE_ISO
+  );
+  const [loanActivationChangeReason, setLoanActivationChangeReason] = useState(
+    groupConfig.loanActivationChangeReason || ''
   );
   const [policyBusy, setPolicyBusy] = useState(false);
 
@@ -584,6 +592,8 @@ export function ChairpersonWorkspace({
             Number(provisionalMultiplier) > 0 ? Number(provisionalMultiplier) : 1,
           formallyApprovedLoanCeilingKes: Math.max(0, Number(formalCeilingKes) || 0),
           loanCalculationMethod: '3% per month simple reducing balance',
+          loanActivationDateIso: loanActivationDate || OFFICIAL_LOAN_ACTIVATION_DATE_ISO,
+          loanActivationChangeReason: loanActivationChangeReason.trim(),
           mondayMeetLink:
             parseAndNormalizeGoogleMeetInput(mondayMeetLinkInput) || mondayMeetLinkInput.trim(),
         },
@@ -2802,6 +2812,33 @@ export function ChairpersonWorkspace({
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 border-t border-[#DCE5DC] dark:border-[#2A3D30] pt-3">
               <div>
                 <label className="block text-xs font-semibold mb-1 text-[#14231B] dark:text-[#EAF2EC]">
+                  Official Loan Programme Activation Date (Default: {OFFICIAL_LOAN_ACTIVATION_DATE_ISO})
+                </label>
+                <input
+                  type="date"
+                  value={loanActivationDate}
+                  onChange={(e) => setLoanActivationDate(e.target.value)}
+                  className="w-full px-3 py-2 min-h-[40px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#121F17] text-[#14231B] dark:text-[#EAF2EC] text-xs font-mono-num"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold mb-1 text-[#14231B] dark:text-[#EAF2EC]">
+                  Reason if Changing Activation Date (Logged in Immutable Audit)
+                </label>
+                <input
+                  type="text"
+                  maxLength={300}
+                  value={loanActivationChangeReason}
+                  onChange={(e) => setLoanActivationChangeReason(e.target.value)}
+                  placeholder="Required if overriding 26 October 2027..."
+                  className="w-full px-3 py-2 min-h-[40px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#121F17] text-[#14231B] dark:text-[#EAF2EC] text-xs"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 border-t border-[#DCE5DC] dark:border-[#2A3D30] pt-3">
+              <div>
+                <label className="block text-xs font-semibold mb-1 text-[#14231B] dark:text-[#EAF2EC]">
                   Provisional Savings Multiplier (Proposed Pending Approval)
                 </label>
                 <input
@@ -2884,7 +2921,7 @@ export function ChairpersonWorkspace({
                     <a
                       href={getGoogleCalendarWeeklyMeetUrl({
                         mondayIso: clockState.mondayIso,
-                        meetingTitle: 'Success Allies Weekly Cooperative Meeting',
+                        meetingTitle: 'Success Allies Fortnightly Cooperative Meeting',
                         portalUrl:
                           typeof window !== 'undefined'
                             ? window.location.origin
@@ -2894,7 +2931,7 @@ export function ChairpersonWorkspace({
                       rel="noopener noreferrer"
                       className="text-[11px] font-semibold text-[#0E6B38] dark:text-[#6EE7A0] hover:underline"
                     >
-                      Recurring Weekly (Calendar + Meet) →
+                      Recurring Fortnightly (14d Calendar) →
                     </a>
                     <a
                       href={GOOGLE_MEET_NEW_URL}
@@ -2923,7 +2960,7 @@ export function ChairpersonWorkspace({
                   className="w-full px-3 py-2 min-h-[40px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#121F17] text-[#14231B] dark:text-[#EAF2EC] text-xs font-mono-num"
                 />
                 <p className="text-[11px] text-[#4B5E52] dark:text-[#9DB0A2] mt-1">
-                  Auto-schedules weekly Monday meetings and broadcasts the Official Notice + AllyMember alert at 9:00 PM EAT for the 9:10 PM EAT notification bell.
+                  Auto-schedules fortnightly Monday meetings (every 14 days from 4 January 2027) and broadcasts the 8:10 AM EAT agenda/link and 9:00 PM EAT reminder for the 9:10 PM EAT notification bell.
                 </p>
               </div>
             </div>
@@ -3134,6 +3171,23 @@ export function ChairpersonWorkspace({
                 </div>
               </div>
             </div>
+
+            <MoneyFlowCommandCenter
+              mode="chairperson"
+              members={approvedMembersList.map((m) => ({
+                uid: m.uid,
+                displayName: m.displayName,
+                memberCode: m.memberCode,
+              }))}
+              contributions={contributions}
+              transactions={transactions}
+              repayments={repayments}
+              paymentRequests={paymentRequests}
+              treasurerSubmissions={treasurerSubmissions}
+              groupConfig={groupConfig}
+              manualMshwariHoldingsKes={financialOversight.manualMshwariHoldingsKes}
+              currentWeekMondayIso={clockState.mondayIso}
+            />
 
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 text-xs">
               <div className="border border-[#DCE5DC] dark:border-[#2A3D30] rounded-lg p-4 space-y-2">

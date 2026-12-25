@@ -16,6 +16,7 @@ export interface NairobiClockState {
   timeFormatted: string;
   phase: MondayAttendancePhase;
   isMonday: boolean;
+  isEightTenAmWindow: boolean;
   isReminderActive: boolean;
   isNinePmMeetWindow: boolean;
   isFiveMinutesToNineTenWindow: boolean;
@@ -28,15 +29,17 @@ export interface NairobiClockState {
 
 // Africa/Nairobi is fixed at UTC+3 year-round (no DST)
 const EAT_OFFSET_MS = 3 * 60 * 60 * 1000;
+export const EIGHT_TEN_AM_SECONDS = 8 * 3600 + 10 * 60; // 8:10:00 AM EAT (Agenda + Meeting Link + SMS Notice)
 export const REMINDER_OPEN_SECONDS = 19 * 3600; // 7:00:00 PM EAT
-export const NINE_PM_MEET_SECONDS = 21 * 3600; // 9:00:00 PM EAT (Google Meet notice & join link window)
+export const NINE_PM_MEET_SECONDS = 21 * 3600; // 9:00:00 PM EAT (Second wave Agenda + Link + AllyMember/SMS notice)
 export const FIVE_MIN_TO_START_SECONDS = 21 * 3600 + 5 * 60; // 9:05:00 PM EAT (5-minute final check-in reminder)
 export const PRESENT_DEADLINE_SECONDS = 21 * 3600 + 10 * 60; // 9:10:00 PM EAT (Meeting start & AllyMember sound alert)
 export const CUTOFF_DEADLINE_SECONDS = 21 * 3600 + 15 * 60; // 9:15:00 PM EAT
 export const GOOGLE_MEET_NEW_URL = 'https://meet.google.com/new';
 
-// Official launch Monday: prevents any automated cutoff penalties before the group starts officially
+// Official launch Monday & fortnightly meeting anchor (every 14 days starting 2027-01-04)
 export const AUTO_CUTOFF_ACTIVE_FROM_MONDAY = '2027-01-04';
+const FORTNIGHTLY_ANCHOR_UTC = Date.UTC(2027, 0, 4);
 
 function pad2(n: number): string {
   return String(n).padStart(2, '0');
@@ -79,16 +82,20 @@ export function getNairobiClockState(nowMs: number = Date.now()): NairobiClockSt
   let phase: MondayAttendancePhase = 'non_meeting_day';
   let secondsUntilStart = 0;
   let secondsUntilCutoff = 0;
-  let countdownLabel = 'Next attendance check-in opens Monday at 7:00 PM EAT (Meeting 9:10 PM EAT).';
+  let countdownLabel =
+    'Fortnightly meetings run every 14 days on Monday at 9:10 PM EAT (from 4 Jan 2027); weekly contributions stay weekly.';
 
   if (isMonday) {
     if (secondsOfDay < REMINDER_OPEN_SECONDS) {
       phase = 'before_reminder';
       secondsUntilStart = PRESENT_DEADLINE_SECONDS - secondsOfDay;
       secondsUntilCutoff = CUTOFF_DEADLINE_SECONDS - secondsOfDay;
-      countdownLabel = `Reminder opens at 7:00 PM EAT (in ${formatDurationShort(
-        REMINDER_OPEN_SECONDS - secondsOfDay
-      )}). Register Present before 9:10 PM EAT.`;
+      countdownLabel =
+        secondsOfDay < EIGHT_TEN_AM_SECONDS
+          ? `Agenda & link publish at 8:10 AM EAT; check-in opens 7:00 PM EAT.`
+          : `Agenda & link published (8:10 AM EAT). Check-in opens at 7:00 PM EAT (in ${formatDurationShort(
+              REMINDER_OPEN_SECONDS - secondsOfDay
+            )}).`;
     } else if (secondsOfDay <= PRESENT_DEADLINE_SECONDS) {
       phase = 'open_on_time';
       secondsUntilStart = PRESENT_DEADLINE_SECONDS - secondsOfDay;
@@ -120,6 +127,7 @@ export function getNairobiClockState(nowMs: number = Date.now()): NairobiClockSt
     timeFormatted,
     phase,
     isMonday,
+    isEightTenAmWindow: isMonday && secondsOfDay >= EIGHT_TEN_AM_SECONDS,
     isReminderActive: isMonday && secondsOfDay >= REMINDER_OPEN_SECONDS,
     isNinePmMeetWindow: isMonday && secondsOfDay >= NINE_PM_MEET_SECONDS,
     isFiveMinutesToNineTenWindow:
@@ -161,12 +169,29 @@ export function getNormalizedChairDecision(rec: {
   return 'pending';
 }
 
+function getNextFortnightlyMeetingMondayUtc(nowMs: number = Date.now()): Date {
+  const eatDate = new Date(nowMs + EAT_OFFSET_MS);
+  const year = eatDate.getUTCFullYear();
+  const month = eatDate.getUTCMonth();
+  const day = eatDate.getUTCDate();
+  const jsDay = eatDate.getUTCDay();
+  const daysToNextOrTodayMonday = jsDay === 1 ? 0 : jsDay === 0 ? 1 : 8 - jsDay;
+  const candidateUtc = Date.UTC(year, month, day + daysToNextOrTodayMonday);
+
+  if (candidateUtc <= FORTNIGHTLY_ANCHOR_UTC) {
+    return new Date(FORTNIGHTLY_ANCHOR_UTC);
+  }
+  const daysSinceAnchor = Math.round((candidateUtc - FORTNIGHTLY_ANCHOR_UTC) / 86400000);
+  const mod = ((daysSinceAnchor % 14) + 14) % 14;
+  if (mod === 0) {
+    return new Date(candidateUtc);
+  }
+  return new Date(candidateUtc + (14 - mod) * 86400000);
+}
+
 export function buildMondayReminderIcs(portalUrl: string): string {
-  // Next Monday (or today if Monday) at 9:10 PM EAT = 18:10:00Z
-  const now = new Date(Date.now() + EAT_OFFSET_MS);
-  const jsDay = now.getUTCDay();
-  const daysToMon = jsDay === 1 ? 0 : jsDay === 0 ? 1 : 8 - jsDay;
-  const target = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + daysToMon));
+  // Fortnightly meeting (every 14 days starting 2027-01-04) at 9:10 PM EAT = 18:10:00Z
+  const target = getNextFortnightlyMeetingMondayUtc(Date.now());
   const ymd = `${target.getUTCFullYear()}${pad2(target.getUTCMonth() + 1)}${pad2(
     target.getUTCDate()
   )}`;
@@ -174,29 +199,35 @@ export function buildMondayReminderIcs(portalUrl: string): string {
   const lines = [
     'BEGIN:VCALENDAR',
     'VERSION:2.0',
-    'PRODID:-//Success Allies//Monday Meeting Reminder//EN',
+    'PRODID:-//Success Allies//Fortnightly Meeting Reminder//EN',
     'CALSCALE:GREGORIAN',
     'METHOD:PUBLISH',
     'BEGIN:VEVENT',
-    `UID:success-allies-monday-meeting@success-allies-2026-za.web.app`,
-    `DTSTAMP:${ymd}T160000Z`,
-    // 9:10 PM EAT = 18:10 UTC; 9:15 PM EAT = 18:15 UTC
+    `UID:success-allies-fortnightly-meeting@success-allies-2026-za.web.app`,
+    `DTSTAMP:${ymd}T051000Z`,
+    // 9:10 PM EAT = 18:10 UTC; 10:10 PM EAT = 19:10 UTC
     `DTSTART:${ymd}T181000Z`,
-    `DTEND:${ymd}T181500Z`,
-    'RRULE:FREQ=WEEKLY;BYDAY=MO',
-    'SUMMARY:Success Allies Meeting (Register Present Before 9:10 PM EAT)',
-    `DESCRIPTION:Log into Success Allies Portal (${portalUrl}) and register as Present before 9:10 PM EAT to avoid late penalty (KSh 50) or past 9:15 PM penalty (KSh 100).`,
+    `DTEND:${ymd}T191000Z`,
+    'RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=MO',
+    'SUMMARY:Success Allies Fortnightly Meeting (9:10 PM EAT)',
+    `DESCRIPTION:Fortnightly group meeting (every 14 days from 4 Jan 2027). Agenda & link post at 8:10 AM EAT & 9:00 PM EAT; meeting starts 9:10 PM EAT. Log into ${portalUrl} and register as Present before 9:10 PM EAT.`,
     `URL:${portalUrl}`,
-    // Alarm 1 at 7:00 PM EAT (130 minutes before 9:10 PM EAT)
+    // Alarm 1 at 8:10 AM EAT (13 hours before 9:10 PM EAT start)
     'BEGIN:VALARM',
     'ACTION:DISPLAY',
-    'DESCRIPTION:Success Allies meeting tonight at 9:10 PM EAT — log into the portal and check in!',
+    'DESCRIPTION:8:10 AM EAT: Success Allies fortnightly meeting tonight at 9:10 PM EAT — agenda & meeting link posted on Portal & AllyMember.',
+    'TRIGGER:-PT13H',
+    'END:VALARM',
+    // Alarm 2 at 7:00 PM EAT (130 minutes before 9:10 PM EAT)
+    'BEGIN:VALARM',
+    'ACTION:DISPLAY',
+    'DESCRIPTION:7:00 PM EAT: Attendance check-in is open for tonight 9:10 PM EAT meeting.',
     'TRIGGER:-PT130M',
     'END:VALARM',
-    // Alarm 2 at 9:00 PM EAT (10 minutes before 9:10 PM EAT deadline)
+    // Alarm 3 at 9:00 PM EAT (10 minutes before 9:10 PM EAT start)
     'BEGIN:VALARM',
     'ACTION:DISPLAY',
-    'DESCRIPTION:10 minutes left to register as Present before 9:10 PM EAT!',
+    'DESCRIPTION:9:00 PM EAT: Agenda & meeting link final call — meeting starts at 9:10 PM EAT!',
     'TRIGGER:-PT10M',
     'END:VALARM',
     'END:VEVENT',
@@ -206,6 +237,57 @@ export function buildMondayReminderIcs(portalUrl: string): string {
 }
 
 export function getGoogleCalendarReminderUrl(portalUrl: string): string {
+  const target = getNextFortnightlyMeetingMondayUtc(Date.now());
+  const ymd = `${target.getUTCFullYear()}${pad2(target.getUTCMonth() + 1)}${pad2(
+    target.getUTCDate()
+  )}`;
+  const params = new URLSearchParams({
+    action: 'TEMPLATE',
+    text: 'Success Allies Fortnightly Meeting Reminder (9:10 PM EAT)',
+    // 8:10 AM - 8:25 AM EAT notice window (05:10Z - 05:25Z)
+    dates: `${ymd}T051000Z/${ymd}T052500Z`,
+    recur: 'RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=MO',
+    ctz: 'Africa/Nairobi',
+    details: `8:10 AM EAT Agenda & Link Notice (Every 14 Days): Tonight's Success Allies fortnightly meeting starts at 9:10 PM EAT (with 9:00 PM EAT final agenda & link drop). Note: KSh 200 contributions remain WEEKLY every Monday. Portal: ${portalUrl}`,
+    location: portalUrl,
+  });
+  return `https://calendar.google.com/calendar/render?${params.toString()}`;
+}
+
+export function buildWeeklyContributionReminderIcs(portalUrl: string): string {
+  const now = new Date(Date.now() + EAT_OFFSET_MS);
+  const jsDay = now.getUTCDay();
+  const daysToMon = jsDay === 1 ? 0 : jsDay === 0 ? 1 : 8 - jsDay;
+  const target = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + daysToMon));
+  const ymd = `${target.getUTCFullYear()}${pad2(target.getUTCMonth() + 1)}${pad2(
+    target.getUTCDate()
+  )}`;
+  return [
+    'BEGIN:VCALENDAR',
+    'VERSION:2.0',
+    'PRODID:-//Success Allies//Weekly Contribution Reminder//EN',
+    'CALSCALE:GREGORIAN',
+    'METHOD:PUBLISH',
+    'BEGIN:VEVENT',
+    'UID:success-allies-weekly-contribution@success-allies-2026-za.web.app',
+    `DTSTAMP:${ymd}T050000Z`,
+    `DTSTART:${ymd}T060000Z`,
+    `DTEND:${ymd}T061500Z`,
+    'RRULE:FREQ=WEEKLY;BYDAY=MO',
+    'SUMMARY:Success Allies Weekly KSh 200 Contribution Due',
+    `DESCRIPTION:Weekly savings policy remains every week (75% Personal Savings / 25% Group Growth), even on off-meeting weeks. Pay via *334# or AllyMember and check balance at ${portalUrl}.`,
+    `URL:${portalUrl}`,
+    'BEGIN:VALARM',
+    'ACTION:DISPLAY',
+    'DESCRIPTION:Weekly Success Allies KSh 200 contribution reminder (every Monday).',
+    'TRIGGER:-PT0M',
+    'END:VALARM',
+    'END:VEVENT',
+    'END:VCALENDAR',
+  ].join('\r\n');
+}
+
+export function getGoogleCalendarWeeklyContributionUrl(portalUrl: string): string {
   const now = new Date(Date.now() + EAT_OFFSET_MS);
   const jsDay = now.getUTCDay();
   const daysToMon = jsDay === 1 ? 0 : jsDay === 0 ? 1 : 8 - jsDay;
@@ -215,11 +297,11 @@ export function getGoogleCalendarReminderUrl(portalUrl: string): string {
   )}`;
   const params = new URLSearchParams({
     action: 'TEMPLATE',
-    text: 'Success Allies Reminder: Meeting at 9:10 PM EAT',
-    // 7:00 PM - 7:15 PM EAT reminder event (16:00Z - 16:15Z)
-    dates: `${ymd}T160000Z/${ymd}T161500Z`,
+    text: 'Success Allies Weekly Contribution (KSh 200)',
+    dates: `${ymd}T060000Z/${ymd}T061500Z`,
     recur: 'RRULE:FREQ=WEEKLY;BYDAY=MO',
-    details: `Reminder at 7:00 PM EAT: Tonight's Success Allies meeting starts at 9:10 PM EAT. Log into ${portalUrl} and register as Present before 9:10 PM EAT to avoid late penalty (9:10-9:15 PM) or KSh 100 cutoff penalty (past 9:15 PM EAT).`,
+    ctz: 'Africa/Nairobi',
+    details: `Weekly KSh 200 savings contribution remains weekly on all Mondays (25% Group Growth / 75% Individual Savings). Pay via AllyMember or Portal: ${portalUrl}`,
     location: portalUrl,
   });
   return `https://calendar.google.com/calendar/render?${params.toString()}`;
@@ -229,19 +311,33 @@ export function getUpcomingMondayIsoDates(
   count: number = 4,
   nowMs: number = Date.now()
 ): string[] {
-  const safeCount = Math.max(1, Math.min(12, Math.floor(count)));
+  const safeCount = Math.max(1, Math.min(40, Math.floor(count)));
   const eatDate = new Date(nowMs + EAT_OFFSET_MS);
   const year = eatDate.getUTCFullYear();
   const month = eatDate.getUTCMonth();
   const day = eatDate.getUTCDate();
   const jsDay = eatDate.getUTCDay(); // 0 = Sun, 1 = Mon ... 6 = Sat
   const daysToNextOrTodayMonday = jsDay === 1 ? 0 : jsDay === 0 ? 1 : 8 - jsDay;
-  const firstMondayUtc = Date.UTC(year, month, day + daysToNextOrTodayMonday);
+  let cursorUtc = Date.UTC(year, month, day + daysToNextOrTodayMonday);
 
   const out: string[] = [];
-  for (let i = 0; i < safeCount; i++) {
-    const d = new Date(firstMondayUtc + i * 7 * 86400000);
-    out.push(`${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}`);
+  while (out.length < safeCount) {
+    const iso = `${new Date(cursorUtc).getUTCFullYear()}-${pad2(
+      new Date(cursorUtc).getUTCMonth() + 1
+    )}-${pad2(new Date(cursorUtc).getUTCDate())}`;
+
+    if (cursorUtc < FORTNIGHTLY_ANCHOR_UTC) {
+      out.push(iso);
+      cursorUtc += 7 * 86400000;
+    } else {
+      const aligned = getNextFortnightlyMeetingMondayUtc(cursorUtc - EAT_OFFSET_MS);
+      const alignedUtc = aligned.getTime();
+      const alignedIso = `${aligned.getUTCFullYear()}-${pad2(
+        aligned.getUTCMonth() + 1
+      )}-${pad2(aligned.getUTCDate())}`;
+      out.push(alignedIso);
+      cursorUtc = alignedUtc + 14 * 86400000;
+    }
   }
   return out;
 }
@@ -251,24 +347,28 @@ export function getGoogleCalendarWeeklyMeetUrl(params: {
   meetingTitle?: string;
   portalUrl?: string;
 }): string {
+  const fallbackTarget = getNextFortnightlyMeetingMondayUtc(Date.now());
+  const fallbackIso = `${fallbackTarget.getUTCFullYear()}-${pad2(
+    fallbackTarget.getUTCMonth() + 1
+  )}-${pad2(fallbackTarget.getUTCDate())}`;
   const targetMonday =
     params.mondayIso && /^\d{4}-\d{2}-\d{2}$/.test(params.mondayIso)
       ? params.mondayIso
-      : getUpcomingMondayIsoDates(1)[0];
+      : fallbackIso;
   const ymd = targetMonday.replace(/-/g, '');
-  const title = (params.meetingTitle || 'Success Allies Weekly Cooperative Meeting').trim();
+  const title = (params.meetingTitle || 'Success Allies Fortnightly Cooperative Meeting').trim();
   const portal = (params.portalUrl || 'https://success-allies-2026-za.web.app').trim();
   const query = new URLSearchParams({
     action: 'TEMPLATE',
     text: title,
-    // 9:00 PM - 10:00 PM EAT = 18:00Z - 19:00Z
-    dates: `${ymd}T180000Z/${ymd}T190000Z`,
-    recur: 'RRULE:FREQ=WEEKLY;BYDAY=MO',
+    // 9:10 PM - 10:10 PM EAT = 18:10Z - 19:10Z (9:00 PM final link & agenda drop, 9:10 PM official start)
+    dates: `${ymd}T181000Z/${ymd}T191000Z`,
+    recur: 'RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=MO',
     ctz: 'Africa/Nairobi',
     crm: 'AVAILABLE',
     trp: 'true',
-    details: `Weekly Monday Meeting (Room opens 9:00 PM EAT, Roll Call & Sound Alert at 9:10 PM EAT).\n\n1. Enable "Add Google Meet video conferencing" in this calendar event.\n2. Copy the generated https://meet.google.com/xxx-xxxx-xxx link and save it in the Success Allies Portal.\n3. Portal: ${portal}`,
-    location: 'Google Meet',
+    details: `Fortnightly Monday Meeting every 14 days from 4 Jan 2027 (8:10 AM EAT Agenda & Link + SMS, 9:00 PM EAT Final Link & Agenda, 9:10 PM EAT Start & Sound Bell).\n\n1. Open Success Allies Connect or paste a Google Meet link in Secretary/Chairperson Settings.\n2. Portal: ${portal}`,
+    location: 'Success Allies Connect / Google Meet',
   });
   return `https://calendar.google.com/calendar/render?${query.toString()}`;
 }
@@ -377,7 +477,7 @@ export function playMeetingBellChime(options?: PlayMeetingBellOptions): boolean 
 }
 
 export interface MondayScheduleStageItem {
-  key: '7pm_prep' | '9pm_notice' | '905pm_final_call' | '910pm_sound_bell';
+  key: '810am_agenda_link' | '7pm_prep' | '9pm_notice' | '905pm_final_call' | '910pm_sound_bell';
   timeLabel: string;
   label: string;
   detail: string;
@@ -396,6 +496,13 @@ export function getMondayMeetScheduleStages(clockState: NairobiClockState): Mond
 
   return [
     {
+      key: '810am_agenda_link',
+      timeLabel: '8:10 AM EAT',
+      label: 'Agenda, Link & SMS Notice',
+      detail: 'Auto-posts agenda + unique link to Portal/AllyMember & Allies Dispatch SMS',
+      state: resolveState(EIGHT_TEN_AM_SECONDS, REMINDER_OPEN_SECONDS),
+    },
+    {
       key: '7pm_prep',
       timeLabel: '7:00 PM EAT',
       label: 'Check-In Opens',
@@ -405,15 +512,15 @@ export function getMondayMeetScheduleStages(clockState: NairobiClockState): Mond
     {
       key: '9pm_notice',
       timeLabel: '9:00 PM EAT',
-      label: 'Notice & Meet Link -> AllyMember',
-      detail: 'Official pinned notice + AllyMember schedule pickup',
+      label: 'Agenda & Link Drop -> AllyMember',
+      detail: 'Second notice with link & agenda + Allies Dispatch SMS wave',
       state: resolveState(NINE_PM_MEET_SECONDS, FIVE_MIN_TO_START_SECONDS),
     },
     {
       key: '905pm_final_call',
       timeLabel: '9:05 PM EAT',
       label: '5-Min Final Call',
-      detail: 'Final on-time reminder before 9:10 PM deadline',
+      detail: 'Final on-time reminder before 9:10 PM start',
       state: resolveState(FIVE_MIN_TO_START_SECONDS, PRESENT_DEADLINE_SECONDS),
     },
     {
@@ -430,16 +537,22 @@ export function buildAllyMemberMeetAlertUri(params: {
   mondayIso: string;
   meetLink: string;
   meetingTitle?: string;
+  agendaSummary?: string;
   stage?: MeetingChimeVariant;
+  noticeWave?: '08:10_EAT' | '21:00_EAT' | '21:10_EAT';
 }): string {
   const qs = new URLSearchParams({
     mondayIso: params.mondayIso,
     meetLink: normalizeGoogleMeetUrl(params.meetLink) || params.meetLink.trim(),
-    title: (params.meetingTitle || 'Success Allies Weekly Cooperative Meeting').trim(),
+    title: (params.meetingTitle || 'Success Allies Fortnightly Cooperative Meeting').trim(),
+    earlyNoticeTime: '08:10_EAT',
     noticeTime: '21:00_EAT',
     soundTime: '21:10_EAT',
     soundProfile: 'cooperative_bell_910pm',
     stage: params.stage || 'alarm_910pm',
+    cadence: 'fortnightly_14d',
+    ...(params.noticeWave ? { noticeWave: params.noticeWave } : {}),
+    ...(params.agendaSummary ? { agendaSummary: params.agendaSummary.slice(0, 320) } : {}),
   });
   return `allymember://meet-alert?${qs.toString()}`;
 }
@@ -448,23 +561,27 @@ export function buildMondayMeetWhatsAppText(params: {
   mondayIso: string;
   meetingTitle?: string;
   meetLink?: string;
+  agendaSummary?: string;
   portalUrl?: string;
   latePenaltyKes?: number;
   absencePenaltyKes?: number;
 }): string {
   const portalUrl = (params.portalUrl || 'https://success-allies-2026-za.web.app').trim();
-  const validMeet = normalizeGoogleMeetUrl(params.meetLink);
+  const cleanLink = normalizeGoogleMeetUrl(params.meetLink) || (params.meetLink || '').trim();
   const lateKes = params.latePenaltyKes ?? 50;
   const absenceKes = params.absencePenaltyKes ?? 100;
   return [
-    `*SUCCESS ALLIES — MONDAY 9:00 PM EAT GOOGLE MEET NOTICE*`,
+    `*SUCCESS ALLIES — FORTNIGHTLY MONDAY 9:10 PM EAT MEETING NOTICE*`,
     `Date: *${params.mondayIso}*${params.meetingTitle ? ` · ${params.meetingTitle}` : ''}`,
-    validMeet
-      ? `Join Google Meet (9:00 PM EAT): ${validMeet}`
-      : `Google Meet link will be shared inside the portal right before 9:00 PM EAT.`,
+    cleanLink
+      ? `Meeting Link (8:10 AM & 9:00 PM EAT Dispatch · Starts 9:10 PM EAT): ${cleanLink}`
+      : `Meeting link publishes automatically at 8:10 AM EAT & 9:00 PM EAT inside the portal.`,
+    params.agendaSummary ? `Agenda Preview: ${params.agendaSummary.slice(0, 260)}` : null,
     `Please log into the portal and register as *Present* before *9:10 PM EAT* to avoid late fee (KSh ${lateKes}) or absence fee past *9:15 PM EAT* (KSh ${absenceKes}).`,
     `Portal Check-In: ${portalUrl}`,
-  ].join('\n');
+  ]
+    .filter(Boolean)
+    .join('\n');
 }
 
 export type QuorumThresholdRule = 50 | 60 | 67;

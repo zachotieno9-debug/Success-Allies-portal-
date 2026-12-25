@@ -1,9 +1,9 @@
 {
   "appId": "ally_member",
-  "versionCode": 4,
-  "versionName": "1.2.1",
-  "apkUrl": "https://github.com/zachotieno9-debug/Success-allies-apps/releases/download/v1.2.1/AllyMember.apk",
-  "releaseNotes": "Fixed repeated notification alarms after reading notices, improved meeting audio clarity and background continuity, and kept all *334# background payments and Monday Meet alarms intact.",
+  "versionCode": 5,
+  "versionName": "1.3.1",
+  "apkUrl": "https://github.com/zachotieno9-debug/Success-allies-apps/releases/download/v1.3.1/AllyMember.apk",
+  "releaseNotes": "Updated translucent *334# payment overlay, improved meeting audio continuity and background alerts.",
   "mandatory": false,
   "audience": "all_members"
 }

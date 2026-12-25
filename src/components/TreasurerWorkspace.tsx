@@ -62,6 +62,7 @@ import {
   parseMultipleMpesaSms,
   simulateReducingBalanceSchedule,
 } from '../lib/accounting';
+import { computeTreasurerFinancialIntelligence } from '../lib/loanScoringEngine';
 import {
   createFraudAlert,
   createInAppNotification,
@@ -99,6 +100,7 @@ import {
   exportStatementPdf,
 } from '../lib/pdfExport';
 import { LedgerTrendsChart } from './LedgerTrendsChart';
+import { MoneyFlowCommandCenter } from './MoneyFlowCommandCenter';
 import { ReceiptPreviewCard } from './ReceiptPreviewCard';
 
 interface TreasurerWorkspaceProps {
@@ -122,7 +124,7 @@ interface TreasurerWorkspaceProps {
   autoReconcileErrors?: Record<string, string>;
   officialContacts?: OfficialContactsSupportDoc | null;
   focusSubTab?: {
-    tab: 'contribute' | 'members' | 'ledger' | 'loans' | 'reports' | 'alerts' | 'delivery_logs';
+    tab: 'contribute' | 'money_flow' | 'members' | 'ledger' | 'loans' | 'reports' | 'alerts' | 'delivery_logs';
     tick: number;
   };
   pendingSharedMpesaText?: string;
@@ -158,7 +160,7 @@ export function TreasurerWorkspace({
   isOnline = true,
 }: TreasurerWorkspaceProps) {
   const [subTab, setSubTab] = useState<
-    'contribute' | 'members' | 'ledger' | 'loans' | 'reports' | 'alerts' | 'delivery_logs'
+    'contribute' | 'money_flow' | 'members' | 'ledger' | 'loans' | 'reports' | 'alerts' | 'delivery_logs'
   >('contribute');
 
   useEffect(() => {
@@ -1623,6 +1625,7 @@ export function TreasurerWorkspace({
         disburseDate,
         referenceCode,
         nextDueDate,
+        groupConfig,
         actor: currentUser,
         directory: approvedMembers,
       });
@@ -1865,6 +1868,7 @@ export function TreasurerWorkspace({
                 ? `Contributions & Payments (${pendingPaymentRequests.length})`
                 : 'Weekly Contributions',
             ],
+            ['money_flow', 'Money Flow'],
             ['members', `Member Balances (${approvedMembers.length})`],
             ['ledger', `Ledger & Reversals (${transactions.length})`],
             [
@@ -4043,6 +4047,25 @@ export function TreasurerWorkspace({
         </div>
       )}
 
+      {subTab === 'money_flow' && (
+        <MoneyFlowCommandCenter
+          mode="treasurer"
+          members={approvedMembers.map((m) => ({
+            uid: m.uid,
+            displayName: m.displayName,
+            memberCode: m.memberCode,
+          }))}
+          contributions={contributions}
+          transactions={transactions}
+          repayments={repayments}
+          paymentRequests={paymentRequests}
+          treasurerSubmissions={treasurerSubmissions}
+          groupConfig={groupConfig}
+          manualMshwariHoldingsKes={treasuryTotals.manualMshwariHoldingsKes}
+          currentWeekMondayIso={currentWeekInfo.weekMonday}
+        />
+      )}
+
       {subTab === 'ledger' && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
           <div className="lg:col-span-12">
@@ -4242,6 +4265,123 @@ export function TreasurerWorkspace({
               </div>
             </div>
           </div>
+
+          {/* SAVA Financial Intelligence (Verified Cooperative Ledger Only — Zero Private SMS Access) */}
+          {(() => {
+            const intel = computeTreasurerFinancialIntelligence({
+              members: approvedMembers,
+              groupConfig,
+              transactions,
+              contributions,
+              loans,
+              repayments,
+            });
+            return (
+              <div className="bg-white dark:bg-[#18271D] border-2 border-[#0E6B38]/25 dark:border-[#6EE7A0]/25 rounded-xl p-5 space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div>
+                    <div className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-[#0E6B38] dark:text-[#6EE7A0]">
+                      <ShieldCheck className="w-3.5 h-3.5" />
+                      SAVA Financial Intelligence (Ledger-Only Group Readiness)
+                    </div>
+                    <h2 className="font-display text-base font-bold text-[#14231B] dark:text-[#EAF2EC]">
+                      {intel.isLoanProgrammeActive
+                        ? 'Active Loan Portfolio Readiness & Pool Adequacy'
+                        : `Pre-Activation Readiness Overview (Disbursements Open ${intel.loanActivationDateIso})`}
+                    </h2>
+                    <p className="text-xs text-[#4B5E52] dark:text-[#9DB0A2]">
+                      Calculated solely from verified group savings (75%), growth capital (25%), weekly contribution consistency, and penalties. Private member SMS telemetry remains invisible to officers.
+                    </p>
+                  </div>
+                  <div className="text-right shrink-0">
+                    <div className="text-[11px] text-[#4B5E52] dark:text-[#9DB0A2]">
+                      Pool Adequacy Ratio
+                    </div>
+                    <div className="font-mono-num text-xl font-bold text-[#0E6B38] dark:text-[#6EE7A0]">
+                      {intel.poolAdequacyRatioPct}%
+                    </div>
+                    <div className="text-[10px] text-[#4B5E52] dark:text-[#9DB0A2]">
+                      Projected Demand: {formatKes(intel.projectedTotalEligibleDemandKes)}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-6 gap-2 text-xs">
+                  {(['Excellent', 'Good', 'Moderate', 'High Risk', 'Very High Risk'] as const).map((tier) => (
+                    <div
+                      key={tier}
+                      className="p-2.5 rounded-lg bg-[#FAFAF8] dark:bg-[#132018] border border-[#DCE5DC] dark:border-[#2A3D30]"
+                    >
+                      <div className="text-[10px] text-[#4B5E52] dark:text-[#9DB0A2]">{tier}</div>
+                      <div className="font-mono-num font-bold text-[#14231B] dark:text-[#EAF2EC]">
+                        {intel.categoryDistribution[tier]} member(s)
+                      </div>
+                    </div>
+                  ))}
+                  <div className="p-2.5 rounded-lg bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900">
+                    <div className="text-[10px] text-amber-900 dark:text-amber-300">Review Flags</div>
+                    <div className="font-mono-num font-bold text-amber-950 dark:text-amber-200">
+                      {intel.flaggedMembersCount} flagged
+                    </div>
+                  </div>
+                </div>
+
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead>
+                      <tr className="border-b border-[#DCE5DC] dark:border-[#2A3D30] text-[11px] text-[#4B5E52] dark:text-[#9DB0A2]">
+                        <th className="py-2 pr-3">Member</th>
+                        <th className="py-2 pr-3 text-right">Verified Savings</th>
+                        <th className="py-2 pr-3 text-right">Weekly %</th>
+                        <th className="py-2 pr-3 text-right">Ledger Score</th>
+                        <th className="py-2 pr-3 text-right">Current Limit</th>
+                        <th className="py-2 pr-3 text-right">Projected Post-{intel.loanActivationDateIso}</th>
+                        <th className="py-2">Readiness Flag</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#DCE5DC] dark:divide-[#2A3D30]">
+                      {intel.memberReadinessRows.slice(0, 12).map((row) => (
+                        <tr key={row.memberUid}>
+                          <td className="py-2 pr-3 font-medium text-[#14231B] dark:text-[#EAF2EC]">
+                            {row.memberName}{' '}
+                            <span className="font-mono-num text-[10px] text-[#4B5E52] dark:text-[#9DB0A2]">
+                              ({row.memberCode})
+                            </span>
+                          </td>
+                          <td className="py-2 pr-3 text-right font-mono-num">
+                            {formatKes(row.verifiedSavingsKes)}
+                          </td>
+                          <td className="py-2 pr-3 text-right font-mono-num">
+                            {row.contributionReliabilityPct}%
+                          </td>
+                          <td className="py-2 pr-3 text-right font-mono-num font-bold text-[#0E6B38] dark:text-[#6EE7A0]">
+                            {row.ledgerCreditScore}/100 ({row.category})
+                          </td>
+                          <td className="py-2 pr-3 text-right font-mono-num">
+                            {intel.isLoanProgrammeActive ? formatKes(row.currentAvailableLimitKes) : 'KSh 0.00'}
+                          </td>
+                          <td className="py-2 pr-3 text-right font-mono-num">
+                            {formatKes(row.projectedPostActivationLimitKes)}
+                          </td>
+                          <td className="py-2">
+                            <span
+                              className={`px-2 py-0.5 rounded text-[10px] font-semibold ${
+                                row.reviewFlag === 'Healthy'
+                                  ? 'bg-emerald-50 dark:bg-emerald-950/40 text-[#0E6B38] dark:text-[#6EE7A0]'
+                                  : 'bg-amber-50 dark:bg-amber-950/40 text-[#A56D0A] dark:text-[#FBBF24]'
+                              }`}
+                            >
+                              {row.reviewFlag}
+                            </span>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            );
+          })()}
 
           {loanActionErr && (
             <div className="p-3.5 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/60 text-xs text-red-800 dark:text-red-200">

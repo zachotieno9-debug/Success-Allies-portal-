@@ -118,6 +118,10 @@ import {
   submitSelfAttendanceCheckIn,
 } from '../lib/portalService';
 import {
+  assistedUssdPaymentProvider,
+  PAYMENT_PREPARING_MESSAGE,
+} from '../lib/paymentProviders';
+import {
   findReusableOpenPaymentRequest,
   PAYMENT_PATIENCE_NOTICE_MESSAGE,
   shouldShowPaymentPatienceNotice,
@@ -1033,6 +1037,8 @@ export function SavaChatbot({
             ? 'loan_repayment'
             : 'individual_savings';
 
+    const triggeredAtMs = draft.triggeredAtMs || Date.now();
+    const createdIso = new Date(triggeredAtMs).toISOString();
     const allyUri = buildAllyMemberPayUri({
       requestId: preRequestId,
       category: draft.category,
@@ -1041,9 +1047,11 @@ export function SavaChatbot({
       simSlot: draft.simSlot,
       treasurerPhone: draft.treasurerPhone,
       treasurerName: draft.treasurerName,
+      memberUid: userAccount.uid,
       memberCode: userAccount.memberCode,
       memberName: userAccount.displayName,
       mode: 'background',
+      createdAtIso: createdIso,
     });
 
     // Trigger AllyMember *334# synchronously inside the user gesture BEFORE awaiting Firestore
@@ -1052,7 +1060,6 @@ export function SavaChatbot({
       launchAllyMemberApp(allyUri);
     }
 
-    const triggeredAtMs = draft.triggeredAtMs || Date.now();
     const applyTriggeredState = () => {
       setPayNowMs(triggeredAtMs);
       setMessages((prev) =>
@@ -1085,12 +1092,15 @@ export function SavaChatbot({
         actor: userAccount,
         category: draft.category,
         amountKes: amountNum,
+        configuredTreasurerPhone: officialContacts?.treasurerPhone,
         notes: draft.notes,
         relatedEntityType: '',
         relatedEntityId: '',
         treasurerName: draft.treasurerName,
         treasurerPhone: draft.treasurerPhone,
         selectedSimSlot: draft.simSlot,
+        paymentProvider: 'assisted_ussd_ally_member',
+        requestCreatedAtIso: createdIso,
         existingRequests: myRequests,
         customRequestId: preRequestId,
       });
@@ -1442,6 +1452,8 @@ export function SavaChatbot({
               : paymentDraft.category === 'loan_repayment'
                 ? 'loan_repayment'
                 : 'individual_savings';
+        const nowTs = Date.now();
+        const createdIso = new Date(nowTs).toISOString();
         const immediateAllyUri = buildAllyMemberPayUri({
           requestId: preReqId,
           category: paymentDraft.category,
@@ -1450,13 +1462,14 @@ export function SavaChatbot({
           simSlot: paymentDraft.simSlot,
           treasurerPhone: paymentDraft.treasurerPhone,
           treasurerName: paymentDraft.treasurerName,
+          memberUid: userAccount.uid,
           memberCode: userAccount.memberCode,
           memberName: userAccount.displayName,
           mode: 'background',
+          createdAtIso: createdIso,
         });
         markExternalAppLaunchWindow(180_000);
         launchAllyMemberApp(immediateAllyUri);
-        const nowTs = Date.now();
         setPayNowMs(nowTs);
         preTriggeredDraft = {
           ...paymentDraft,
@@ -1468,12 +1481,15 @@ export function SavaChatbot({
           actor: userAccount,
           category: paymentDraft.category,
           amountKes: paymentDraft.amountKes,
+          configuredTreasurerPhone: officialContacts?.treasurerPhone,
           notes: paymentDraft.notes,
           relatedEntityType: '',
           relatedEntityId: '',
           treasurerName: paymentDraft.treasurerName,
           treasurerPhone: paymentDraft.treasurerPhone,
           selectedSimSlot: paymentDraft.simSlot,
+          paymentProvider: 'assisted_ussd_ally_member',
+          requestCreatedAtIso: createdIso,
           existingRequests: myRequests,
           customRequestId: preReqId,
         });
@@ -1515,7 +1531,7 @@ export function SavaChatbot({
         const roleContextParts: string[] = [
           `Today (Africa/Nairobi): ${clockState.isoDate} · ${clockState.timeFormatted} (Week ${myWeekly.weekNumber}, Monday ${clockState.mondayIso}).`,
           `Official Treasurer for *334# / M-Pesa: ${officialTreasurerName} (${officialTreasurerPhone}).`,
-          `Member Personal Live Balances: Savings ${formatKes(mySummary.individualSavingsBalanceKes)}, Group Growth Contribution ${formatKes(mySummary.growthAllocatedFromMemberKes)}, Total Contributed ${formatKes(mySummary.totalContributedKes)}, Active Loan Owed ${formatKes(mySummary.outstandingLoanKes)}, Unpaid Attendance Fines ${formatKes(netFinesOwedKes)}, This Week Paid ${formatKes(myWeekly.paidThisWeekKes)} (${myWeekly.paidThisWeek ? 'PAID' : 'NOT YET PAID'}), Recommended Provisional Loan Limit ${formatKes(loanCap.recommendedCeilingKes)} (${loanCap.eligible ? 'Tenure Eligible' : loanCap.waitingPeriodMessage}).`,
+          `Member Personal Live Balances: Savings ${formatKes(mySummary.individualSavingsBalanceKes)}, Group Growth Contribution ${formatKes(mySummary.growthAllocatedFromMemberKes)}, Total Contributed ${formatKes(mySummary.totalContributedKes)}, Active Loan Owed ${formatKes(mySummary.outstandingLoanKes)}, Unpaid Attendance Fines ${formatKes(netFinesOwedKes)}, This Week Paid ${formatKes(myWeekly.paidThisWeekKes)} (${myWeekly.paidThisWeek ? 'PAID' : 'NOT YET PAID'}), Official Loan Activation Date ${loanCap.loanActivationDateIso} (${loanCap.isLoanProgrammeActive ? 'ACTIVE' : 'PRE-ACTIVATION — disbursement disabled'}), Current Available Loan Limit ${formatKes(loanCap.currentAvailableLoanLimitKes)}, Future Estimated Simulation Limit (post-${loanCap.loanActivationDateIso}) ${formatKes(loanCap.recommendedCeilingKes)} (${loanCap.waitingPeriodMessage}).`,
           upcomingMeeting
             ? `Next Meeting: ${upcomingMeeting.meetingNumber} "${upcomingMeeting.title}" on ${upcomingMeeting.date} at ${upcomingMeeting.time} (${upcomingMeeting.venue}, Status: ${upcomingMeeting.status}).`
             : 'No upcoming meeting scheduled yet.',
@@ -1622,12 +1638,12 @@ export function SavaChatbot({
         }
 
         const systemInstruction = `You are SAVA (Success Allies Virtual Assistant), an intelligent cooperative management AI for Success Allies Self-Help Group in Nairobi, Kenya.
-Group Policy: Weekly contribution KSh ${groupConfig.weeklyContributionKes} (${groupConfig.savingsPercentage}% Individual Savings / ${groupConfig.growthPercentage}% Group Growth), ${groupConfig.loanInterestRatePercent || 3}% per month reducing-balance loan interest after ${groupConfig.loanEligibilityMonths}-month tenure gate, KSh ${groupConfig.latePenaltyKes} late penalty, KSh ${groupConfig.absencePenaltyKes} absence without apology penalty, meetings on ${groupConfig.meetingDay}s at ${groupConfig.meetingTime}.
-Signed-In User: ${userAccount.displayName} (${userAccount.memberCode}) · Role: ${userAccount.role.toUpperCase()}.
-Scope & Privacy Rules:
-1. Never disclose another member's private financial amounts unless the user is Treasurer, Assistant Treasurer, Chairperson, or Admin.
-2. Reason carefully and answer questions about Success Allies finances, loans, interest math, penalties, minutes, announcements, AllyMember *334# payments, portal help, and general member support in English or Swahili. Politely decline completely unrelated topics (like sports scores, cooking recipes, or celebrity gossip).
-3. If the user asks to pay or settle fees/loans via *334# or AllyMember, guide them warmly and confirm that the interactive AllyMember *334# payment card is ready right below your reply—they can click "Confirm & Dial *334#" or reply "Yes, confirm" to launch Safaricom *334# immediately.
+Group Policy: Weekly contribution KSh ${groupConfig.weeklyContributionKes} (${groupConfig.savingsPercentage}% Individual Savings / ${groupConfig.growthPercentage}% Group Growth), ${groupConfig.loanInterestRatePercent || 3}% per month reducing-balance loan interest, Official Loan Activation Date ${groupConfig.loanActivationDateIso || '2027-10-26'} (Africa/Nairobi EAT), KSh ${groupConfig.latePenaltyKes} late penalty, KSh ${groupConfig.absencePenaltyKes} absence without apology penalty, meetings on ${groupConfig.meetingDay}s at ${groupConfig.meetingTime}.
+Credit & Privacy Rules:
+1. Before ${groupConfig.loanActivationDateIso || '2027-10-26'} (Africa/Nairobi), loan applications and disbursements are strictly disabled and EVERY member's Current Available Loan Limit is KSh 0.00. Only quote future loan limits as simulation-only projections.
+2. Explain credit scores using the 100-point rubric (Repayment History 30, Savings Consistency 25, Weekly Contribution Reliability 20, Debt & Affordability 15, Info Reliability 10). Never ask for, accept, or display raw SMS text, personal chats, OTPs, PINs, or passwords, and never disclose another member's private financial amounts unless the user is Treasurer, Assistant Treasurer, Chairperson, or Admin.
+3. Answer clearly in the user's language (English, Kiswahili, or Kenyan Sheng). Politely decline completely unrelated topics (like sports scores, cooking recipes, or celebrity gossip).
+4. If the user asks to pay or settle fees/loans via *334# or AllyMember, guide them warmly and confirm that the interactive AllyMember *334# payment card is ready right below your reply—they can click "Confirm & Dial *334#" or reply "Yes, confirm" to launch Safaricom *334# immediately.
 Local Portal Lookup Reference:
 ${result.answer}
 
@@ -3474,9 +3490,11 @@ ${roleContextParts.join('\n')}`;
                         simSlot: draft.simSlot,
                         treasurerPhone: draft.treasurerPhone,
                         treasurerName: draft.treasurerName,
+                        memberUid: userAccount.uid,
                         memberCode: userAccount.memberCode,
                         memberName: userAccount.displayName,
                         mode: 'background',
+                        createdAtIso: livePayReq?.requestCreatedAtIso,
                       });
                       const showPatienceBanner =
                         draft.triggered &&
@@ -3615,10 +3633,33 @@ ${roleContextParts.join('\n')}`;
                                 </a>
                               </div>
                             </div>
-                          ) : (
+                          ) : (() => {
+                            const savaPrepDisplay = assistedUssdPaymentProvider.describePreparation({
+                              status: livePayReq?.status || 'initiated',
+                              ussdStatus: livePayReq?.ussdStatus || 'ussd_triggered',
+                              preparationNote: livePayReq?.preparationNote,
+                              mpesaCode: livePayReq?.mpesaCode || '',
+                              createdAtMs: livePayReq?.createdAt?.toMillis?.() ?? null,
+                              localStartedAtMs: draft.triggeredAtMs,
+                              nowMs: payNowMs,
+                            });
+                            return (
                             <div className="space-y-2 pt-1">
-                              <div className="text-[11px] text-[#0E6B38] dark:text-[#6EE7A0] font-semibold">
-                                *334# triggered (Request {draft.requestId})
+                              <div
+                                className={`p-2 rounded-lg border text-[11px] space-y-0.5 ${
+                                  savaPrepDisplay.tone === 'error'
+                                    ? 'bg-red-50 dark:bg-red-950/30 border-red-200 dark:border-red-800 text-red-800 dark:text-red-200'
+                                    : savaPrepDisplay.tone === 'warning'
+                                      ? 'bg-amber-50 dark:bg-amber-950/30 border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-200'
+                                      : 'bg-emerald-50/80 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-800 text-[#0E6B38] dark:text-[#6EE7A0]'
+                                }`}
+                              >
+                                <div className="font-semibold">
+                                  {savaPrepDisplay.headline || PAYMENT_PREPARING_MESSAGE} (Request {draft.requestId})
+                                </div>
+                                <div className="text-[10px] opacity-90">
+                                  {savaPrepDisplay.detail}
+                                </div>
                               </div>
                               {showPatienceBanner && (
                                 <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 text-[11px] text-amber-950 dark:text-amber-200 leading-relaxed">
@@ -3682,7 +3723,8 @@ ${roleContextParts.join('\n')}`;
                                 )
                               )}
                             </div>
-                          )}
+                            );
+                          })()}
                         </div>
                       );
                     })()}

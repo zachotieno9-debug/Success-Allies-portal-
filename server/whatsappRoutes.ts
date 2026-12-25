@@ -242,8 +242,16 @@ export function createWhatsAppRouter() {
         return;
       }
 
+      const rawBodyObj = (req.body || {}) as Record<string, unknown>;
+      for (const k of Object.keys(rawBodyObj)) {
+        if (/rawsms|smsbody|smstext|rawmessage|messagebody|otp|pin\b|password/i.test(k)) {
+          res.status(400).json({ error: `Zero-trust rejection: raw SMS/OTP/PIN field "${k}" is prohibited.` });
+          return;
+        }
+      }
+
       const cfg = getWhatsAppConfig();
-      const body = (req.body || {}) as {
+      const body = rawBodyObj as {
         combinedRating?: number;
         combinedRatingOutOf100?: number;
         recommendedLimitKes?: number;
@@ -256,21 +264,21 @@ export function createWhatsAppRouter() {
         bankCashflowConsistencyScore?: number;
         anniversaryUnlockDate?: string;
         eligibleNow?: boolean;
+        language?: string;
       };
 
       const resolvedRating = Number(body.combinedRating ?? body.combinedRatingOutOf100 ?? 0);
       const resolvedLimit = Number(body.recommendedLimitKes ?? body.recommendedLoanLimitKes ?? 0);
+      const unlockDate = body.anniversaryUnlockDate || '2027-10-26';
 
       const deterministicText = [
-        `Your private SAVA 6-month loan rating is ${Math.round(resolvedRating)}/100.`,
-        `Estimated post-anniversary credit ceiling (${body.anniversaryUnlockDate || '2027-10-26'}): KES ${Math.round(
-          resolvedLimit
-        ).toLocaleString('en-KE')} based on KES ${Math.round(
-          body.verifiedSavingsKes ?? 0
-        ).toLocaleString('en-KE')} verified individual savings and your 6-month repayment signals.`,
+        `Your SAVA Credit Intelligence score is ${Math.round(resolvedRating)}/100.`,
         body.eligibleNow
-          ? 'Your 1-year group anniversary gate is unlocked; keep weekly contributions consistent before submitting a formal loan application.'
-          : 'Continue consistent weekly savings and timely Fuliza/Hustler Fund repayments from 4 January 2027 so your rating strengthens ahead of the 26 October 2027 1-year anniversary unlock.',
+          ? `Current available loan limit: KES ${Math.round(resolvedLimit).toLocaleString('en-KE')} based on KES ${Math.round(body.verifiedSavingsKes ?? 0).toLocaleString('en-KE')} verified savings.`
+          : `Current Available Loan Limit: KSh 0.00 (loan disbursements begin on ${unlockDate} / 26 October 2027). Future estimated eligibility (simulation only): KES ${Math.round(resolvedLimit).toLocaleString('en-KE')} based on KES ${Math.round(body.verifiedSavingsKes ?? 0).toLocaleString('en-KE')} verified savings and 6-month repayment signals.`,
+        body.eligibleNow
+          ? 'Keep weekly contributions consistent before submitting a formal loan application.'
+          : 'Continue consistent weekly savings and timely Fuliza/Hustler Fund repayments so your score strengthens ahead of 26 October 2027.',
       ].join(' ');
 
       if (!cfg.geminiKey) {
@@ -284,14 +292,15 @@ export function createWhatsAppRouter() {
       });
 
       const prompt = [
-        `Provide a concise, encouraging 3-sentence private financial coaching summary for a Success Allies member (UID ${decoded.uid.slice(0, 6)}...):`,
-        `- Combined SAVA 6-Month Loan Rating: ${resolvedRating}/100`,
-        `- Recommended Loan Limit (Post ${body.anniversaryUnlockDate || '2027-10-26'} 1-Year Anniversary): KES ${resolvedLimit}`,
+        `Provide a concise, encouraging 3-sentence private financial coaching summary for a Success Allies member (UID ${decoded.uid.slice(0, 6)}...) in ${body.language === 'sw' ? 'Kiswahili' : body.language === 'sheng' ? 'Kenyan Sheng' : 'clear English'}:`,
+        `- SAVA Credit Score: ${resolvedRating}/100`,
+        `- Current Available Loan Limit TODAY: ${body.eligibleNow ? `KES ${resolvedLimit}` : 'KSh 0.00 (loans begin 26 October 2027)'}`,
+        `- Future Estimated Eligibility (Simulation Only, post-${unlockDate}): KES ${resolvedLimit}`,
         `- Verified Cooperative Savings (75% Share): KES ${Number(body.verifiedSavingsKes ?? 0)}`,
         `- Estimated Monthly M-Pesa Inflow (6-mo avg): KES ${Number(body.mpesaMonthlyInflowKes ?? 0)}`,
         `- Fuliza 6-mo usage count: ${Number(body.fulizaUsageCount6m ?? 0)}, On-time repayment ratio: ${Number(body.fulizaRepaidOnTimeRatio ?? 100)}%`,
         `- Hustler Fund repayment score: ${Number(body.hustlerFundRepaymentScore ?? 75)}/100, Bank cashflow score: ${Number(body.bankCashflowConsistencyScore ?? 75)}/100`,
-        `- Eligibility unlocked today: ${body.eligibleNow ? 'YES' : 'NO (unlocks after 26 Oct 2027 1-year anniversary)'}`,
+        `- Eligibility unlocked today: ${body.eligibleNow ? 'YES' : 'NO (unlocks 26 October 2027 EAT)'}`,
         'Explain practically what helps raise their 0-100 score and clarify that financial SMS summaries stay strictly private to them.',
       ].join('\n');
 

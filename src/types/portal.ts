@@ -14,6 +14,7 @@ export interface UserAccount {
   uid: string;
   displayName: string;
   mpesaName?: string;
+  profilePictureUrl?: string;
   role: UserRole;
   status: AccountStatus;
   memberCode: string;
@@ -28,6 +29,7 @@ export interface UserPrivateProfile {
   phone: string;
   nextOfKin: string;
   mpesaName?: string;
+  profilePictureUrl?: string;
   updatedAt?: Timestamp;
 }
 
@@ -36,6 +38,7 @@ export interface DirectoryMember {
   uid: string;
   displayName: string;
   mpesaName?: string;
+  profilePictureUrl?: string;
   aliases?: string[];
   role: Exclude<UserRole, 'pending'>;
   status: Exclude<AccountStatus, 'pending' | 'rejected'>;
@@ -61,6 +64,8 @@ export interface GroupConfig {
   provisionalLoanSavingsMultiplier?: number;
   formallyApprovedLoanCeilingKes?: number;
   loanCalculationMethod?: string;
+  loanActivationDateIso?: string;
+  loanActivationChangeReason?: string;
   mondayMeetLink?: string;
   updatedByUid: string;
   updatedByName: string;
@@ -381,6 +386,7 @@ export type SmsDispatchCategory =
   | 'sava_encouragement'
   | 'sava_congratulation'
   | 'payment_pending_patience'
+  | 'loan_qualification_status'
   | 'manual_broadcast';
 
 export type SmsDispatchSource =
@@ -732,11 +738,18 @@ export type PaymentCategoryId =
   | 'MEETING_PENALTY'
   | 'LOAN_REPAYMENT'
   | 'OTHER_GROUP_PAYMENT';
+export type PaymentProviderId = 'assisted_ussd_ally_member' | 'safaricom_daraja_stk';
 export type UssdSessionStatus =
   | 'not_started'
   | 'ussd_triggered'
+  | 'request_received'
+  | 'preparing_ussd'
+  | 'waiting_mpesa_confirmation'
+  | 'payment_confirmed'
   | 'member_confirmed'
-  | 'cancelled';
+  | 'cancelled'
+  | 'failed'
+  | 'timed_out';
 export type ReconciliationStatus =
   | 'pending'
   | 'sms_detected'
@@ -768,7 +781,10 @@ export interface PaymentRequestRecord {
   targetAccount?: string;
   expiresAtIso?: string;
   schemaVersion?: string;
+  paymentProvider?: PaymentProviderId;
   ussdStatus?: UssdSessionStatus;
+  preparationNote?: string;
+  requestCreatedAtIso?: string;
   reconciliationStatus?: ReconciliationStatus;
   notes: string;
   relatedEntityType: '' | 'loan' | 'attendance' | 'contribution';
@@ -873,24 +889,43 @@ export interface MeetingResponseRecord {
   updatedAt?: Timestamp;
 }
 
+export type CreditScoreCategory =
+  | 'Excellent'
+  | 'Good'
+  | 'Moderate'
+  | 'High Risk'
+  | 'Very High Risk';
+
+export type SavaCoachingLanguage = 'en' | 'sw' | 'sheng';
+
 export interface LoanAssessmentRecord {
   id?: string;
   userId: string;
   consentGranted: boolean;
+  consentUpdatedAtIso?: string;
+  consentMethod?: 'website' | 'ally_member' | 'revoked';
   cashflowStabilityScore: number;
   declaredIncomeBand?: string;
   monthlyObligationsKes?: number;
   notes?: string;
   smsCollectionStartDate?: string;
   analysisWindowMonths?: number;
+  smsMonthsWithData?: number;
+  smsTransactionCount6m?: number;
+  processedTxHashes?: string[];
   mpesaMonthlyInflowKes?: number;
+  externalDebtEstimatedKes?: number;
+  averageNetMonthlyDisposableKes?: number;
   fulizaUsageCount6m?: number;
   fulizaRepaidOnTimeRatio?: number;
   hustlerFundRepaymentScore?: number;
   bankCashflowConsistencyScore?: number;
   savaCombinedLoanRating?: number;
+  creditScoreOutOf100?: number;
+  creditScoreCategory?: CreditScoreCategory;
   recommendedLoanLimitKes?: number;
   anniversaryUnlockDate?: string;
+  preferredExplanationLanguage?: SavaCoachingLanguage;
   savaReasoningSummary?: string;
   lastSmsSyncAtIso?: string;
   sourceApp?: 'ally_member' | 'website';
@@ -917,6 +952,8 @@ export const DEFAULT_GROUP_CONFIG: Omit<GroupConfig, 'updatedByUid' | 'updatedBy
   provisionalLoanSavingsMultiplier: 1,
   formallyApprovedLoanCeilingKes: 0,
   loanCalculationMethod: '3% per month simple reducing balance (draft operational default)',
+  loanActivationDateIso: '2027-10-26',
+  loanActivationChangeReason: '',
   mondayMeetLink: '',
 };
 
@@ -1092,5 +1129,8 @@ export interface ConnectSavaMinutesDraft {
   aobAndClosing: string;
   formattedMinutesText: string;
   verifiedAttendeesCount: number;
+  resolvedAgenda?: string;
+  absentWithApologyCount?: number;
+  absentWithoutApologyCount?: number;
 }
 

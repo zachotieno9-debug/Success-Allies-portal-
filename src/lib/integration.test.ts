@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildAllyMemberPresentUri,
   COMPANION_APPS,
   evaluateCompanionAppStatus,
   getEligibleCompanionAppsForRole,
@@ -24,8 +25,10 @@ import {
   shouldShowPaymentPatienceNotice,
 } from './integrationMatching';
 import { deriveAttendanceRosterForDate, generateNextMeetingCode } from './minutesGenerator';
+import { buildMoneyFlowReport } from './moneyFlowAnalytics';
 import { runLocalSavaEngine } from './savaLocalEngine';
 import {
+  buildLoanQualificationSmsText,
   buildSavaManualSmsDraft,
   buildSavaSmsRecommendations,
 } from './savaSmsEngine';
@@ -78,6 +81,16 @@ import {
   isAllyMemberApkConfigured,
 } from './portalService';
 import {
+  assistedUssdPaymentProvider,
+  darajaStkPaymentProvider,
+  detectUntrustedBrowserPaymentQueryOverrides,
+  getActivePaymentProvider,
+  PAYMENT_PREPARATION_TIMEOUT_MS,
+  PAYMENT_PREPARING_MESSAGE,
+  resolvePaymentPreparationDisplay,
+  validateAuthoritativePaymentInitiation,
+} from './paymentProviders';
+import {
   OFFICIAL_TREASURER_PHONE,
   resolveOfficialTreasurerPhone,
 } from './savaDirectory';
@@ -88,10 +101,12 @@ import {
   buildMondayMeetWhatsAppText,
   buildMondayReminderIcs,
   buildQuorumSummaryText,
+  buildWeeklyContributionReminderIcs,
   calculateMondayQuorum,
   classifyMarkTimestampStatus,
   formatEatTimestampWithSeconds,
   getExpectedPenaltyForPhase,
+  getGoogleCalendarWeeklyContributionUrl,
   getGoogleCalendarWeeklyMeetUrl,
   getMondayMeetScheduleStages,
   getNairobiClockState,
@@ -114,14 +129,22 @@ import {
   verifyDigitalReceiptAuthenticity,
 } from './receiptSecurity';
 import {
+  buildTriLingualLoanExplanation,
+  classifyCreditScoreCategory,
   computeSavaSixMonthSmsLoanRating,
+  computeTreasurerFinancialIntelligence,
   GROUP_ONE_YEAR_ANNIVERSARY_ISO,
+  sanitizeAndMergeStructuredSmsMetrics,
   SMS_COLLECTION_START_ISO,
 } from './loanScoringEngine';
+import { validateCreditEvaluationRequest } from '../../server/creditRoutes';
+import { DIRTY_DOZEN_TESTS } from '../../firestore.rules.test';
 import {
   APPROVED_2027_MEETINGS,
   generate2027ApprovedSchedule,
+  getApproved2027MeetingByDate,
   isScheduledMeetingMonday,
+  RECOMMENDED_ADDITIONAL_AGENDA_ITEMS,
 } from './fortnightly2027Calendar';
 import { verifyWhatsAppSignature } from '../../server/whatsappRoutes';
 import {
@@ -604,15 +627,23 @@ test('Failure Conditions: Mismatched recipient phone, outbound "sent" SMS, and a
 // -----------------------------------------------------------------------------
 // 5. MEETING REMINDERS & ATTENDANCE SYNCHRONIZATION
 // -----------------------------------------------------------------------------
-test('Meeting Reminders: .ics calendar RFC-5545 format with 24h & 2h alarm triggers', () => {
+test('Meeting Reminders: fortnightly .ics (14-day cadence, 8:10 AM / 7:00 PM / 9:00 PM EAT) & weekly contribution .ics', () => {
   const ics = buildMondayReminderIcs('https://success-allies-2026-za.web.app');
   assert.ok(ics.includes('BEGIN:VCALENDAR'));
   assert.ok(ics.includes('VERSION:2.0'));
   assert.ok(ics.includes('BEGIN:VEVENT'));
-  assert.ok(ics.includes('RRULE:FREQ=WEEKLY;BYDAY=MO'));
-  assert.ok(ics.includes('TRIGGER:-PT130M'), 'Must contain 7:00 PM reminder (130m prior to 9:10 PM)');
-  assert.ok(ics.includes('TRIGGER:-PT10M'), 'Must contain 9:00 PM reminder (10m prior to 9:10 PM)');
+  assert.ok(ics.includes('RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=MO'));
+  assert.ok(ics.includes('TRIGGER:-PT13H'), 'Must contain 8:10 AM EAT reminder (13h prior to 9:10 PM)');
+  assert.ok(ics.includes('TRIGGER:-PT130M'), 'Must contain 7:00 PM reminder (130m prior to 9:10 PM EAT)');
+  assert.ok(ics.includes('TRIGGER:-PT10M'), 'Must contain 9:00 PM reminder (10m prior to 9:10 PM EAT)');
   assert.ok(ics.includes('END:VCALENDAR'));
+
+  const weeklyContribIcs = buildWeeklyContributionReminderIcs('https://success-allies-2026-za.web.app');
+  assert.ok(weeklyContribIcs.includes('RRULE:FREQ=WEEKLY;BYDAY=MO'));
+  const weeklyContribCalUrl = new URL(
+    getGoogleCalendarWeeklyContributionUrl('https://success-allies-2026-za.web.app')
+  );
+  assert.equal(weeklyContribCalUrl.searchParams.get('recur'), 'RRULE:FREQ=WEEKLY;BYDAY=MO');
 });
 
 test('Meeting Reminders: attendance check-in window and penalty calculations', () => {
@@ -1581,19 +1612,19 @@ test('Google Meet Generator & Weekly Scheduler: upcoming Mondays, Calendar RRULE
   ]);
 
   const calUrl = getGoogleCalendarWeeklyMeetUrl({
-    mondayIso: '2026-12-14',
-    meetingTitle: 'Success Allies Weekly Meeting',
+    mondayIso: '2027-01-04',
+    meetingTitle: 'Success Allies Fortnightly Meeting',
     portalUrl: 'https://success-allies-2026-za.web.app',
   });
   const parsedCal = new URL(calUrl);
   assert.equal(parsedCal.hostname, 'calendar.google.com');
-  assert.equal(parsedCal.searchParams.get('recur'), 'RRULE:FREQ=WEEKLY;BYDAY=MO');
-  assert.equal(parsedCal.searchParams.get('dates'), '20261214T180000Z/20261214T190000Z');
+  assert.equal(parsedCal.searchParams.get('recur'), 'RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=MO');
+  assert.equal(parsedCal.searchParams.get('dates'), '20270104T181000Z/20270104T191000Z');
   assert.equal(parsedCal.searchParams.get('ctz'), 'Africa/Nairobi');
 
   // Smart paste extraction handles full invite messages and bare meet.google.com URLs
   const inviteText =
-    'Success Allies Cooperative\nMonday 9:00 PM EAT\nVideo call link: https://meet.google.com/abc-defg-hij\nPlease join on time.';
+    'Success Allies Cooperative\nMonday 9:10 PM EAT\nVideo call link: https://meet.google.com/abc-defg-hij\nPlease join on time.';
   assert.equal(
     parseAndNormalizeGoogleMeetInput(inviteText),
     'https://meet.google.com/abc-defg-hij'
@@ -1603,6 +1634,12 @@ test('Google Meet Generator & Weekly Scheduler: upcoming Mondays, Calendar RRULE
     'https://meet.google.com/xyz-mnop-qrs'
   );
   assert.equal(parseAndNormalizeGoogleMeetInput('not a valid link'), '');
+
+  // Monday 2027-01-04 08:10:00 EAT (05:10:00 UTC) -> 8:10 AM EAT early agenda & link window active
+  const mon810Utc = Date.UTC(2027, 0, 4, 5, 10, 0);
+  const state810 = getNairobiClockState(mon810Utc);
+  assert.equal(state810.isEightTenAmWindow, true);
+  assert.equal(state810.isNinePmMeetWindow, false);
 
   // Monday 2026-12-14 21:09:59 EAT (18:09:59 UTC) -> 9:00 PM window open, 9:10 PM bell NOT yet triggered
   const mon909Utc = Date.UTC(2026, 11, 14, 18, 9, 59);
@@ -1617,7 +1654,7 @@ test('Google Meet Generator & Weekly Scheduler: upcoming Mondays, Calendar RRULE
   assert.equal(state910.isNineTenMeetStartWindow, true);
 });
 
-test('AllyMember 9:10 PM EAT Bell & Multi-Stage Schedule: 9:05 PM final call, 4-stage timeline, and allymember://meet-alert URI', () => {
+test('AllyMember 8:10 AM & 9:10 PM EAT Bell + Multi-Stage Schedule: 5-stage timeline and allymember://meet-alert URI', () => {
   // Monday 2026-12-14 21:05:30 EAT (18:05:30 UTC)
   const mon905Utc = Date.UTC(2026, 11, 14, 18, 5, 30);
   const state905 = getNairobiClockState(mon905Utc);
@@ -1625,7 +1662,8 @@ test('AllyMember 9:10 PM EAT Bell & Multi-Stage Schedule: 9:05 PM final call, 4-
   assert.equal(state905.isNineTenMeetStartWindow, false);
 
   const stages905 = getMondayMeetScheduleStages(state905);
-  assert.equal(stages905.length, 4);
+  assert.equal(stages905.length, 5);
+  assert.equal(stages905.find((s) => s.key === '810am_agenda_link')?.state, 'completed');
   assert.equal(stages905.find((s) => s.key === '9pm_notice')?.state, 'completed');
   assert.equal(stages905.find((s) => s.key === '905pm_final_call')?.state, 'active');
   assert.equal(stages905.find((s) => s.key === '910pm_sound_bell')?.state, 'upcoming');
@@ -1636,15 +1674,17 @@ test('AllyMember 9:10 PM EAT Bell & Multi-Stage Schedule: 9:05 PM final call, 4-
   assert.equal(stages910.find((s) => s.key === '910pm_sound_bell')?.state, 'active');
 
   const alertUri = buildAllyMemberMeetAlertUri({
-    mondayIso: '2026-12-14',
+    mondayIso: '2027-01-04',
     meetLink: 'https://meet.google.com/abc-defg-hij',
-    meetingTitle: 'Weekly Meeting',
+    meetingTitle: 'Fortnightly Meeting',
     stage: 'alarm_910pm',
   });
   assert.ok(alertUri.startsWith('allymember://meet-alert?'));
   const parsed = new URL(alertUri);
+  assert.equal(parsed.searchParams.get('earlyNoticeTime'), '08:10_EAT');
   assert.equal(parsed.searchParams.get('noticeTime'), '21:00_EAT');
   assert.equal(parsed.searchParams.get('soundTime'), '21:10_EAT');
+  assert.equal(parsed.searchParams.get('cadence'), 'fortnightly_14d');
   assert.equal(parsed.searchParams.get('soundProfile'), 'cooperative_bell_910pm');
   assert.equal(parsed.searchParams.get('stage'), 'alarm_910pm');
   assert.equal(parsed.searchParams.get('meetLink'), 'https://meet.google.com/abc-defg-hij');
@@ -3705,18 +3745,144 @@ test('SAVA 6-month SMS credit scoring engine & post-anniversary (2027-10-26) loa
   assert.ok(preAnniv.daysUntilAnniversaryUnlock > 80);
 });
 
-test('2027 Approved Fortnightly Calendar: 27 slots (4 Jan -> 20 Dec + 27 Dec Review) & off-week guard', () => {
+test('2027–2028 Approved Fortnightly Calendar: 33 sequenced agendas (27 + 6 additions), strict 14-day spacing, off-week suppression & weekly contribution continuity', () => {
   const schedule = generate2027ApprovedSchedule();
-  assert.equal(schedule.length, 27);
+  assert.equal(schedule.length, 33);
   assert.equal(APPROVED_2027_MEETINGS[0].date, '2027-01-04');
   assert.equal(APPROVED_2027_MEETINGS[25].date, '2027-12-20');
-  assert.equal(APPROVED_2027_MEETINGS[26].date, '2027-12-27');
-  assert.equal(APPROVED_2027_MEETINGS[26].isYearEndSpecial, true);
+  assert.equal(APPROVED_2027_MEETINGS[25].isYearEndSpecial, true);
+  assert.equal(APPROVED_2027_MEETINGS[26].date, '2028-01-03');
+  assert.ok(APPROVED_2027_MEETINGS[26].title.includes('2028 strategy, targets and financial plan'));
+  assert.equal(APPROVED_2027_MEETINGS[32].date, '2028-03-27');
 
-  // Approved Monday 2027-01-04 is active; off-week Monday 2027-01-11 (with no Firestore doc) is suppressed
+  for (let i = 0; i < schedule.length; i += 1) {
+    const slot = schedule[i];
+    assert.equal(slot.sequenceNumber, i + 1);
+    assert.equal(slot.approvalStatus, 'proposed_for_ratification');
+    assert.equal(slot.agendaPoints.length, 4);
+    assert.ok(slot.expectedDecisionOutput.length > 10);
+    assert.ok(slot.phaseLabel.startsWith('Phase '));
+    assert.equal(slot.notificationEatTime, '08:10 AM EAT');
+    assert.equal(slot.secondNoticeEatTime, '09:00 PM EAT');
+    assert.equal(slot.startEatTime, '21:10 EAT');
+    if (i > 0) {
+      const prevMs = Date.parse(`${schedule[i - 1].date}T00:00:00Z`);
+      const currMs = Date.parse(`${slot.date}T00:00:00Z`);
+      assert.equal(Math.round((currMs - prevMs) / 86400000), 14);
+    }
+  }
+
+  const slotJan4 = getApproved2027MeetingByDate('2027-01-04');
+  assert.ok(slotJan4?.title.includes('Founding vision, values and 2027 priorities'));
+  assert.ok(slotJan4?.defaultAgenda.includes('Confirm the group’s purpose'));
+
+  const addedSlots = schedule.filter((s) => s.isRecommendedAddition);
+  assert.equal(addedSlots.length, 6);
+  assert.equal(RECOMMENDED_ADDITIONAL_AGENDA_ITEMS.length, 6);
+  for (const rec of RECOMMENDED_ADDITIONAL_AGENDA_ITEMS) {
+    assert.equal(rec.approvalStatus, 'scheduled_for_discussion');
+    assert.ok(rec.discussionPoints.length >= 3);
+    const matchedSlot = getApproved2027MeetingByDate(rec.suggestedDate);
+    assert.ok(matchedSlot);
+    assert.equal(matchedSlot.isRecommendedAddition, true);
+    assert.equal(matchedSlot.meetingNumber, rec.suggestedMeetingNumber);
+  }
+
+  // Approved Mondays are active every 14 days; off-week Mondays (including 2027-12-27 between Dec 20 and Jan 3) are suppressed
   assert.equal(isScheduledMeetingMonday('2027-01-04', []), true);
   assert.equal(isScheduledMeetingMonday('2027-01-11', []), false);
-  assert.equal(isScheduledMeetingMonday('2027-12-27', []), true);
+  assert.equal(isScheduledMeetingMonday('2027-12-20', []), true);
+  assert.equal(isScheduledMeetingMonday('2027-12-27', []), false);
+  assert.equal(isScheduledMeetingMonday('2028-01-03', []), true);
+  assert.equal(isScheduledMeetingMonday('2028-03-27', []), true);
+
+  // Off-week Monday still generates weekly KSh 200 contribution SMS while suppressing meeting SMS
+  const offWeekRecs = buildSavaSmsRecommendations({
+    groupConfig: {
+      ...DEFAULT_GROUP_CONFIG,
+      updatedByUid: 'chair',
+      updatedByName: 'Chair',
+    },
+    directory: [
+      {
+        uid: 'u1',
+        displayName: 'Jane Wanjiku',
+        role: 'member',
+        status: 'approved',
+        memberCode: 'SA-001',
+        joinedDate: '2026-10-26',
+      },
+    ],
+    allUsers: [],
+    membershipApplications: [],
+    contributions: [],
+    loans: [],
+    attendanceRecords: [],
+    meetings: [],
+    meetingResponses: [],
+    existingDispatchLogs: [],
+    todayIso: '2027-01-11',
+    mondayIso: '2027-01-11',
+  });
+  assert.ok(offWeekRecs.some((r) => r.memberUid === 'u1' && r.category === 'sava_encouragement'));
+  assert.ok(!offWeekRecs.some((r) => r.category === 'meeting_reminder_910pm'));
+});
+
+test('AllyMember Translucent Overlay Bridge URI & SAVA Attendance Roster Accuracy', () => {
+  const presentUri = buildAllyMemberPresentUri({
+    meetingId: 'sac_test_123',
+    meetingTitle: 'Fortnightly Governance Review',
+    joinUrl: 'https://success-allies-2026-za.web.app/meeting/sac_test_123',
+    roomName: 'sac_test_123',
+    memberUid: 'u_chair',
+    memberName: 'Zacheus Okoth',
+    role: 'chairperson',
+    mode: 'screenshare',
+  });
+  const parsed = new URL(presentUri);
+  assert.equal(parsed.protocol, 'allymember:');
+  assert.equal(parsed.searchParams.get('overlay'), 'translucent');
+  assert.equal(parsed.searchParams.get('backgroundMode'), 'true');
+  assert.equal(parsed.searchParams.get('keepWebsiteOpen'), 'true');
+
+  const roster = deriveAttendanceRosterForDate(
+    '2027-01-04',
+    [
+      { uid: 'u1', displayName: 'Alice Wanjiku', role: 'member', status: 'approved', memberCode: 'SA-01', joinedDate: '2026-10-26' },
+      { uid: 'u2', displayName: 'Brian Otieno', role: 'member', status: 'approved', memberCode: 'SA-02', joinedDate: '2026-10-26' },
+      { uid: 'u3', displayName: 'Carol Muthoni', role: 'member', status: 'approved', memberCode: 'SA-03', joinedDate: '2026-10-26' },
+    ],
+    [
+      {
+        id: 'att1',
+        memberUid: 'u1',
+        memberName: 'Alice Wanjiku',
+        weekDate: '2027-01-04',
+        status: 'present',
+        penaltyKes: 0,
+        penaltyTxId: '',
+        recordedByUid: 'u1',
+        notes: '',
+      },
+      {
+        id: 'att2',
+        memberUid: 'u2',
+        memberName: 'Brian Otieno',
+        weekDate: '2027-01-04',
+        status: 'absent_apology',
+        penaltyKes: 0,
+        penaltyTxId: '',
+        recordedByUid: 'chair',
+        notes: 'Night hospital shift',
+      },
+    ],
+    []
+  );
+  assert.deepEqual(roster.presentNames, ['Alice Wanjiku']);
+  assert.deepEqual(roster.apologyNames, ['Brian Otieno (Night hospital shift)']);
+  assert.deepEqual(roster.absentNames, ['Carol Muthoni']);
+  assert.ok(roster.absentApologiesText.includes('Absent with Apology: Brian Otieno (Night hospital shift)'));
+  assert.ok(roster.absentApologiesText.includes('Absent Without Apology: Carol Muthoni'));
 });
 
 test('WhatsApp Webhook HMAC-SHA256 signature verifier accepts valid digest and rejects tampering', () => {
@@ -3737,3 +3903,792 @@ test('WhatsApp Webhook HMAC-SHA256 signature verifier accepts valid digest and r
     false
   );
 });
+
+// -----------------------------------------------------------------------------
+// 26. SAVA CREDIT INTELLIGENCE, 2027-10-26 LOAN GATE & ZERO-TRUST SMS PRIVACY
+// -----------------------------------------------------------------------------
+test('SAVA Credit Intelligence: 100-pt rubric, provisional loan baseline, consent fairness & Fuliza neutrality', () => {
+  const mkWeeklyContributions = (uid: string, name: string, count: number): ContributionRecord[] =>
+    Array.from({ length: count }, (_, idx) => ({
+      id: `contrib_${uid}_${idx}`,
+      memberUid: uid,
+      memberName: name,
+      weekDate: `2027-01-${String((idx % 28) + 1).padStart(2, '0')}`,
+      totalAmountKes: 200,
+      growthAllocationKes: 50,
+      savingsAllocationKes: 150,
+      storageAccountLabel: 'M-Shwari',
+      referenceCode: `MPESA_${uid}_${idx}`,
+      receiptNumber: `SA-RCP-${uid}-${idx}`,
+      status: 'posted',
+      reversalOfId: '',
+      recordedByUid: 'treas_1',
+      recordedByName: 'Treasurer',
+      notes: 'Weekly contribution',
+    }));
+
+  const poolTx: LedgerTransaction = {
+    id: 'tx_mshwari_liquidity',
+    transactionDate: '2027-01-04',
+    type: 'mshwari_deposit',
+    fundCategory: 'mshwari_holding',
+    direction: 'credit',
+    amountKes: 120000,
+    memberUid: 'GROUP',
+    memberName: 'Success Allies Pool',
+    referenceNumber: 'MSH_POOL_01',
+    description: 'Group pool liquidity',
+    receiptNumber: 'SA-POOL-01',
+    manualEntryNotice: '',
+    status: 'posted',
+    reversalOfId: '',
+    actorUid: 'treas_1',
+    actorName: 'Treasurer',
+  };
+
+  const cfg = {
+    ...DEFAULT_GROUP_CONFIG,
+    groupStartDate: '2026-10-26',
+    loanEligibilityMonths: 3, // Even if tenure is 3 months, mandatory 2027-10-26 activation gate MUST enforce KSh 0.00 before 2027-10-26
+    loanActivationDateIso: '2027-10-26',
+    updatedByUid: 'chair_1',
+    updatedByName: 'Chairperson',
+  };
+
+  // Consistent contributor (50 weekly payments across 1 year = KSh 7,500 savings via 75% split)
+  const aliceContribs = mkWeeklyContributions('uid_alice', 'Alice Wambui', 50);
+  const aliceBasePre = assessMemberLoanCapacity({
+    member: { uid: 'uid_alice', displayName: 'Alice Wambui', joinedDate: '2026-10-26' },
+    groupConfig: cfg,
+    contributions: aliceContribs,
+    transactions: [poolTx],
+    loans: [],
+    repayments: [],
+    asOfDateIso: '2027-10-25', // Day BEFORE official activation
+  });
+
+  // Inconsistent contributor with unpaid fine and only 1 contribution
+  const carolContribs = mkWeeklyContributions('uid_carol', 'Carol Njeri', 1);
+  const carolFineTx: LedgerTransaction = {
+    id: 'tx_carol_fine',
+    transactionDate: '2027-05-01',
+    type: 'penalty_absence',
+    fundCategory: 'penalty_income',
+    direction: 'debit',
+    amountKes: 300,
+    memberUid: 'uid_carol',
+    memberName: 'Carol Njeri',
+    referenceNumber: 'ATT_MISS_01',
+    description: 'Unpaid absence penalties',
+    receiptNumber: '',
+    manualEntryNotice: '',
+    status: 'posted',
+    reversalOfId: '',
+    actorUid: 'chair_1',
+    actorName: 'Chairperson',
+  };
+  const carolBase = assessMemberLoanCapacity({
+    member: { uid: 'uid_carol', displayName: 'Carol Njeri', joinedDate: '2026-10-26' },
+    groupConfig: cfg,
+    contributions: carolContribs,
+    transactions: [poolTx, carolFineTx],
+    loans: [],
+    repayments: [],
+    asOfDateIso: '2027-10-25',
+  });
+
+  // 1. Pre-activation enforcement on 2027-10-25: Current Available Limit MUST strictly be KSh 0.00
+  const aliceWithSmsPre = computeSavaSixMonthSmsLoanRating({
+    baseAssessment: aliceBasePre,
+    signalsOverride: {
+      consentGranted: true,
+      smsMonthsWithData: 6,
+      mpesaMonthlyInflowKes: 28000,
+      monthlyObligationsKes: 3000,
+      externalDebtEstimatedKes: 3000,
+      declaredIncomeBand: '20,000 - 40,000',
+      fulizaUsageCount6m: 12,
+      fulizaRepaidOnTimeRatio: 100, // Responsible on-time Fuliza MUST NOT penalize score
+      hustlerFundRepaymentScore: 95,
+      bankCashflowConsistencyScore: 92,
+    },
+    groupConfig: cfg,
+    asOfDateIso: '2027-10-25',
+  });
+
+  assert.equal(aliceWithSmsPre.loanDisbursementEnabled, false);
+  assert.equal(aliceWithSmsPre.currentAvailableLoanLimitKes, 0, 'Before 2027-10-26 current limit MUST be KSh 0.00');
+  assert.ok(aliceWithSmsPre.futureEstimatedLoanEligibilityKes > 0, 'Simulation limit shown separately');
+  assert.ok(aliceWithSmsPre.combinedRatingOutOf100 >= 75);
+  assert.equal(aliceWithSmsPre.pillars.repaymentHistoryIsProvisionalBaseline, true);
+  assert.ok(aliceWithSmsPre.pillars.repaymentHistoryScore >= 14, 'No prior group loan never triggers unfair 0/30');
+  assert.equal(aliceWithSmsPre.pillars.debtAffordabilityScore, 15, '100% on-time Fuliza + healthy disposable earns full 15/15');
+
+  // 2. Chronic overdue Fuliza lowers debtAffordabilityScore compared to 100% on-time Fuliza
+  const aliceChronicFuliza = computeSavaSixMonthSmsLoanRating({
+    baseAssessment: aliceBasePre,
+    signalsOverride: {
+      consentGranted: true,
+      smsMonthsWithData: 6,
+      mpesaMonthlyInflowKes: 28000,
+      monthlyObligationsKes: 16000,
+      externalDebtEstimatedKes: 16000,
+      declaredIncomeBand: '20,000 - 40,000',
+      fulizaUsageCount6m: 46,
+      fulizaRepaidOnTimeRatio: 55,
+      hustlerFundRepaymentScore: 50,
+      bankCashflowConsistencyScore: 60,
+    },
+    groupConfig: cfg,
+    asOfDateIso: '2027-10-25',
+  });
+  assert.ok(
+    aliceChronicFuliza.pillars.debtAffordabilityScore < aliceWithSmsPre.pillars.debtAffordabilityScore
+  );
+
+  // 3. Consent refused stays fair (ledger-based score > inconsistent contributor, never automatic 0)
+  const aliceConsentRefused = computeSavaSixMonthSmsLoanRating({
+    baseAssessment: aliceBasePre,
+    smsAssessment: null,
+    groupConfig: cfg,
+    asOfDateIso: '2027-10-25',
+  });
+  const carolConsentRefused = computeSavaSixMonthSmsLoanRating({
+    baseAssessment: carolBase,
+    smsAssessment: null,
+    groupConfig: cfg,
+    asOfDateIso: '2027-10-25',
+  });
+  assert.ok(aliceConsentRefused.combinedRatingOutOf100 > 50);
+  assert.ok(aliceConsentRefused.combinedRatingOutOf100 > carolConsentRefused.combinedRatingOutOf100);
+  assert.equal(aliceConsentRefused.currentAvailableLoanLimitKes, 0);
+
+  // 4. Score category boundaries
+  assert.equal(classifyCreditScoreCategory(90), 'Excellent');
+  assert.equal(classifyCreditScoreCategory(75), 'Good');
+  assert.equal(classifyCreditScoreCategory(60), 'Moderate');
+  assert.equal(classifyCreditScoreCategory(45), 'High Risk');
+  assert.equal(classifyCreditScoreCategory(25), 'Very High Risk');
+
+  // 5. Simulated clock unlocks on 2027-10-26 (EAT)
+  const aliceBaseActive = assessMemberLoanCapacity({
+    member: { uid: 'uid_alice', displayName: 'Alice Wambui', joinedDate: '2026-10-26' },
+    groupConfig: cfg,
+    contributions: aliceContribs,
+    transactions: [poolTx],
+    loans: [],
+    repayments: [],
+    asOfDateIso: '2027-10-26',
+  });
+  const aliceActive = computeSavaSixMonthSmsLoanRating({
+    baseAssessment: aliceBaseActive,
+    signalsOverride: {
+      consentGranted: true,
+      smsMonthsWithData: 6,
+      mpesaMonthlyInflowKes: 28000,
+      monthlyObligationsKes: 3000,
+      externalDebtEstimatedKes: 3000,
+      declaredIncomeBand: '20,000 - 40,000',
+      fulizaUsageCount6m: 12,
+      fulizaRepaidOnTimeRatio: 100,
+      hustlerFundRepaymentScore: 95,
+      bankCashflowConsistencyScore: 92,
+    },
+    groupConfig: cfg,
+    asOfDateIso: '2027-10-26',
+  });
+  assert.equal(aliceActive.loanDisbursementEnabled, true);
+  assert.ok(aliceActive.currentAvailableLoanLimitKes > 0);
+  assert.equal(aliceActive.currentAvailableLoanLimitKes, aliceActive.futureEstimatedLoanEligibilityKes);
+
+  // 6. Lowest-of-5 ceilings:
+  // (a) Formally approved policy cap (5,000) constrains limit when savings & pool exceed 5,000
+  const policyCappedBase = assessMemberLoanCapacity({
+    member: { uid: 'uid_alice', displayName: 'Alice Wambui', joinedDate: '2026-10-26' },
+    groupConfig: { ...cfg, formallyApprovedLoanCeilingKes: 5000 },
+    contributions: aliceContribs,
+    transactions: [],
+    loans: [],
+    repayments: [],
+    asOfDateIso: '2027-10-26',
+  });
+  const cappedByPolicy = computeSavaSixMonthSmsLoanRating({
+    baseAssessment: policyCappedBase,
+    groupConfig: { ...cfg, formallyApprovedLoanCeilingKes: 5000 },
+    asOfDateIso: '2027-10-26',
+  });
+  assert.equal(cappedByPolicy.currentAvailableLoanLimitKes, 5000);
+  assert.equal(cappedByPolicy.fiveCeilings.bindingConstraint, 'Formally approved policy cap');
+
+  // (b) Exhausted uncommitted lending pool constrains borrowing limit to KSh 0 even post-activation
+  const activePoolLoan: LoanRecord = {
+    id: 'loan_pool_used',
+    memberUid: 'uid_other',
+    memberName: 'Other Member',
+    principalKes: 15000,
+    interestRatePercent: 3,
+    purpose: 'Business stock',
+    eligibilityNote: 'Eligible',
+    status: 'disbursed',
+    reviewedByUid: 'chair_1',
+    reviewedByName: 'Chairperson',
+    dueDate: '2028-02-01',
+    disbursedDate: '2027-10-26',
+    disbursedAmountKes: 15000,
+  };
+  const emptyPoolBase = assessMemberLoanCapacity({
+    member: { uid: 'uid_alice', displayName: 'Alice Wambui', joinedDate: '2026-10-26' },
+    groupConfig: { ...cfg, formallyApprovedLoanCeilingKes: 5000 },
+    contributions: aliceContribs,
+    transactions: [],
+    loans: [activePoolLoan],
+    repayments: [],
+    asOfDateIso: '2027-10-26',
+  });
+  const cappedByPool = computeSavaSixMonthSmsLoanRating({
+    baseAssessment: emptyPoolBase,
+    groupConfig: { ...cfg, formallyApprovedLoanCeilingKes: 5000 },
+    asOfDateIso: '2027-10-26',
+  });
+  assert.equal(cappedByPool.currentAvailableLoanLimitKes, 0);
+  assert.equal(cappedByPool.fiveCeilings.bindingConstraint, 'Uncommitted group lending pool');
+});
+
+test('SAVA Credit Privacy, Raw SMS/OTP/PIN Rejection, Hash Dedup, Tri-Lingual Output & Allies Dispatch Loan SMS', () => {
+  // 1. Raw SMS, OTP, PIN & password payloads strictly rejected by sanitizer and API validator
+  const rejectedRaw = sanitizeAndMergeStructuredSmsMetrics({
+    uid: 'uid_alice',
+    incoming: {
+      consentGranted: true,
+      mpesaMonthlyInflowKes: 20000,
+      rawSmsText: 'MPESA Confirmed Ksh200 received...',
+    },
+  });
+  assert.equal(rejectedRaw.ok, false);
+
+  const apiRawCheck = validateCreditEvaluationRequest({
+    callerUid: 'uid_alice',
+    body: { userId: 'uid_alice', otpCode: '482910', rawSmsBody: 'secret' },
+  });
+  assert.equal(apiRawCheck.ok, false);
+  if (!apiRawCheck.ok) {
+    assert.equal(apiRawCheck.status, 400);
+  }
+
+  // 2. Cross-member inspection returns HTTP 403
+  const crossMemberCheck = validateCreditEvaluationRequest({
+    callerUid: 'uid_chairperson',
+    body: { userId: 'uid_alice', language: 'sw' },
+  });
+  assert.equal(crossMemberCheck.ok, false);
+  if (!crossMemberCheck.ok) {
+    assert.equal(crossMemberCheck.status, 403);
+  }
+
+  // 3. Transaction hash deduplication prevents double-counting synced AllyMember metrics
+  const merge1 = sanitizeAndMergeStructuredSmsMetrics({
+    uid: 'uid_alice',
+    incoming: {
+      consentGranted: true,
+      mpesaMonthlyInflowKes: 22000,
+      smsMonthsWithData: 3,
+      processedTxHashes: ['hash_tx_0001', 'hash_tx_0002', 'hash_tx_0001'],
+      sourceApp: 'ally_member',
+    },
+  });
+  assert.equal(merge1.ok, true);
+  if (merge1.ok) {
+    assert.equal(merge1.newlyAcceptedHashes, 2);
+    assert.equal(merge1.duplicateHashesIgnored, 1);
+    assert.equal(merge1.payload.processedTxHashes?.length, 2);
+
+    const merge2 = sanitizeAndMergeStructuredSmsMetrics({
+      uid: 'uid_alice',
+      existing: merge1.payload as any,
+      incoming: {
+        consentGranted: true,
+        mpesaMonthlyInflowKes: 24000,
+        smsMonthsWithData: 4,
+        processedTxHashes: ['hash_tx_0002', 'hash_tx_0003'],
+        sourceApp: 'ally_member',
+      },
+    });
+    assert.equal(merge2.ok, true);
+    if (merge2.ok) {
+      assert.equal(merge2.newlyAcceptedHashes, 1);
+      assert.equal(merge2.duplicateHashesIgnored, 1);
+      assert.deepEqual(merge2.payload.processedTxHashes, ['hash_tx_0001', 'hash_tx_0002', 'hash_tx_0003']);
+    }
+  }
+
+  // 4. Treasurer Financial Intelligence uses ledger-only metrics and never reads private SMS data
+  const intel = computeTreasurerFinancialIntelligence({
+    members: [
+      {
+        uid: 'uid_alice',
+        displayName: 'Alice Wambui',
+        role: 'member',
+        status: 'approved',
+        memberCode: 'SA-01',
+        joinedDate: '2026-10-26',
+      },
+    ],
+    groupConfig: {
+      ...DEFAULT_GROUP_CONFIG,
+      updatedByUid: 'chair_1',
+      updatedByName: 'Chairperson',
+    },
+    transactions: [],
+    contributions: [],
+    loans: [],
+    repayments: [],
+    asOfDateIso: '2027-06-01',
+  });
+  assert.equal(intel.isLoanProgrammeActive, false);
+  assert.equal(intel.loanActivationDateIso, '2027-10-26');
+  assert.equal(intel.memberReadinessRows[0].currentAvailableLimitKes, 0);
+
+  // 5. Tri-lingual SAVA explanations (English, Kiswahili, Sheng) + Allies Dispatch Loan SMS text
+  const baseAss = assessMemberLoanCapacity({
+    member: { uid: 'uid_alice', displayName: 'Alice Wambui', joinedDate: '2026-10-26' },
+    groupConfig: { ...DEFAULT_GROUP_CONFIG, updatedByUid: 'c', updatedByName: 'C' },
+    contributions: [],
+    transactions: [],
+    loans: [],
+    repayments: [],
+    asOfDateIso: '2027-06-01',
+  });
+  const preRating = computeSavaSixMonthSmsLoanRating({
+    baseAssessment: baseAss,
+    asOfDateIso: '2027-06-01',
+  });
+  const enMsg = buildTriLingualLoanExplanation({
+    memberName: 'Alice Wambui',
+    rating: preRating,
+    verifiedSavingsKes: 1500,
+    language: 'en',
+  });
+  const swMsg = buildTriLingualLoanExplanation({
+    memberName: 'Alice Wambui',
+    rating: preRating,
+    verifiedSavingsKes: 1500,
+    language: 'sw',
+  });
+  const shengMsg = buildTriLingualLoanExplanation({
+    memberName: 'Alice Wambui',
+    rating: preRating,
+    verifiedSavingsKes: 1500,
+    language: 'sheng',
+  });
+  assert.ok(enMsg.includes('KSh 0.00') && enMsg.includes('26 October 2027'));
+  assert.ok(swMsg.includes('KSh 0.00') && swMsg.includes('26 Oktoba 2027'));
+  assert.ok(shengMsg.includes('KSh 0.00') && shengMsg.includes('26 October 2027'));
+
+  const smsPre = buildLoanQualificationSmsText({
+    memberName: 'Alice Wambui',
+    memberCode: 'SA-01',
+    eligibleNow: false,
+    creditScoreOutOf100: preRating.combinedRatingOutOf100,
+    creditScoreCategory: preRating.creditScoreCategory,
+    currentAvailableLimitKes: 0,
+    futureEstimatedLimitKes: 3000,
+    activationDateIso: '2027-10-26',
+    reason: 'Official loan programme begins on 26 October 2027.',
+  });
+  assert.ok(smsPre.includes('KSh 0.00') && smsPre.includes('2027-10-26'));
+
+  // 6. Security rules matrix coverage check
+  const ruleIds = new Set(DIRTY_DOZEN_TESTS.map((t) => t.id));
+  assert.ok(ruleIds.has('ASSESS-01'));
+  assert.ok(ruleIds.has('ASSESS-02'));
+  assert.ok(ruleIds.has('LOAN-SMS-01'));
+  assert.ok(ruleIds.has('CFG-01'));
+});
+
+test('Payment Overlay Integration: translucent deep-link contract, authoritative button locks, live status lifecycle, and Daraja adapter', () => {
+  // 1. Translucent background URI parameters & required fields
+  const uri = buildAllyMemberPayUri({
+    requestId: 'req_overlay_01',
+    category: 'contribution',
+    amountKes: 200,
+    simSlot: 1,
+    treasurerPhone: OFFICIAL_TREASURER_PHONE,
+    treasurerName: 'Official Treasurer',
+    memberUid: 'uid_member_01',
+    memberCode: 'SA-01',
+    memberName: 'Jane Wanjiku',
+    createdAtIso: '2027-01-04T06:00:00.000Z',
+  });
+  const parsed = new URL(uri);
+  assert.equal(parsed.searchParams.get('overlay'), 'translucent');
+  assert.equal(parsed.searchParams.get('keepWebsiteOpen'), 'true');
+  assert.equal(parsed.searchParams.get('authoritativeSource'), 'firestore');
+  assert.equal(parsed.searchParams.get('provider'), 'assisted_ussd_ally_member');
+  assert.equal(parsed.searchParams.get('preparingNotice'), PAYMENT_PREPARING_MESSAGE);
+  assert.equal(parsed.searchParams.get('createdAtIso'), '2027-01-04T06:00:00.000Z');
+  assert.equal(parsed.searchParams.get('memberUid'), 'uid_member_01');
+  assert.equal(parsed.searchParams.get('amountKes'), '200');
+  assert.equal(parsed.searchParams.get('treasurerPhone'), OFFICIAL_TREASURER_PHONE);
+
+  // 2. Untrusted browser query param tamper detection & authoritative lock validation
+  const flaggedParams = detectUntrustedBrowserPaymentQueryOverrides(
+    '?tab=payments&treasurerPhone=0700000000&amountKes=99999'
+  );
+  assert.deepEqual(flaggedParams, ['treasurerPhone', 'amountKes']);
+
+  assert.throws(() =>
+    validateAuthoritativePaymentInitiation({
+      memberUid: 'uid_member_01',
+      memberName: 'Jane Wanjiku',
+      category: 'contribution',
+      requestedAmountKes: 200,
+      configuredTreasurerPhone: OFFICIAL_TREASURER_PHONE,
+      requestedTreasurerPhone: '0700000000',
+    })
+  );
+  assert.throws(() =>
+    validateAuthoritativePaymentInitiation({
+      memberUid: 'uid_member_01',
+      memberName: 'Jane Wanjiku',
+      category: 'contribution',
+      requestedAmountKes: 50,
+      lockedPolicyAmountKes: 200,
+      configuredTreasurerPhone: OFFICIAL_TREASURER_PHONE,
+      requestedTreasurerPhone: OFFICIAL_TREASURER_PHONE,
+    })
+  );
+  const validPayload = validateAuthoritativePaymentInitiation({
+    memberUid: 'uid_member_01',
+    memberName: 'Jane Wanjiku',
+    category: 'contribution',
+    requestedAmountKes: 200,
+    lockedPolicyAmountKes: 200,
+    configuredTreasurerPhone: '0185615779',
+    requestedTreasurerPhone: OFFICIAL_TREASURER_PHONE,
+    treasurerName: 'Group Treasurer',
+  });
+  assert.equal(validPayload.amountKes, 200);
+  assert.equal(validPayload.treasurerPhone, OFFICIAL_TREASURER_PHONE);
+
+  // 3. Preparation lifecycle states + never marking ledger verified from USSD alone
+  const baseMs = Date.parse('2027-01-04T10:00:00.000Z');
+  const receivedState = resolvePaymentPreparationDisplay({
+    status: 'initiated',
+    ussdStatus: 'request_received',
+    localStartedAtMs: baseMs,
+    nowMs: baseMs + 2000,
+  });
+  assert.equal(receivedState.stage, 'request_received');
+  assert.equal(receivedState.headline, PAYMENT_PREPARING_MESSAGE);
+  assert.equal(receivedState.isPreparing, true);
+  assert.equal(receivedState.isLedgerVerified, false);
+
+  const preparingState = resolvePaymentPreparationDisplay({
+    status: 'initiated',
+    ussdStatus: 'preparing_ussd',
+    localStartedAtMs: baseMs,
+    nowMs: baseMs + 5000,
+  });
+  assert.equal(preparingState.stage, 'preparing_ussd');
+  assert.equal(preparingState.headline, PAYMENT_PREPARING_MESSAGE);
+  assert.equal(preparingState.isLedgerVerified, false);
+
+  const waitingPinState = resolvePaymentPreparationDisplay({
+    status: 'initiated',
+    ussdStatus: 'waiting_mpesa_confirmation',
+    localStartedAtMs: baseMs,
+    nowMs: baseMs + 12000,
+  });
+  assert.equal(waitingPinState.stage, 'waiting_mpesa_confirmation');
+  assert.equal(waitingPinState.isLedgerVerified, false);
+
+  const ussdConfirmedNotLedgerPaid = resolvePaymentPreparationDisplay({
+    status: 'initiated',
+    ussdStatus: 'payment_confirmed',
+    localStartedAtMs: baseMs,
+    nowMs: baseMs + 25000,
+  });
+  assert.equal(ussdConfirmedNotLedgerPaid.stage, 'payment_confirmed');
+  assert.equal(ussdConfirmedNotLedgerPaid.isLedgerVerified, false);
+
+  const timedOutState = resolvePaymentPreparationDisplay({
+    status: 'initiated',
+    ussdStatus: 'preparing_ussd',
+    localStartedAtMs: baseMs,
+    nowMs: baseMs + PAYMENT_PREPARATION_TIMEOUT_MS + 1000,
+  });
+  assert.equal(timedOutState.stage, 'timed_out');
+  assert.equal(timedOutState.showRetry, true);
+  assert.equal(timedOutState.isLedgerVerified, false);
+
+  const cancelledState = resolvePaymentPreparationDisplay({
+    status: 'cancelled',
+    ussdStatus: 'cancelled',
+  });
+  assert.equal(cancelledState.stage, 'cancelled');
+  assert.equal(cancelledState.showRetry, true);
+
+  const failedState = resolvePaymentPreparationDisplay({
+    status: 'initiated',
+    ussdStatus: 'failed',
+  });
+  assert.equal(failedState.stage, 'failed');
+  assert.equal(failedState.showRetry, true);
+
+  const ledgerVerifiedState = resolvePaymentPreparationDisplay({
+    status: 'verified',
+    ussdStatus: 'payment_confirmed',
+  });
+  assert.equal(ledgerVerifiedState.isLedgerVerified, true);
+
+  // 4. Provider-agnostic adapter contract + security rules matrix checks
+  assert.equal(getActivePaymentProvider().id, assistedUssdPaymentProvider.id);
+  assert.equal(darajaStkPaymentProvider.capabilities.supportsServerStkPush, true);
+  assert.equal(darajaStkPaymentProvider.isConfigured, false);
+  assert.equal(getActivePaymentProvider('safaricom_daraja_stk').id, assistedUssdPaymentProvider.id);
+
+  const updatedRuleIds = new Set(DIRTY_DOZEN_TESTS.map((t) => t.id));
+  assert.ok(updatedRuleIds.has('PAYREQ-04'));
+  assert.ok(updatedRuleIds.has('PAYREQ-05'));
+});
+
+test('Money Flow & Member Contributions Analytics: prevents double-counting, excludes reversals, tracks outflows, and ranks members', () => {
+  const report = buildMoneyFlowReport({
+    members: [
+      { uid: 'm1', displayName: 'Alice Achieng', memberCode: 'SA-001' },
+      { uid: 'm2', displayName: 'Brian Otieno', memberCode: 'SA-002' },
+      { uid: 'm3', displayName: 'Carol Wanjiku', memberCode: 'SA-003' },
+    ],
+    contributions: [
+      {
+        id: 'c1',
+        memberUid: 'm1',
+        memberName: 'Alice Achieng',
+        weekDate: '2027-01-04',
+        totalAmountKes: 200,
+        growthAllocationKes: 50,
+        savingsAllocationKes: 150,
+        storageAccountLabel: 'M-Shwari',
+        referenceCode: 'REF001',
+        receiptNumber: 'SA-RCP-101',
+        status: 'posted',
+        reversalOfId: '',
+        recordedByUid: 'tr1',
+        recordedByName: 'Treasurer',
+        notes: '',
+      },
+      {
+        id: 'c2',
+        memberUid: 'm2',
+        memberName: 'Brian Otieno',
+        weekDate: '2027-01-04',
+        totalAmountKes: 100,
+        growthAllocationKes: 25,
+        savingsAllocationKes: 75,
+        storageAccountLabel: 'M-Shwari',
+        referenceCode: 'REF002',
+        receiptNumber: 'SA-RCP-102',
+        status: 'posted',
+        reversalOfId: '',
+        recordedByUid: 'tr1',
+        recordedByName: 'Treasurer',
+        notes: '',
+      },
+      {
+        id: 'c3_rev',
+        memberUid: 'm3',
+        memberName: 'Carol Wanjiku',
+        weekDate: '2027-01-04',
+        totalAmountKes: 200,
+        growthAllocationKes: 50,
+        savingsAllocationKes: 150,
+        storageAccountLabel: 'M-Shwari',
+        referenceCode: 'REF003',
+        receiptNumber: 'SA-RCP-103',
+        status: 'reversed',
+        reversalOfId: '',
+        recordedByUid: 'tr1',
+        recordedByName: 'Treasurer',
+        notes: '',
+      },
+    ],
+    transactions: [
+      // Linked transaction matching SA-RCP-101 must NOT double-count Alice's 200
+      {
+        id: 't1',
+        memberUid: 'm1',
+        memberName: 'Alice Achieng',
+        transactionDate: '2027-01-04',
+        type: 'contribution_savings',
+        direction: 'credit',
+        fundCategory: 'individual_savings',
+        amountKes: 150,
+        referenceNumber: 'REF001',
+        receiptNumber: 'SA-RCP-101',
+        description: '',
+        manualEntryNotice: '',
+        status: 'posted',
+        reversalOfId: '',
+        actorUid: 'tr1',
+        actorName: 'Treasurer',
+      },
+      // Standalone penalty income
+      {
+        id: 't2',
+        memberUid: 'm2',
+        memberName: 'Brian Otieno',
+        transactionDate: '2027-01-04',
+        type: 'penalty_late',
+        direction: 'credit',
+        fundCategory: 'penalty_income',
+        amountKes: 50,
+        referenceNumber: 'PEN001',
+        receiptNumber: 'SA-RCP-201',
+        description: '',
+        manualEntryNotice: '',
+        status: 'posted',
+        reversalOfId: '',
+        actorUid: 'tr1',
+        actorName: 'Treasurer',
+      },
+      // Outflow: group expense
+      {
+        id: 't3',
+        memberUid: 'group',
+        memberName: 'Success Allies',
+        transactionDate: '2027-01-04',
+        type: 'group_expense',
+        direction: 'debit',
+        fundCategory: 'expense',
+        amountKes: 40,
+        referenceNumber: 'EXP001',
+        receiptNumber: '',
+        description: '',
+        manualEntryNotice: '',
+        status: 'posted',
+        reversalOfId: '',
+        actorUid: 'tr1',
+        actorName: 'Treasurer',
+      },
+    ],
+    repayments: [
+      {
+        id: 'r1',
+        loanId: 'loan1',
+        memberUid: 'm1',
+        memberName: 'Alice Achieng',
+        amountKes: 100,
+        principalPortionKes: 90,
+        interestPortionKes: 10,
+        receiptNumber: 'SA-RCP-301',
+        repaymentDate: '2027-01-04',
+        recordedByUid: 'tr1',
+        recordedByName: 'Treasurer',
+        notes: '',
+      },
+    ],
+    paymentRequests: [
+      {
+        id: 'pr1',
+        memberUid: 'm3',
+        memberName: 'Carol Wanjiku',
+        memberCode: 'SA-003',
+        category: 'contribution',
+        amountKes: 200,
+        notes: '',
+        relatedEntityType: '',
+        relatedEntityId: '',
+        treasurerName: 'Treasurer',
+        treasurerPhone: '0700000000',
+        source: 'website',
+        selectedSimSlot: 1,
+        status: 'awaiting_verification',
+        mpesaCode: '',
+        rejectionReason: '',
+        verifiedByUid: '',
+        verifiedByName: '',
+        postedEntityType: '',
+        postedEntityId: '',
+      },
+    ],
+    treasurerSubmissions: [
+      {
+        id: 'sub1',
+        mpesaCode: 'SUB001',
+        senderName: 'Carol Wanjiku',
+        senderPhone: '0711000000',
+        amountKes: 200,
+        recipientPhone: '0700000000',
+        recipientName: 'Treasurer',
+        txDate: '2027-01-04',
+        txTime: '10:00',
+        smsReceivedAtIso: '2027-01-04T07:00:00Z',
+        rawSummary: '',
+        matchedRequestId: 'pr1',
+        matchedMemberUid: 'm3',
+        matchedMemberName: 'Carol Wanjiku',
+        matchingResult: 'exact_match',
+        matchingConfidence: 0.99,
+        matchingExplanation: '',
+        candidateRequestIds: ['pr1'],
+        processingStatus: 'pending_review',
+        sourceApp: 'allies_treasurer',
+        sourceDeviceId: 'dev1',
+        rejectionReason: '',
+        verifiedByUid: '',
+        verifiedByName: '',
+        postedEntityType: '',
+        postedEntityId: '',
+        receiptNumber: '',
+        submittedByUid: 'tr1',
+      },
+    ],
+    groupConfig: {
+      weeklyContributionKes: 200,
+      growthPercentage: 25,
+      savingsPercentage: 75,
+      loanEligibilityMonths: 12,
+      absencePenaltyKes: 100,
+      latePenaltyKes: 50,
+      meetingDay: 'Monday',
+      meetingTime: '21:10',
+      mshwariNote: '',
+      loanInterestConfigured: true,
+      loanInterestRatePercent: 3,
+      loanInterestPolicyNote: '',
+      groupStartDate: '2027-01-04',
+      updatedByUid: 'chair1',
+      updatedByName: 'Chair',
+    },
+    currentWeekMondayIso: '2027-01-04',
+    windowRange: 'all',
+  });
+
+  // Alice 200 + Brian 100 (Carol's reversed 200 excluded; linked t1 not double-counted)
+  assert.equal(report.totalContributionsKes, 300);
+  assert.equal(report.totalSavingsKes, 225);
+  assert.equal(report.totalGrowthKes, 75);
+  assert.equal(report.totalLoanRepaymentsKes, 100);
+  assert.equal(report.totalPenaltiesAndInterestKes, 50);
+  assert.equal(report.totalInflowKes, 450);
+  assert.equal(report.totalExpensesKes, 40);
+  assert.equal(report.totalOutflowKes, 40);
+  assert.equal(report.netFlowKes, 410);
+
+  // Weekly statuses: Alice paid (200), Brian partial (100), Carol awaiting (0)
+  assert.equal(report.paidThisWeekCount, 1);
+  assert.equal(report.partialThisWeekCount, 1);
+  assert.equal(report.awaitingThisWeekCount, 1);
+  assert.equal(report.memberRows[0].uid, 'm1');
+  assert.equal(report.memberRows[0].totalInflowKes, 300);
+  assert.equal(report.topContributor?.uid, 'm1');
+
+  // Pipeline counts
+  assert.equal(report.pipeline.openPayRequestsCount, 1);
+  assert.equal(report.pipeline.openPayRequestsKes, 200);
+  assert.equal(report.pipeline.treasurerQueueCount, 1);
+  assert.equal(report.pipeline.treasurerQueueKes, 200);
+});
+
+
+

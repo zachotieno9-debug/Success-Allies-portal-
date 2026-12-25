@@ -342,7 +342,7 @@ export function ConnectWorkspace({
   const participantCountByMeeting = useMemo(() => {
     const counts = new Map<string, number>();
     for (const p of participants) {
-      if (p.isConnected) {
+      if (p.isConnected === true) {
         counts.set(p.meetingId, (counts.get(p.meetingId) || 0) + 1);
       }
     }
@@ -1131,6 +1131,7 @@ export function ConnectWorkspace({
         <ConnectLiveRoom
           meeting={activeMeeting}
           currentUser={currentUser}
+          directory={directory}
           participants={participants}
           consents={consents}
           chatMessages={chatMessages}

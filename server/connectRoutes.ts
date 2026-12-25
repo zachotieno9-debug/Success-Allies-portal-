@@ -13,6 +13,13 @@ import {
   S3Upload,
   WebhookReceiver,
 } from 'livekit-server-sdk';
+import { getApproved2027MeetingByDate } from '../src/lib/fortnightly2027Calendar';
+import { deriveAttendanceRosterForDate } from '../src/lib/minutesGenerator';
+import type {
+  AttendanceCheckInRecord,
+  DirectoryMember,
+  MeetingResponseRecord,
+} from '../src/types/portal';
 
 const FIREBASE_PROJECT_ID = 'success-allies-2026-za';
 const CONNECT_CANONICAL_ORIGIN = 'https://success-allies-2026-za.web.app';
@@ -1923,29 +1930,170 @@ export function createConnectRouter(): express.Router {
           return;
         }
 
+        const scheduledDate = String(meeting.scheduledDate || '').trim();
+        const [
+          approvedDirectoryDocs,
+          chairAttendanceDocs,
+          meetingResponseDocs,
+          scheduledMeetingDocs,
+        ] = await Promise.all([
+          firestoreQueryCollection(
+            'directory',
+            [{ field: 'status', op: 'EQUAL', value: 'approved' }],
+            caller.idToken,
+            200
+          ).catch(() => []),
+          scheduledDate
+            ? firestoreQueryCollection(
+                'attendance',
+                [{ field: 'weekDate', op: 'EQUAL', value: scheduledDate }],
+                caller.idToken,
+                200
+              ).catch(() => [])
+            : Promise.resolve([]),
+          scheduledDate
+            ? firestoreQueryCollection(
+                'meetingResponses',
+                [{ field: 'meetingDate', op: 'EQUAL', value: scheduledDate }],
+                caller.idToken,
+                200
+              ).catch(() => [])
+            : Promise.resolve([]),
+          scheduledDate
+            ? firestoreQueryCollection(
+                'meetings',
+                [{ field: 'date', op: 'EQUAL', value: scheduledDate }],
+                caller.idToken,
+                20
+              ).catch(() => [])
+            : Promise.resolve([]),
+        ]);
+
+        const rawConnectAgenda = String(meeting.agenda || '').trim();
+        const rawGovernanceAgenda = String(scheduledMeetingDocs[0]?.agenda || '').trim();
+        const calendarAgenda = getApproved2027MeetingByDate(scheduledDate)?.defaultAgenda || '';
+        const isGenericEmpty = (txt: string) =>
+          !txt || /^none(\s+specified)?$/i.test(txt);
+        const resolvedAgenda =
+          (!isGenericEmpty(rawConnectAgenda) ? rawConnectAgenda : '') ||
+          (!isGenericEmpty(rawGovernanceAgenda) ? rawGovernanceAgenda : '') ||
+          calendarAgenda ||
+          String(meeting.title || 'None specified');
+
+        const approvedMembers: DirectoryMember[] = approvedDirectoryDocs.map((d) => ({
+          uid: String(d.uid || d.id || ''),
+          displayName: String(d.displayName || 'Member'),
+          role: String(d.role || 'member') as DirectoryMember['role'],
+          status: 'approved',
+          memberCode: String(d.memberCode || 'SA'),
+          joinedDate: String(d.joinedDate || ''),
+        }));
+        const chairAttendance = chairAttendanceDocs.map((a) => ({
+          weekDate: String(a.weekDate || scheduledDate),
+          memberUid: String(a.memberUid || ''),
+          memberName: String(a.memberName || ''),
+          status: String(a.status || 'present') as AttendanceCheckInRecord['status'],
+          chairDecision: a.chairDecision as AttendanceCheckInRecord['chairDecision'],
+          notes: String(a.notes || ''),
+        })) as AttendanceCheckInRecord[];
+        const rsvpRecords = meetingResponseDocs.map((r) => ({
+          meetingDate: String(r.meetingDate || scheduledDate),
+          memberUid: String(r.memberUid || ''),
+          responseStatus: String(r.responseStatus || '') as MeetingResponseRecord['responseStatus'],
+          apologyReason: String(r.apologyReason || ''),
+        })) as MeetingResponseRecord[];
+
+        const connectPresentUids = new Set(
+          attendanceDocs.map((a) => String(a.memberUid || '').trim()).filter(Boolean)
+        );
+        const connectPresentNormalizedNames = new Set(
+          attendanceDocs
+            .map((a) => String(a.memberName || '').trim().toLowerCase())
+            .filter(Boolean)
+        );
+        const chairRoster = deriveAttendanceRosterForDate(
+          scheduledDate,
+          approvedMembers,
+          chairAttendance,
+          rsvpRecords
+        );
+
+        const connectAttendanceLines = attendanceDocs.map(
+          (a) =>
+            `- ${String(a.memberName || 'Member')} (${String(a.memberCode || 'SA')}): ${Math.max(1, Math.round(Number(a.totalDurationSeconds || 0) / 60))} min in Connect room`
+        );
+        const presentDisplaySet = new Set<string>(chairRoster.presentNames);
+        for (const a of attendanceDocs) {
+          const name = String(a.memberName || '').trim();
+          if (
+            name &&
+            !chairRoster.presentUids.includes(String(a.memberUid || '')) &&
+            !chairRoster.presentNames.some((n) => n.toLowerCase().startsWith(name.toLowerCase()))
+          ) {
+            presentDisplaySet.add(name);
+          }
+        }
+        const mergedPresentNames = Array.from(presentDisplaySet);
+
+        const wasPresentAnywhere = (uid: string, name: string) =>
+          connectPresentUids.has(uid) ||
+          connectPresentNormalizedNames.has(name.trim().toLowerCase()) ||
+          chairRoster.presentUids.includes(uid);
+
+        const effectiveAbsentWithApology: string[] = [];
+        const effectiveAbsentWithoutApology: string[] = [];
+        const chairByUid = new Map(chairAttendance.map((c) => [c.memberUid, c]));
+        const rsvpByUid = new Map(rsvpRecords.map((r) => [r.memberUid, r]));
+        for (const member of approvedMembers) {
+          if (wasPresentAnywhere(member.uid, member.displayName)) continue;
+          const cRec = chairByUid.get(member.uid);
+          const rRec = rsvpByUid.get(member.uid);
+          if (cRec?.status === 'absent_apology' || rRec?.responseStatus === 'apology') {
+            const reason = cRec?.notes || rRec?.apologyReason || 'Apology recorded';
+            effectiveAbsentWithApology.push(`${member.displayName} (${reason})`);
+          } else {
+            effectiveAbsentWithoutApology.push(member.displayName);
+          }
+        }
+
         const attendanceLines =
-          attendanceDocs.length > 0
-            ? attendanceDocs
-                .map(
-                  (a) =>
-                    `- ${String(a.memberName || 'Member')} (${String(a.memberCode || 'SA')}): ${Math.max(1, Math.round(Number(a.totalDurationSeconds || 0) / 60))} min`
-                )
-                .join('\n')
+          mergedPresentNames.length > 0
+            ? [
+                ...mergedPresentNames.map((n) => `- ${n}`),
+                ...(connectAttendanceLines.length > 0
+                  ? ['', 'Connect Room Durations:', ...connectAttendanceLines]
+                  : []),
+              ].join('\n')
             : 'No verified participant attendance logs recorded yet.';
+
+        const apologiesBlock =
+          effectiveAbsentWithApology.length > 0
+            ? effectiveAbsentWithApology.map((n) => `- ${n}`).join('\n')
+            : 'None recorded';
+        const absentWithoutApologyBlock =
+          effectiveAbsentWithoutApology.length > 0
+            ? effectiveAbsentWithoutApology.map((n) => `- ${n}`).join('\n')
+            : 'None';
 
         const prompt = [
           'You are SAVA (Success Allies Visual Assistant) assisting the Group Secretary of Success Allies Group.',
           'CRITICAL INTEGRITY RULES:',
-          '1. NEVER invent attendance names, financial figures, contributions, loan approvals, penalties, or decisions that are NOT explicitly stated in the verified transcript or attendance list below.',
-          '2. Clearly separate CONFIRMED DECISIONS (explicitly agreed in the transcript) from SUGGESTED ACTION ITEMS / SECRETARY NOTES.',
-          '3. Output strictly valid JSON with keys: "meetingSummary" (string), "agendaItemsCovered" (string), "confirmedDecisions" (string), "suggestedActions" (string), "aobAndClosing" (string), "formattedMinutesText" (string).',
+          '1. NEVER invent attendance names, financial figures, contributions, loan approvals, penalties, or decisions that are NOT explicitly stated in the verified transcript, scheduled agenda, or attendance/apology records below.',
+          '2. Use the SCHEDULED DAY AGENDA verbatim as Section 3 (Agenda) in formattedMinutesText and note which agenda items were covered or deferred in the transcript.',
+          '3. For Attendance in formattedMinutesText, use MEMBERS PRESENT automatically from room/check-in attendance, and cross-check any non-attending members against the Chairperson dashboard attendance & apologies lists below (distinguishing "Absent with Apology" vs "Absent Without Apology").',
+          '4. Clearly separate CONFIRMED DECISIONS (explicitly agreed in the transcript) from SUGGESTED ACTION ITEMS / SECRETARY NOTES.',
+          '5. Output strictly valid JSON with keys: "meetingSummary" (string), "agendaItemsCovered" (string), "confirmedDecisions" (string), "suggestedActions" (string), "aobAndClosing" (string), "formattedMinutesText" (string).',
           '',
           `MEETING TITLE: ${String(meeting.title || '')}`,
-          `DATE: ${String(meeting.scheduledDate || '')} at ${String(meeting.startTime || '')}`,
+          `DATE: ${scheduledDate} at ${String(meeting.startTime || '')} EAT`,
           `DESCRIPTION: ${String(meeting.description || 'None')}`,
-          `AGENDA:\n${String(meeting.agenda || 'None specified')}`,
+          `SCHEDULED DAY AGENDA:\n${resolvedAgenda}`,
           '',
-          `VERIFIED ATTENDANCE ROSTER:\n${attendanceLines}`,
+          `MEMBERS PRESENT (${mergedPresentNames.length}):\n${attendanceLines}`,
+          '',
+          `ABSENT WITH APOLOGY (PER CHAIRPERSON DASHBOARD / RSVP) (${effectiveAbsentWithApology.length}):\n${apologiesBlock}`,
+          '',
+          `ABSENT WITHOUT APOLOGY (PER CHAIRPERSON DASHBOARD / NO CHECK-IN OR APOLOGY) (${effectiveAbsentWithoutApology.length}):\n${absentWithoutApologyBlock}`,
           '',
           `MEETING TRANSCRIPT:\n${transcriptText.slice(0, 24000)}`,
         ].join('\n');
@@ -1999,12 +2147,15 @@ export function createConnectRouter(): express.Router {
           model: activeModel,
           draft: {
             meetingSummary: String(parsed.meetingSummary || ''),
-            agendaItemsCovered: String(parsed.agendaItemsCovered || ''),
+            agendaItemsCovered: String(parsed.agendaItemsCovered || resolvedAgenda),
             confirmedDecisions: String(parsed.confirmedDecisions || ''),
             suggestedActions: String(parsed.suggestedActions || ''),
             aobAndClosing: String(parsed.aobAndClosing || ''),
             formattedMinutesText: String(parsed.formattedMinutesText || rawText),
-            verifiedAttendeesCount: attendanceDocs.length,
+            verifiedAttendeesCount: mergedPresentNames.length,
+            resolvedAgenda,
+            absentWithApologyCount: effectiveAbsentWithApology.length,
+            absentWithoutApologyCount: effectiveAbsentWithoutApology.length,
           },
         });
       } catch (err: unknown) {

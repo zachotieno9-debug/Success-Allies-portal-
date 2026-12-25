@@ -1,9 +1,9 @@
 {
   "appId": "allies_treasurer",
-  "versionCode": 2,
-  "versionName": "1.0.1",
-  "apkUrl": "https://github.com/zachotieno9-debug/Success-allies-apps/releases/download/v1.0.1/AlliesTreasurer.apk",
-  "releaseNotes": "Exact KSh 200/100/50 auto-posting, pending review & phone alerts for other amounts, request-category matching, and unique 4-digit receipt numbers.",
+  "versionCode": 3,
+  "versionName": "1.1.2",
+  "apkUrl": "https://github.com/zachotieno9-debug/Success-allies-apps/releases/download/v1.1.2/AlliesTreasurer.apk",
+  "releaseNotes": "Improved offline M-Pesa SMS queue, automatic sync on reconnect, and exact KSh 200/100/50 reconciliation.",
   "mandatory": false,
   "audience": "treasurer_only"
 }

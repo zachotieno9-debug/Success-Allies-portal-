@@ -1229,20 +1229,39 @@ export function runLocalSavaEngine(input: SavaLocalEngineInput): SavaEngineResul
       minutes: input.minutes,
     });
 
+    const isSwahiliQuery = /\b(habari|mkopo|akiba|kikomo|alama|kiswahili|swahili|naomba|niko|tarehe)\b/i.test(q);
+    const isShengQuery = /\b(sheng|nitaweza|msee|gani|saizi|saa hii|kukopa|mbogi|poa)\b/i.test(q);
+    const detectedLang = isShengQuery ? 'sheng' : isSwahiliQuery ? 'sw' : 'en';
+
     const lines: string[] = [];
     if (!assessment.eligible) {
       lines.push(WAITING_PERIOD_POLICY_MESSAGE);
       lines.push('');
+      if (detectedLang === 'sw') {
+        lines.push(
+          `Kiswahili: Ukomo wako wa mkopo sasa hivi ni KSh 0.00 kwa sababu mikopo ya Success Allies itaanza tarehe ${assessment.loanActivationDateIso} (26 Oktoba 2027). Akiba yako iliyothibitishwa (75%) ni ${formatKes(assessment.verifiedIndividualSavingsKes)}, na makadirio ya baadaye (simulation pekee) ni ${formatKes(assessment.recommendedCeilingKes)}.`
+        );
+      } else if (detectedLang === 'sheng') {
+        lines.push(
+          `Sheng: Saa hii loan limit yako bado ni KSh 0.00 ju official loan activation ni ${assessment.loanActivationDateIso} (26 October 2027). Lakini savings zako ni ${formatKes(assessment.verifiedIndividualSavingsKes)} na future simulation limit inaweza fika kama ${formatKes(assessment.recommendedCeilingKes)}.`
+        );
+      }
       lines.push('Your Current Verified Eligibility Countdown & Capacity Profile:');
+      lines.push(
+        `- Official Programme Activation Date: ${assessment.loanActivationDateIso} (26 October 2027 EAT) · Current Available Loan Limit: KSh 0.00`
+      );
       lines.push(
         `- Group Inaugural Date: ${assessment.groupStartDate} · Group 1-Year Eligibility Date: ${assessment.groupAnniversaryIso} (${assessment.groupMonthsCompleted}/12 months completed)`
       );
       lines.push(
         `- Your Join Date: ${assessment.joinedDate} · Your Individual 1-Year Date: ${assessment.memberAnniversaryIso} (${assessment.memberMonthsCompleted}/12 months completed · ${assessment.daysRemainingUntilEligible} day(s) remaining)`
       );
+      lines.push(
+        `- Future Estimated Eligibility (Simulation Only): ${formatKes(assessment.recommendedCeilingKes)}`
+      );
     } else {
       lines.push(
-        `You meet the 1-year group and personal tenure requirement (eligible since ${assessment.effectiveEligibilityDateIso}). Based on current records, your conservative recommended loan benchmark is ${formatKes(assessment.recommendedCeilingKes)}.`
+        `You meet the 1-year group and personal tenure requirement (eligible since ${assessment.effectiveEligibilityDateIso}). Based on current records, your Current Available Loan Limit is ${formatKes(assessment.currentAvailableLoanLimitKes)}.`
       );
     }
 

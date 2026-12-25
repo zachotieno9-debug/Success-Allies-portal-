@@ -30,9 +30,10 @@ export const REPAYMENT_FREQUENCIES: Array<{ value: RepaymentFrequency; label: st
 
 export const CONFIRMED_INAUGURAL_DATE_ISO = '2026-10-26';
 export const OFFICIAL_GROUP_START_DATE_ISO = '2027-01-04';
+export const OFFICIAL_LOAN_ACTIVATION_DATE_ISO = '2027-10-26';
 
 export const WAITING_PERIOD_POLICY_MESSAGE =
-  'Thank you for your interest in a Success Allies loan. According to our group policy, loan eligibility will begin only after the group has completed one full year of operation and the individual member has also completed one full year of membership. You may continue building your savings and contribution history while waiting for eligibility.';
+  'Thank you for your interest in a Success Allies loan. According to our group policy, loan eligibility will begin only after the group has completed one full year of operation and the individual member has also completed one full year of membership (official loan programme activation: 26 October 2027). You may continue building your savings and contribution history while waiting for eligibility.';
 
 /**
  * Normalizes group policy defaults and upgrades empty or legacy '2026-01-05' placeholders
@@ -54,9 +55,16 @@ export function normalizeEffectiveGroupConfig(
       ? config.loanInterestRatePercent
       : 3;
 
+  const parsedActivation = parseIsoDateParts(config.loanActivationDateIso);
+  const effectiveActivationDate = parsedActivation
+    ? config.loanActivationDateIso!.trim().slice(0, 10)
+    : OFFICIAL_LOAN_ACTIVATION_DATE_ISO;
+
   return {
     ...config,
     groupStartDate: effectiveStartDate,
+    loanActivationDateIso: effectiveActivationDate,
+    loanActivationChangeReason: config.loanActivationChangeReason || '',
     loanEligibilityMonths: config.loanEligibilityMonths > 0 ? config.loanEligibilityMonths : 12,
     loanInterestConfigured: true,
     loanInterestRatePercent: effectiveRate,
@@ -510,6 +518,9 @@ export interface MemberLoanAssessment {
   affordabilityBasedMaxKes: number;
   formallyApprovedCeilingKes: number;
   recommendedCeilingKes: number;
+  currentAvailableLoanLimitKes: number;
+  loanActivationDateIso: string;
+  isLoanProgrammeActive: boolean;
   ceilingDisclaimer: string;
   rating: SavaLoanRatingBreakdown;
 }
@@ -526,13 +537,18 @@ export function evaluateLoanEligibility(
   groupAnniversaryIso: string;
   memberAnniversaryIso: string;
   effectiveEligibilityDateIso: string;
+  loanActivationDateIso: string;
+  isLoanProgrammeActive: boolean;
   daysRemaining: number;
   note: string;
   waitingPeriodMessage: string;
 } {
   const effectiveConfig = normalizeEffectiveGroupConfig(groupConfig);
-  const asOf = asOfDateIso || new Date().toISOString().slice(0, 10);
+  const asOf = (asOfDateIso || getTodayNairobiIso()).slice(0, 10);
   const required = effectiveConfig.loanEligibilityMonths || 12;
+  const loanActivationDateIso =
+    effectiveConfig.loanActivationDateIso || OFFICIAL_LOAN_ACTIVATION_DATE_ISO;
+  const isLoanProgrammeActive = asOf >= loanActivationDateIso;
 
   const groupStart = effectiveConfig.groupStartDate || OFFICIAL_GROUP_START_DATE_ISO;
   const effectiveMemberStart =
@@ -554,6 +570,11 @@ export function evaluateLoanEligibility(
       ? memberAnniversaryIso
       : groupAnniversaryIso;
 
+  const overallUnlockIso =
+    effectiveEligibilityDateIso > loanActivationDateIso
+      ? effectiveEligibilityDateIso
+      : loanActivationDateIso;
+
   if (groupMonths === null) {
     return {
       eligible: false,
@@ -563,8 +584,10 @@ export function evaluateLoanEligibility(
       groupAnniversaryIso,
       memberAnniversaryIso,
       effectiveEligibilityDateIso,
-      daysRemaining: 365,
-      note: `Requires ${required} full months of group operation and ${required} full months of member tenure before loan eligibility.`,
+      loanActivationDateIso,
+      isLoanProgrammeActive,
+      daysRemaining: Math.max(0, daysBetweenIso(asOf, overallUnlockIso)),
+      note: `Loan programme activates on ${loanActivationDateIso}. Requires ${required} full months of group operation and ${required} full months of member tenure before loan eligibility.`,
       waitingPeriodMessage: WAITING_PERIOD_POLICY_MESSAGE,
     };
   }
@@ -578,18 +601,21 @@ export function evaluateLoanEligibility(
       groupAnniversaryIso,
       memberAnniversaryIso: 'Pending join date',
       effectiveEligibilityDateIso: groupAnniversaryIso,
-      daysRemaining: Math.max(0, daysBetweenIso(asOf, groupAnniversaryIso)),
-      note: `Group completed ${groupMonths}/${required} months (eligible ${groupAnniversaryIso}). Member join date must also be confirmed to complete 1 full year.`,
+      loanActivationDateIso,
+      isLoanProgrammeActive,
+      daysRemaining: Math.max(0, daysBetweenIso(asOf, overallUnlockIso)),
+      note: `Group completed ${groupMonths}/${required} months (anniversary ${groupAnniversaryIso}; official programme activation ${loanActivationDateIso}). Member join date must also be confirmed to complete 1 full year.`,
       waitingPeriodMessage: WAITING_PERIOD_POLICY_MESSAGE,
     };
   }
 
   const effectiveMonths = Math.min(groupMonths, memberMonths);
   const eligible =
+    isLoanProgrammeActive &&
     groupMonths >= required &&
     memberMonths >= required &&
-    asOf >= effectiveEligibilityDateIso;
-  const daysRemaining = eligible ? 0 : Math.max(0, daysBetweenIso(asOf, effectiveEligibilityDateIso));
+    asOf >= overallUnlockIso;
+  const daysRemaining = eligible ? 0 : Math.max(0, daysBetweenIso(asOf, overallUnlockIso));
   const memberTenureBasis = effectiveMemberStart || groupStart;
 
   return {
@@ -600,10 +626,14 @@ export function evaluateLoanEligibility(
     groupAnniversaryIso,
     memberAnniversaryIso,
     effectiveEligibilityDateIso,
+    loanActivationDateIso,
+    isLoanProgrammeActive,
     daysRemaining,
     note: eligible
-      ? `Eligibility met on ${effectiveEligibilityDateIso} (Group: ${groupMonths} mos since ${groupStart}; Member: ${memberMonths} mos since ${memberTenureBasis}).`
-      : `Not yet eligible (${daysRemaining} day(s) left until ${effectiveEligibilityDateIso}). Group: ${groupMonths}/${required} mos since ${groupStart}; Member: ${memberMonths}/${required} mos since ${memberTenureBasis}.`,
+      ? `Eligibility met on ${overallUnlockIso} (Group: ${groupMonths} mos since ${groupStart}; Member: ${memberMonths} mos since ${memberTenureBasis}).`
+      : !isLoanProgrammeActive
+        ? `Loan disbursements begin on ${loanActivationDateIso} (${Math.max(0, daysBetweenIso(asOf, loanActivationDateIso))} day(s) remaining). Current available loan limit: KSh 0.00.`
+        : `Not yet eligible (${daysRemaining} day(s) left until ${overallUnlockIso}). Group: ${groupMonths}/${required} mos since ${groupStart}; Member: ${memberMonths}/${required} mos since ${memberTenureBasis}.`,
     waitingPeriodMessage: eligible ? '' : WAITING_PERIOD_POLICY_MESSAGE,
   };
 }
@@ -620,7 +650,7 @@ export function assessMemberLoanCapacity(params: {
   asOfDateIso?: string;
 }): MemberLoanAssessment {
   const effectiveConfig = normalizeEffectiveGroupConfig(params.groupConfig, params.minutes);
-  const asOf = params.asOfDateIso || new Date().toISOString().slice(0, 10);
+  const asOf = (params.asOfDateIso || getTodayNairobiIso()).slice(0, 10);
   const elig = evaluateLoanEligibility(effectiveConfig, params.member.joinedDate, asOf);
 
   const memberSummary = computeMemberFinancialSummary(
@@ -767,15 +797,21 @@ export function assessMemberLoanCapacity(params: {
       : savingsBasedMaxKes;
 
   const formallyApprovedCeilingKes = effectiveConfig.formallyApprovedLoanCeilingKes || 0;
+  const remainingIndividualExposureCapKes = Math.max(
+    0,
+    Math.floor(savingsBasedMaxKes - memberSummary.outstandingLoanKes)
+  );
 
   const candidateCaps = [
     savingsBasedMaxKes,
     availableUncommittedFunds,
+    remainingIndividualExposureCapKes,
     ...(declaredMonthly > 0 ? [affordabilityBasedMaxKes] : []),
     ...(formallyApprovedCeilingKes > 0 ? [formallyApprovedCeilingKes] : []),
   ];
 
   const recommendedCeilingKes = Math.max(0, Math.floor(Math.min(...candidateCaps)));
+  const currentAvailableLoanLimitKes = elig.eligible ? recommendedCeilingKes : 0;
 
   return {
     memberUid: params.member.uid,
@@ -802,7 +838,10 @@ export function assessMemberLoanCapacity(params: {
     affordabilityBasedMaxKes,
     formallyApprovedCeilingKes,
     recommendedCeilingKes,
-    ceilingDisclaimer: `Provisional maximum uses ${multiplier}x verified individual savings (proposed pending formal group approval), capped by available uncommitted group funds (${formatKes(availableUncommittedFunds)})${formallyApprovedCeilingKes > 0 ? ` and formally approved group ceiling (${formatKes(formallyApprovedCeilingKes)})` : ''}.`,
+    currentAvailableLoanLimitKes,
+    loanActivationDateIso: elig.loanActivationDateIso,
+    isLoanProgrammeActive: elig.isLoanProgrammeActive,
+    ceilingDisclaimer: `${elig.isLoanProgrammeActive ? 'Active' : `Pre-activation simulation (current limit KSh 0.00 until ${elig.loanActivationDateIso})`}: 5-ceiling cap uses min of ${multiplier}x verified individual savings (${formatKes(savingsBasedMaxKes)}), affordability, available uncommitted funds (${formatKes(availableUncommittedFunds)}), remaining individual exposure (${formatKes(remainingIndividualExposureCapKes)})${formallyApprovedCeilingKes > 0 ? `, and approved policy cap (${formatKes(formallyApprovedCeilingKes)})` : ''}.`,
     rating,
   };
 }
