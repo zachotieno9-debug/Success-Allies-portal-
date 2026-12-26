@@ -1,0 +1,54 @@
+name: Fortnightly Monday Connect Dispatch
+
+# Free-tier scheduler using GitHub Actions (UTC = EAT - 3h):
+# - 05:10 UTC = 08:10 AM EAT (generate meeting link + post day's agenda)
+# - 17:30 UTC = 08:30 PM EAT (evening reminder with same link + agenda)
+# - 18:00 UTC = 09:00 PM EAT (link activation notice; sitting begins 9:10 PM EAT)
+on:
+  schedule:
+    - cron: '10 5 * * 1'
+    - cron: '30 17 * * 1'
+    - cron: '0 18 * * 1'
+  workflow_dispatch:
+    inputs:
+      wave:
+        description: 'Optional wave override for manual test (08:10_EAT, 20:30_EAT, 21:00_EAT)'
+        required: false
+        default: ''
+      dryRun:
+        description: 'Dry run without writing to Firestore'
+        required: false
+        type: boolean
+        default: true
+
+jobs:
+  dispatch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Trigger Success Allies Scheduled Dispatch Endpoint
+        env:
+          CONNECT_BACKEND_URL: ${{ secrets.CONNECT_BACKEND_URL }}
+          CONNECT_DISPATCH_SECRET: ${{ secrets.CONNECT_DISPATCH_SECRET }}
+          INPUT_WAVE: ${{ github.event.inputs.wave }}
+          INPUT_DRY_RUN: ${{ github.event.inputs.dryRun }}
+        run: |
+          if [ -z "$CONNECT_BACKEND_URL" ] || [ -z "$CONNECT_DISPATCH_SECRET" ]; then
+            echo "Set CONNECT_BACKEND_URL and CONNECT_DISPATCH_SECRET in GitHub Repository Secrets."
+            exit 1
+          fi
+          TARGET_URL="${CONNECT_BACKEND_URL%/}/api/connect/run-scheduled-dispatch"
+          PAYLOAD='{}'
+          if [ -n "$INPUT_WAVE" ]; then
+            DRY="true"
+            if [ "$INPUT_DRY_RUN" = "false" ]; then DRY="false"; fi
+            PAYLOAD="{\"wave\":\"$INPUT_WAVE\",\"dryRun\":$DRY}"
+          elif [ "$INPUT_DRY_RUN" = "true" ]; then
+            PAYLOAD='{"dryRun":true}'
+          fi
+          echo "Calling $TARGET_URL"
+          curl --fail-with-body --retry 3 --retry-delay 10 --max-time 60 \
+            -X POST "$TARGET_URL" \
+            -H "Authorization: Bearer $CONNECT_DISPATCH_SECRET" \
+            -H "Content-Type: application/json" \
+            -d "$PAYLOAD"

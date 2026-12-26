@@ -10,7 +10,8 @@ export interface Approved2027MeetingSlot {
   title: string;
   phaseLabel: string;
   notificationEatTime: string; // 08:10 AM EAT (automated agenda + link + Allies Dispatch SMS)
-  secondNoticeEatTime: string; // 09:00 PM EAT (final meeting link + agenda reminder)
+  midNoticeEatTime: string; // 08:30 PM EAT (evening reminder with same agenda + link)
+  secondNoticeEatTime: string; // 09:00 PM EAT (final meeting link + agenda reminder; link activates)
   startEatTime: string; // 21:10 EAT (9:10 PM EAT official meeting start)
   checkInOpenEatTime: string; // 19:00 EAT
   cutoffEatTime: string; // 21:15 EAT
@@ -594,6 +595,7 @@ export function generate2027ApprovedSchedule(): Approved2027MeetingSlot[] {
       title: topic.title,
       phaseLabel: topic.phaseLabel,
       notificationEatTime: '08:10 AM EAT',
+      midNoticeEatTime: '08:30 PM EAT',
       secondNoticeEatTime: '09:00 PM EAT',
       startEatTime: '21:10 EAT',
       checkInOpenEatTime: '19:00 EAT',
@@ -689,12 +691,12 @@ export function build2027FortnightlyMeetingsIcs(params: {
     'DTEND:20270104T191000Z',
     'RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=MO;UNTIL=20280327T235959Z',
     'SUMMARY:Success Allies Fortnightly Meeting (9:10 PM EAT)',
-    `DESCRIPTION:Success Allies Fortnightly Monday Meeting every 14 days from 4 Jan 2027 through 27 Mar 2028 (33 sequenced agendas) at 9:10 PM EAT. 8:10 AM EAT agenda & link notice + SMS, 7:00 PM EAT check-in, 9:00 PM EAT final link & agenda drop. Connect/Meet: ${meet} · Portal: ${portal}`,
+    `DESCRIPTION:Success Allies Fortnightly Monday Meeting every 14 days from 4 Jan 2027 through 27 Mar 2028 (33 sequenced agendas) at 9:10 PM EAT. 8:10 AM EAT agenda & link notice + SMS, 8:30 PM EAT evening reminder, 9:00 PM EAT link activation & final call. Connect/Meet: ${meet} · Portal: ${portal}`,
     `URL:${portal}`,
     // 8:10 AM EAT morning agenda & link notice (13 hours before 9:10 PM EAT)
     'BEGIN:VALARM',
     'ACTION:DISPLAY',
-    'DESCRIPTION:8:10 AM EAT: Success Allies fortnightly meeting tonight at 9:10 PM EAT. Review uploaded agenda & meeting link on Portal/AllyMember.',
+    'DESCRIPTION:8:10 AM EAT: Success Allies fortnightly meeting tonight at 9:10 PM EAT. Review uploaded agenda & meeting link (activates 9:00 PM EAT) on Portal/AllyMember.',
     'TRIGGER:-PT13H',
     'END:VALARM',
     // 7:00 PM EAT check-in alarm (130 minutes before 9:10 PM EAT)
@@ -703,10 +705,16 @@ export function build2027FortnightlyMeetingsIcs(params: {
     'DESCRIPTION:7:00 PM EAT: Attendance check-in is now open for tonight 9:10 PM EAT meeting.',
     'TRIGGER:-PT130M',
     'END:VALARM',
-    // 9:00 PM EAT final reminder & link drop (10 minutes before 9:10 PM EAT start)
+    // 8:30 PM EAT evening agenda & link reminder (40 minutes before 9:10 PM EAT)
     'BEGIN:VALARM',
     'ACTION:DISPLAY',
-    'DESCRIPTION:9:00 PM EAT: Meeting starts in 10 minutes (9:10 PM EAT). Open agenda & join link now!',
+    'DESCRIPTION:8:30 PM EAT: Fortnightly meeting starts at 9:10 PM EAT. Review agenda now; link activates at 9:00 PM EAT.',
+    'TRIGGER:-PT40M',
+    'END:VALARM',
+    // 9:00 PM EAT final reminder & link activation (10 minutes before 9:10 PM EAT start)
+    'BEGIN:VALARM',
+    'ACTION:DISPLAY',
+    'DESCRIPTION:9:00 PM EAT: Meeting link is now ACTIVE! Meeting starts in 10 minutes (9:10 PM EAT).',
     'TRIGGER:-PT10M',
     'END:VALARM',
     'END:VEVENT',

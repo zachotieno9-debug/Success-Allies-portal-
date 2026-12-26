@@ -495,13 +495,16 @@ function searchKnowledgeAndMinutes(input: SavaLocalEngineInput): {
   );
   for (const m of visibleMinutes) {
     candidates.push({
-      sourceLabel: `Approved Minutes ${m.meetingNumber} (${m.meetingDate})`,
+      sourceLabel: `Binding Approved Policy — Minutes ${m.meetingNumber} (${m.meetingDate})`,
       heading: m.meetingTitle,
       content: [
         `Meeting Date: ${m.meetingDate} (${m.meetingTime}) · Venue: ${m.venue}`,
         `Present: ${m.attendeesList}`,
         m.apologiesList ? `Apologies: ${m.apologiesList}` : '',
-        `Resolutions: ${m.resolutions}`,
+        m.openingPrayerBy ? `Opening Prayer: ${m.openingPrayerBy}` : '',
+        m.closingPrayerBy ? `Closing Prayer: ${m.closingPrayerBy}` : '',
+        `Binding Resolutions: ${m.resolutions}`,
+        m.aob ? `AOB: ${m.aob}` : '',
         `Notes: ${m.discussionNotes}`,
       ]
         .filter(Boolean)

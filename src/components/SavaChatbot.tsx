@@ -2036,13 +2036,16 @@ ${roleContextParts.join('\n')}`;
         const receiptNum = await postContributionWithLedger({
           memberUid: targetMember.uid,
           memberName: targetMember.displayName,
+          memberCode: targetMember.memberCode,
           weekDate: mpesaDate,
           totalAmountKes: amt,
           config: groupConfig,
           storageAccountLabel: mpesaStorageLabel,
           referenceCode: mpesaCode.trim().toUpperCase(),
+          paymentMethod: 'M-Pesa',
           notes: notesMerged || 'Posted via SAVA M-Pesa SMS Wizard',
           actor: userAccount,
+          directory: approvedMembers,
         });
 
         const { growthAllocationKes, savingsAllocationKes } = calculateContributionSplit(
@@ -2056,11 +2059,14 @@ ${roleContextParts.join('\n')}`;
           transactionId: mpesaCode.trim().toUpperCase(),
           memberUid: targetMember.uid,
           memberName: targetMember.displayName,
+          memberCode: targetMember.memberCode,
           category: 'Weekly Contribution',
           amountKes: amt,
           growthSplitKes: growthAllocationKes,
           savingsSplitKes: savingsAllocationKes,
           storageAccountLabel: mpesaStorageLabel,
+          paymentMethod: 'M-Pesa',
+          mpesaReference: mpesaCode.trim().toUpperCase(),
           manualEntryNotice:
             'Manually recorded by Treasurer; not automatically verified via bank/M-Shwari API.',
           issuedByUid: userAccount.uid,

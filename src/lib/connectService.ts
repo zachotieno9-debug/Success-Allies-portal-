@@ -227,7 +227,12 @@ export async function generateConnectSavaMinutesApi(params: {
   meetingId: string;
   transcriptText: string;
   aiConsentConfirmed: boolean;
-}): Promise<{ model: string; draft: ConnectSavaMinutesDraft }> {
+}): Promise<{
+  model: string;
+  fallbackUsed?: boolean;
+  fallbackReason?: string;
+  draft: ConnectSavaMinutesDraft;
+}> {
   return connectFetch('/api/connect/sava-minutes', {
     method: 'POST',
     body: params,
@@ -516,6 +521,9 @@ export async function saveConnectTranscriptAndMinutesDraft(params: {
   attendanceRecords?: AttendanceCheckInRecord[];
   meetingResponses?: MeetingResponseRecord[];
   apologiesOverrideText?: string;
+  openingPrayerBy?: string;
+  closingPrayerBy?: string;
+  memberActivities?: string[];
 }): Promise<string> {
   const directory = params.directory || [];
   const existingMeetings = params.existingMeetings || [];
@@ -525,6 +533,12 @@ export async function saveConnectTranscriptAndMinutesDraft(params: {
 
   const meetingCode = generateNextMeetingCode(existingMeetings, existingMinutes);
   const minuteStatus = params.submitForChairpersonApproval ? 'submitted' : 'draft';
+  const resolvedOpeningPrayer = (params.openingPrayerBy || '').trim().slice(0, 80);
+  const resolvedClosingPrayer = (params.closingPrayerBy || '').trim().slice(0, 80);
+  const activityNotes =
+    Array.isArray(params.memberActivities) && params.memberActivities.length > 0
+      ? `\n\nMember Activities:\n${params.memberActivities.map((a) => `- ${a}`).join('\n')}`
+      : '';
 
   // Merge Chairperson attendance check-ins + RSVPs/Apologies + Online Connect attendance
   const approvedMembers = directory.filter((d) => d.status === 'approved');
@@ -571,8 +585,8 @@ export async function saveConnectTranscriptAndMinutesDraft(params: {
         status: params.meeting.status === 'ended' ? 'completed' : 'scheduled',
         chairpersonName: chairName,
         secretaryName: secName,
-        openingPrayerBy: 'Member in attendance',
-        closingPrayerBy: 'Member in attendance',
+        openingPrayerBy: resolvedOpeningPrayer || 'Not recorded',
+        closingPrayerBy: resolvedClosingPrayer || 'Not recorded',
         agenda: params.meeting.agenda || params.meeting.title,
         attendeesCount: Math.min(100, combinedPresentNames.length),
         apologiesNote: apologiesList.slice(0, 500),
@@ -590,13 +604,13 @@ export async function saveConnectTranscriptAndMinutesDraft(params: {
     venue: 'Success Allies Connect (Live Video)',
     attendeesList,
     apologiesList,
-    openingPrayerBy: 'Member in attendance',
+    openingPrayerBy: resolvedOpeningPrayer,
     agendaItems: params.meeting.agenda || params.meeting.title,
-    discussionNotes: params.meetingSummary || params.formattedMinutesText,
+    discussionNotes: `${params.meetingSummary || params.formattedMinutesText}${activityNotes}`,
     resolutions: params.confirmedDecisions || 'Refer to approved discussion notes.',
     aob: `${params.aobAndClosing || 'None'}\n\nAction Items:\n${params.suggestedActions || 'None'}`.trim(),
     closingNote: `Online Connect session adjourned (${params.meeting.scheduledDate}).`,
-    closingPrayerBy: 'Member in attendance',
+    closingPrayerBy: resolvedClosingPrayer,
     authoredByName: params.user.displayName,
   });
 
@@ -611,9 +625,9 @@ export async function saveConnectTranscriptAndMinutesDraft(params: {
       venue: 'Success Allies Connect (Live Video)',
       attendeesList,
       apologiesList,
-      openingPrayerBy: 'Member in attendance',
+      openingPrayerBy: resolvedOpeningPrayer || 'Not recorded',
       agendaItems: params.meeting.agenda || params.meeting.title,
-      discussionNotes: `${params.meetingSummary}\n\n--- Secretary / SAVA Draft Notes ---\n${params.formattedMinutesText}`.slice(
+      discussionNotes: `${params.meetingSummary}${activityNotes}\n\n--- Secretary / SAVA Draft Notes ---\n${params.formattedMinutesText}`.slice(
         0,
         3950
       ),
@@ -623,7 +637,7 @@ export async function saveConnectTranscriptAndMinutesDraft(params: {
         1450
       ),
       closingNote: `Online Connect session adjourned (${params.meeting.scheduledDate}).`,
-      closingPrayerBy: 'Member in attendance',
+      closingPrayerBy: resolvedClosingPrayer || 'Not recorded',
       formattedDocument: (params.formattedMinutesText.trim() || canonicalFormattedDoc).slice(0, 7900),
       status: minuteStatus,
       rejectionReason: '',

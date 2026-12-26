@@ -72,7 +72,7 @@ async function generatePublicWhatsAppSavaReply(
   const deterministicFallback = [
     'Hello from *Success Allies Virtual Assistant (SAVA)*.',
     '• Portal: https://success-allies-2026-za.web.app',
-    '• 2027 Meetings: Fortnightly Mondays starting 4 Jan 2027 at 21:00 EAT (7:00 AM EAT agenda & link alert; check-in opens 19:00 EAT).',
+    '• 2027 Meetings: Fortnightly Mondays starting 4 Jan 2027 at 21:10 EAT (agenda & link dispatch at 8:10 AM, 8:30 PM & 9:00 PM EAT; link activates 9:00 PM EAT; check-in opens 19:00 EAT).',
     '• Weekly Contribution: KSh 200 (25% Group Growth / 75% Individual Savings).',
     '• Loan Eligibility: Unlocks after 1 full year anniversary (26 Oct 2027), powered privately by your 6-month financial SMS behavior inside AllyMember.',
     'For personal account queries, sign in at https://success-allies-2026-za.web.app.',
@@ -87,7 +87,7 @@ async function generatePublicWhatsAppSavaReply(
     'STRICT NON-DISCLOSURE RULES:',
     '- NEVER disclose or invent individual member names, phone numbers, savings balances, loan amounts, receipts, or private SMS metrics.',
     '- NEVER discuss unrelated topics outside Success Allies welfare group operations.',
-    '- Approved public facts only: Official portal is https://success-allies-2026-za.web.app. Meetings in 2027 run fortnightly on Mondays starting 2027-01-04 at 21:00 EAT (27 total scheduled dates including Dec 27 annual review), with 7:00 AM EAT agenda notifications and check-in opening at 7:00 PM EAT. Weekly contribution target is KSh 200 (25% Group Growth / 75% Individual Savings). Group was founded 26 Oct 2026; 1-year anniversary loan unlock is 26 Oct 2027. Keep replies under 700 characters and direct private balance questions to the authenticated portal.',
+    '- Approved public facts only: Official portal is https://success-allies-2026-za.web.app. Meetings in 2027–Q1 2028 run fortnightly on Mondays starting 2027-01-04 at 21:10 EAT (33 scheduled sequenced sittings through 2028-03-27). The automated agenda and meeting link dispatch at 8:10 AM EAT, 8:30 PM EAT, and 9:00 PM EAT; auto-generated meeting links stay locked until 9:00 PM EAT (early entry from 9:00 PM EAT for 9:10 PM EAT start); check-in opens at 7:00 PM EAT. Weekly contribution target is KSh 200 (25% Group Growth / 75% Individual Savings). Keep replies under 700 characters and direct private balance questions to the authenticated portal.',
   ].join('\n');
 
   const ai = new GoogleGenAI({

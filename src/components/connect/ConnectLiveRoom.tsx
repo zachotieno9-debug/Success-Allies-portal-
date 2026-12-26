@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type MouseEvent } from 'react';
 import {
   ConnectionQuality,
   ConnectionState,
   LocalAudioTrack,
   LocalVideoTrack,
+  RemoteAudioTrack,
   Room,
   RoomEvent,
   Track,
@@ -12,6 +13,7 @@ import {
   type RemoteTrackPublication,
 } from 'livekit-client';
 import {
+  Activity,
   AlertTriangle,
   Camera,
   Captions,
@@ -21,6 +23,7 @@ import {
   Copy,
   Film,
   Hand,
+  Headphones,
   Lock,
   MessageSquare,
   Mic,
@@ -46,6 +49,7 @@ import {
   Video,
   VideoOff,
   Volume2,
+  VolumeX,
   Wifi,
   X,
 } from 'lucide-react';
@@ -59,14 +63,56 @@ import type {
   UserAccount,
 } from '../../types/portal';
 import {
+  buildAllyMemberAudioAssistUri,
   buildAllyMemberPipUri,
-  buildAllyMemberScreenShareUri,
+  buildAllyMemberPresentUri,
+  observeExternalAppLaunch,
   openAllyMemberPresentationBridge,
 } from '../../lib/companionApps';
+import {
+  AdaptiveSpeechLevelProcessor,
+  AudioRecoveryGuard,
+  classifyLocalAudioHealth,
+  classifyMicSignal,
+  classifyRemoteParticipantAudio,
+  clampSafeVolume,
+  computeEffectivePlaybackVolume,
+  computeReceiverStatsDelta,
+  computeSafeAdaptiveMicGain,
+  computeSenderStatsDelta,
+  CONNECT_AUDIO_CAPTURE_DEFAULTS,
+  CONNECT_AUDIO_PUBLISH_DEFAULTS,
+  CONNECT_VIDEO_CAPTURE_DEFAULTS,
+  deduplicateRemoteAudioTracks,
+  detectZeroPacketMediaStall,
+  isAllyMemberCompanionForUser,
+  MASTER_VOLUME_STORAGE_KEY,
+  parseParticipantMetadata,
+  PREFERRED_MIC_STORAGE_KEY,
+  PREFERRED_SPEAKER_STORAGE_KEY,
+  readStoredAudioPreference,
+  readStoredNumberPreference,
+  readStoredParticipantVolumes,
+  resolveNextMicOwnership,
+  saveStoredAudioPreference,
+  saveStoredParticipantVolumes,
+  shouldTriggerHoldOnTrackEnd,
+  summarizeRemoteAudioIssues,
+  toReceiverSnapshot,
+  toSenderSnapshot,
+  type AudioQualityTier,
+  type LocalAudioDiagnostics,
+  type MicLevelSample,
+  type MicOwnershipState,
+  type ParticipantAudioDiagnostics,
+  type ReceiverAudioSnapshot,
+  type SenderAudioSnapshot,
+} from '../../lib/connectAudioEngine';
 import {
   computeConnectMeetingCountdown,
   CONNECT_QUICK_REACTIONS,
   detectBrowserScreenShareSupport,
+  evaluateConnectMeetingActivationGate,
   evaluateRecordingConsentGate,
   setConnectMeetingKeepAlive,
   type ConnectFloatingReaction,
@@ -76,6 +122,7 @@ import {
   executeConnectControlApi,
   fetchLiveKitRoomTokenApi,
   leaveConnectMeetingApi,
+  notifySecretaryConnectMinutesReady,
   recordConnectAttendanceJoin,
   recordConnectAttendanceLeave,
   sendConnectChatMessage,
@@ -84,6 +131,10 @@ import {
   upsertConnectConsent,
   upsertConnectParticipantState,
 } from '../../lib/connectService';
+import {
+  isWithinExternalAppLaunchWindow,
+  markExternalAppLaunchWindow,
+} from '../../lib/portalService';
 
 interface ConnectLiveRoomProps {
   meeting: ConnectMeetingRecord;
@@ -96,10 +147,18 @@ interface ConnectLiveRoomProps {
   onOpenSavaMinutes: (meeting: ConnectMeetingRecord, capturedTranscript?: string) => void;
 }
 
+interface RemoteAudioDescriptor {
+  track: RemoteTrack;
+  trackSid: string;
+  participantIdentity: string;
+  source: Track.Source;
+}
+
 interface RemoteTileState {
   identity: string;
   name: string;
   role: string;
+  companionApp?: string;
   cameraTrack: RemoteTrack | null;
   screenTrack: RemoteTrack | null;
   audioTracks: RemoteTrack[];
@@ -169,11 +228,6 @@ function RemoteVideoCanvas({
   );
 }
 
-/**
- * Normalizes and levels incoming remote participant audio using a Web Audio
- * highpass + dynamic range compressor + gain stage so soft speakers are boosted
- * cleanly and loud peaks never blast listeners, with clean fallback to raw <audio>.
- */
 let sharedConnectAudioCtx: AudioContext | null = null;
 
 function getSharedConnectAudioContext(): AudioContext | null {
@@ -183,62 +237,104 @@ function getSharedConnectAudioContext(): AudioContext | null {
     (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
   if (!AudioCtx) return null;
   try {
+    // Prefer native hardware sample rate first so 16kHz Bluetooth HFP and 44.1kHz/48kHz
+    // Android outputs do not suffer forced software resampling glitches.
     if (!sharedConnectAudioCtx || sharedConnectAudioCtx.state === 'closed') {
-      sharedConnectAudioCtx = new AudioCtx();
+      sharedConnectAudioCtx = new AudioCtx({ latencyHint: 'interactive' });
     }
     return sharedConnectAudioCtx;
   } catch {
-    return null;
+    try {
+      if (!sharedConnectAudioCtx || sharedConnectAudioCtx.state === 'closed') {
+        sharedConnectAudioCtx = new AudioCtx();
+      }
+      return sharedConnectAudioCtx;
+    } catch {
+      return null;
+    }
   }
 }
 
 /**
- * Direct Remote Audio Renderer: attaches LiveKit's remote audio track directly
- * to a real <audio> element instead of piping remote WebRTC tracks through a
- * Web Audio MediaStreamDestinationNode (which produces silence on many Android
- * Chrome and mobile Safari builds).
+ * Stable Direct Remote Audio Renderer:
+ * - Attaches LiveKit's remote audio track directly to a real <audio> element
+ *   (avoiding MediaStreamDestinationNode which silences Android Chrome/Safari).
+ * - Uses refs for callbacks so parent 1-second timer updates NEVER detach/re-attach tracks.
+ * - Enforces safe [0, 1] effective volume (master * participant) without recreating the element.
  */
 function RemoteAudioElement({
   track,
+  participantIdentity,
   sinkId,
   muted,
-  gainBoost,
+  volume,
   onPlaybackBlocked,
+  onRegisterElement,
 }: {
   track: RemoteTrack;
+  participantIdentity: string;
   sinkId: string;
   muted: boolean;
-  gainBoost: number;
+  volume: number;
   onPlaybackBlocked?: () => void;
+  onRegisterElement?: (trackKey: string, el: HTMLAudioElement | null) => void;
 }) {
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const blockedCbRef = useRef(onPlaybackBlocked);
+  const registerCbRef = useRef(onRegisterElement);
+  const mutedRef = useRef(muted);
+  const volumeRef = useRef(volume);
+  const sinkIdRef = useRef(sinkId);
+  const prevSinkIdRef = useRef('');
 
+  useEffect(() => {
+    blockedCbRef.current = onPlaybackBlocked;
+  }, [onPlaybackBlocked]);
+
+  useEffect(() => {
+    registerCbRef.current = onRegisterElement;
+  }, [onRegisterElement]);
+
+  useEffect(() => {
+    mutedRef.current = muted;
+    volumeRef.current = volume;
+  }, [muted, volume]);
+
+  useEffect(() => {
+    sinkIdRef.current = sinkId;
+  }, [sinkId]);
+
+  // 1. Attach & detach ONLY when the underlying LiveKit RemoteTrack changes
   useEffect(() => {
     const el = audioRef.current as
       | (HTMLAudioElement & { setSinkId?: (id: string) => Promise<void> })
       | null;
     if (!el) return;
 
+    const trackKey = track.sid || track.mediaStreamTrack?.id || participantIdentity;
     track.attach(el);
-    el.muted = muted;
-    el.volume = muted ? 0 : 1.0;
     el.setAttribute('playsinline', 'true');
+    el.muted = mutedRef.current;
+    el.volume = mutedRef.current ? 0 : clampSafeVolume(volumeRef.current, 0.9);
+    registerCbRef.current?.(trackKey, el);
 
-    if (sinkId && typeof el.setSinkId === 'function') {
-      void el.setSinkId(sinkId).catch(() => undefined);
+    if (sinkIdRef.current && typeof el.setSinkId === 'function') {
+      void el.setSinkId(sinkIdRef.current).catch(() => undefined);
     }
 
-    const playPromise = el.play();
-    if (playPromise && typeof playPromise.catch === 'function') {
-      playPromise.catch(() => {
-        onPlaybackBlocked?.();
-      });
+    if (!mutedRef.current) {
+      const playPromise = el.play();
+      if (playPromise && typeof playPromise.catch === 'function') {
+        playPromise.catch(() => {
+          blockedCbRef.current?.();
+        });
+      }
     }
 
     const handleTrackUnmute = () => {
-      if (!muted) {
+      if (!mutedRef.current) {
         void el.play().catch(() => {
-          onPlaybackBlocked?.();
+          blockedCbRef.current?.();
         });
       }
     };
@@ -247,38 +343,77 @@ function RemoteAudioElement({
 
     return () => {
       mediaTrack?.removeEventListener('unmute', handleTrackUnmute);
+      registerCbRef.current?.(trackKey, null);
       track.detach(el);
     };
-  }, [gainBoost, muted, onPlaybackBlocked, sinkId, track]);
+  }, [participantIdentity, track]);
 
+  // 2. Apply volume & mute updates in-place without touching track attachment
   useEffect(() => {
     const el = audioRef.current;
     if (!el) return;
-    el.muted = muted;
-    el.volume = muted ? 0 : 1.0;
-    el.setAttribute('playsinline', 'true');
-    if (!muted && el.paused) {
+    const safeVol = clampSafeVolume(volume, 0.9);
+    el.muted = muted || safeVol <= 0;
+    el.volume = muted ? 0 : safeVol;
+    if (!muted && safeVol > 0 && el.paused) {
       void el.play().catch(() => {
-        onPlaybackBlocked?.();
+        blockedCbRef.current?.();
       });
     }
-  }, [gainBoost, muted, onPlaybackBlocked]);
+  }, [muted, volume]);
 
-  return <audio ref={audioRef} data-connect-remote-audio="1" autoPlay playsInline />;
+  // 3. Apply speaker sink routing in-place ONLY when a specific sinkId is chosen or cleared
+  useEffect(() => {
+    const el = audioRef.current as
+      | (HTMLAudioElement & { setSinkId?: (id: string) => Promise<void> })
+      | null;
+    if (!el || typeof el.setSinkId !== 'function') {
+      prevSinkIdRef.current = sinkId;
+      return;
+    }
+    if (!sinkId && !prevSinkIdRef.current) {
+      return;
+    }
+    prevSinkIdRef.current = sinkId;
+    void el.setSinkId(sinkId || 'default').catch(() => undefined);
+  }, [sinkId]);
+
+  return (
+    <audio
+      ref={audioRef}
+      data-connect-remote-audio="1"
+      data-connect-participant={participantIdentity}
+      data-connect-track-sid={track.sid || ''}
+      autoPlay
+      playsInline
+    />
+  );
 }
 
-function qualityLabel(q: ConnectionQuality): { text: string; color: string } {
+function tierDisplayStyle(tier: AudioQualityTier): { text: AudioQualityTier; color: string; dot: string } {
+  switch (tier) {
+    case 'Excellent':
+      return { text: 'Excellent', color: 'text-emerald-400', dot: 'bg-emerald-400' };
+    case 'Good':
+      return { text: 'Good', color: 'text-emerald-300', dot: 'bg-emerald-300' };
+    case 'Poor':
+      return { text: 'Poor', color: 'text-amber-400', dot: 'bg-amber-400' };
+    case 'Reconnecting':
+      return { text: 'Reconnecting', color: 'text-red-400', dot: 'bg-red-400' };
+  }
+}
+
+function qualityToTier(q: ConnectionQuality): AudioQualityTier {
   switch (q) {
     case ConnectionQuality.Excellent:
-      return { text: 'Excellent', color: 'text-emerald-400' };
-    case ConnectionQuality.Good:
-      return { text: 'Good', color: 'text-emerald-300' };
+      return 'Excellent';
     case ConnectionQuality.Poor:
-      return { text: 'Poor', color: 'text-amber-400' };
+      return 'Poor';
     case ConnectionQuality.Lost:
-      return { text: 'Reconnecting', color: 'text-red-400' };
+      return 'Reconnecting';
+    case ConnectionQuality.Good:
     default:
-      return { text: 'Connected', color: 'text-[#9DB0A2]' };
+      return 'Good';
   }
 }
 
@@ -297,30 +432,43 @@ export function ConnectLiveRoom({
   const canModerate = isChairOrAdmin;
   const canRecordMeeting = isChairOrAdmin || (isSecretary && meeting.secretaryCanRecord !== false);
 
-  const [room] = useState(
-    () =>
-      new Room({
-        adaptiveStream: true,
-        dynacast: true,
-        audioCaptureDefaults: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-          channelCount: 1,
-          sampleRate: 48000,
-        },
-        publishDefaults: {
-          dtx: false,
-          red: true,
-        },
-        reconnectPolicy: {
-          nextRetryDelayInMs: (ctx) => {
-            if (ctx.retryCount > 8) return null;
-            return Math.min(8000, 1000 * (ctx.retryCount + 1));
-          },
-        },
-      })
+  const [selectedMicId, setSelectedMicId] = useState<string>(() =>
+    readStoredAudioPreference(PREFERRED_MIC_STORAGE_KEY, '')
   );
+  const [selectedSinkId, setSelectedSinkId] = useState<string>(() =>
+    readStoredAudioPreference(PREFERRED_SPEAKER_STORAGE_KEY, '')
+  );
+  const [masterVolume, setMasterVolume] = useState<number>(() =>
+    readStoredNumberPreference(MASTER_VOLUME_STORAGE_KEY, 0.9)
+  );
+  const [participantVolumes, setParticipantVolumes] = useState<Record<string, number>>(() =>
+    readStoredParticipantVolumes()
+  );
+  const [participantLocalMutes, setParticipantLocalMutes] = useState<Record<string, boolean>>({});
+  const [audioInputs, setAudioInputs] = useState<MediaDeviceInfo[]>([]);
+  const [audioOutputs, setAudioOutputs] = useState<MediaDeviceInfo[]>([]);
+
+  const [room] = useState(() => {
+    const initialMicId = readStoredAudioPreference(PREFERRED_MIC_STORAGE_KEY, '');
+    const initialSinkId = readStoredAudioPreference(PREFERRED_SPEAKER_STORAGE_KEY, '');
+    return new Room({
+      adaptiveStream: true,
+      dynacast: true,
+      audioCaptureDefaults: {
+        ...CONNECT_AUDIO_CAPTURE_DEFAULTS,
+        ...(initialMicId ? { deviceId: initialMicId } : {}),
+      },
+      videoCaptureDefaults: CONNECT_VIDEO_CAPTURE_DEFAULTS,
+      publishDefaults: CONNECT_AUDIO_PUBLISH_DEFAULTS,
+      ...(initialSinkId ? { audioOutput: { deviceId: initialSinkId } } : {}),
+      reconnectPolicy: {
+        nextRetryDelayInMs: (ctx) => {
+          if (ctx.retryCount > 15) return null;
+          return Math.min(10_000, 1000 * (ctx.retryCount + 1));
+        },
+      },
+    });
+  });
 
   // Consent & Entry State
   const myExistingConsent = consents.find(
@@ -345,6 +493,9 @@ export function ConnectLiveRoom({
   const [audioPlaybackBlocked, setAudioPlaybackBlocked] = useState(false);
   const [showAllyMemberSharePrompt, setShowAllyMemberSharePrompt] = useState(false);
   const [allyMemberLaunchStatus, setAllyMemberLaunchStatus] = useState('');
+  const [audioAssistBusy, setAudioAssistBusy] = useState(false);
+  const [audioAssistStatus, setAudioAssistStatus] = useState('');
+  const [pipLaunchBusy, setPipLaunchBusy] = useState(false);
   const [micOn, setMicOn] = useState(true);
   const [camOn, setCamOn] = useState(true);
   const [screenOn, setScreenOn] = useState(false);
@@ -352,12 +503,58 @@ export function ConnectLiveRoom({
   const [localCameraTrack, setLocalCameraTrack] = useState<LocalVideoTrack | null>(null);
   const [canScreenShare, setCanScreenShare] = useState(false);
   const [remoteTiles, setRemoteTiles] = useState<RemoteTileState[]>([]);
+  const [remoteAudioDescriptors, setRemoteAudioDescriptors] = useState<RemoteAudioDescriptor[]>([]);
   const [localQuality, setLocalQuality] = useState<ConnectionQuality>(ConnectionQuality.Good);
+  const [audioTrackRevision, setAudioTrackRevision] = useState(0);
 
-  // Balanced Audio Boost & Speaker Outputs
-  const [audioOutputs, setAudioOutputs] = useState<MediaDeviceInfo[]>([]);
-  const [selectedSinkId, setSelectedSinkId] = useState('');
-  const [speakerBoost, setSpeakerBoost] = useState<number>(1.0);
+  // Adaptive Audio Diagnostics, Self-Test & AllyMember Ownership State
+  const [localAudioDiag, setLocalAudioDiag] = useState<LocalAudioDiagnostics>(() => ({
+    tier: 'Good',
+    origin: 'none',
+    reason: 'Initializing adaptive audio monitor...',
+    outgoingBitrateKbps: 0,
+    packetLossPct: 0,
+    jitterMs: 0,
+    rttMs: 0,
+    micLevel: classifyMicSignal(0, 0),
+    consecutiveWeakSamples: 0,
+    consecutiveSilentSamples: 0,
+    consecutiveClippedSamples: 0,
+    updatedAtMs: Date.now(),
+  }));
+  const [participantAudioDiag, setParticipantAudioDiag] = useState<
+    Record<string, ParticipantAudioDiagnostics>
+  >({});
+  const [micOwnership, setMicOwnership] = useState<MicOwnershipState>({
+    owner: 'browser',
+    companionIdentity: null,
+    companionConnected: false,
+    lastChangedAtMs: Date.now(),
+    reason: 'Browser meeting tab holds authoritative microphone ownership.',
+  });
+  const [speakerTestPlaying, setSpeakerTestPlaying] = useState(false);
+  const [micSelfTestState, setMicSelfTestState] = useState<'idle' | 'recording' | 'playing'>('idle');
+  const [micSelfTestMessage, setMicSelfTestMessage] = useState('');
+
+  const mountedAudioElementsRef = useRef<Map<string, HTMLAudioElement>>(new Map());
+  const prevSenderStatsRef = useRef<SenderAudioSnapshot | null>(null);
+  const prevReceiverStatsRef = useRef<Map<string, ReceiverAudioSnapshot>>(new Map());
+  const recoveryGuardRef = useRef(new AudioRecoveryGuard());
+  const micLevelRef = useRef<MicLevelSample>(classifyMicSignal(0, 0));
+  const micCountersRef = useRef({ weak: 0, silent: 0, clipped: 0 });
+  const micOwnershipRef = useRef<MicOwnershipState>(micOwnership);
+  const screenOnRef = useRef(false);
+  const participantLocalMutesRef = useRef<Record<string, boolean>>(participantLocalMutes);
+  const audioPlaybackBlockedRef = useRef(audioPlaybackBlocked);
+  const lastDeviceChangeAtRef = useRef(0);
+  const micRestartAttemptedRef = useRef(false);
+  const latestSenderLossRef = useRef(0);
+  const adaptiveGainRef = useRef(1.0);
+  const speechProcessorRef = useRef<AdaptiveSpeechLevelProcessor | null>(null);
+  const processedMediaTrackIdRef = useRef('');
+  const zeroPacketStallCountRef = useRef<Map<string, number>>(new Map());
+  const videoBitrateThrottledRef = useRef(false);
+  const micOnRef = useRef(micOn);
 
   // Hold / Resume & Phone Call Interruption Protection
   const [localHold, setLocalHold] = useState(false);
@@ -437,13 +634,35 @@ export function ConnectLiveRoom({
     localHoldRef.current = localHold;
   }, [localHold]);
 
-  // Keep authenticated portal alive while in meeting room/waiting room so screen-off never kicks user out
+  useEffect(() => {
+    micOwnershipRef.current = micOwnership;
+  }, [micOwnership]);
+
+  useEffect(() => {
+    screenOnRef.current = screenOn;
+  }, [screenOn]);
+
+  useEffect(() => {
+    participantLocalMutesRef.current = participantLocalMutes;
+  }, [participantLocalMutes]);
+
+  useEffect(() => {
+    audioPlaybackBlockedRef.current = audioPlaybackBlocked;
+  }, [audioPlaybackBlocked]);
+
+  useEffect(() => {
+    micOnRef.current = micOn;
+  }, [micOn]);
+
+  // Keep authenticated portal alive while in meeting room/waiting room/reconnecting
+  // (including SignalReconnecting) so screen-off never locks the user out of the call.
   useEffect(() => {
     const keepAlive =
       waitingAdmission ||
       connState === ConnectionState.Connecting ||
       connState === ConnectionState.Connected ||
-      connState === ConnectionState.Reconnecting;
+      connState === ConnectionState.Reconnecting ||
+      connState === ConnectionState.SignalReconnecting;
     setConnectMeetingKeepAlive(keepAlive);
     return () => {
       setConnectMeetingKeepAlive(false);
@@ -499,14 +718,74 @@ export function ConnectLiveRoom({
     void requestWakeLock();
 
     const handleVisibilityRestore = () => {
+      const micPub = room.localParticipant.getTrackPublication(Track.Source.Microphone);
+      const localAudio = micPub?.audioTrack as LocalAudioTrack | undefined;
+
+      if (document.visibilityState === 'hidden') {
+        // CRITICAL for screen-off / locked phones: Android Chrome suspends AudioContext
+        // when hidden, which silences processedTrack. Swap back to the raw hardware
+        // microphone track immediately so voice stays live while the screen is locked.
+        if (localAudio && speechProcessorRef.current && typeof localAudio.stopProcessor === 'function') {
+          void localAudio.stopProcessor().catch(() => undefined);
+          speechProcessorRef.current = null;
+          processedMediaTrackIdRef.current = '';
+        }
+        return;
+      }
+
       if (document.visibilityState === 'visible') {
         void requestWakeLock();
+        // Recover AudioContext & HTML audio playback cleanly after unlocking screen or switching back
+        const ctx = getSharedConnectAudioContext();
+        if (ctx && (ctx.state === 'suspended' || (ctx.state as string) === 'interrupted')) {
+          void ctx.resume().catch(() => undefined);
+        }
+        void room
+          .startAudio()
+          .then(() => {
+            if (room.canPlaybackAudio) setAudioPlaybackBlocked(false);
+          })
+          .catch(() => undefined);
+        if (!localHoldRef.current) {
+          mountedAudioElementsRef.current.forEach((el) => {
+            if (el.paused && el.srcObject) {
+              void el.play().catch(() => undefined);
+            }
+          });
+        }
+        // Automatically recover mic track if the OS paused/ended it during screen lock
+        if (
+          micOnRef.current &&
+          !localHoldRef.current &&
+          !intentionalMicMuteRef.current &&
+          micOwnershipRef.current.owner === 'browser' &&
+          localAudio
+        ) {
+          const mt = localAudio.mediaStreamTrack;
+          if ((!mt || mt.readyState === 'ended' || mt.muted) &&
+              recoveryGuardRef.current.canAttempt('mic_restart_on_unlock', { cooldownMs: 5_000, maxPerWindow: 4 })) {
+            recoveryGuardRef.current.recordAttempt('mic_restart_on_unlock');
+            processedMediaTrackIdRef.current = '';
+            void localAudio
+              .restartTrack({
+                ...CONNECT_AUDIO_CAPTURE_DEFAULTS,
+                ...(selectedMicId ? { deviceId: selectedMicId } : {}),
+              })
+              .then(() => {
+                setAudioTrackRevision((r) => r + 1);
+              })
+              .catch(() => undefined);
+          } else {
+            // Trigger processor re-attachment when returning to foreground
+            setAudioTrackRevision((r) => r + 1);
+          }
+        }
       }
     };
     document.addEventListener('visibilitychange', handleVisibilityRestore);
 
     // Register MediaSession so mobile OS treats meeting as active audio call
-    // and supports background/lock-screen mute/unmute controls cleanly.
+    // and supports background/lock-screen audio controls without accidental mute on screen-lock.
     try {
       if ('mediaSession' in navigator) {
         navigator.mediaSession.metadata = new MediaMetadata({
@@ -516,69 +795,77 @@ export function ConnectLiveRoom({
         });
         navigator.mediaSession.playbackState = localHoldRef.current ? 'paused' : 'playing';
         navigator.mediaSession.setActionHandler('pause', () => {
-          if (handleToggleMicRef.current) void handleToggleMicRef.current();
+          // Do NOT mute an active speaker when Android auto-fires media pause on screen lock
+          if (document.visibilityState === 'hidden') return;
+          if (handleToggleMicRef.current && micOnRef.current) {
+            void handleToggleMicRef.current();
+          }
         });
         navigator.mediaSession.setActionHandler('play', () => {
-          if (handleToggleMicRef.current) void handleToggleMicRef.current();
+          void room.startAudio().catch(() => undefined);
+          if (!localHoldRef.current) {
+            mountedAudioElementsRef.current.forEach((el) => {
+              if (el.paused && el.srcObject) {
+                void el.play().catch(() => undefined);
+              }
+            });
+          }
+          if (handleToggleMicRef.current && !micOnRef.current && !localHoldRef.current) {
+            void handleToggleMicRef.current();
+          }
         });
+        try {
+          (
+            navigator.mediaSession as MediaSession & {
+              setActionHandler: (action: string, handler: (() => void) | null) => void;
+            }
+          ).setActionHandler('togglemicrophone', () => {
+            if (handleToggleMicRef.current) void handleToggleMicRef.current();
+          });
+        } catch {
+          // togglemicrophone not supported on older browsers
+        }
       }
     } catch {
       // Optional API
     }
 
-    // Silent audio keepalive on shared AudioContext prevents mobile WebRTC throttling when screen locks
+    // Avoid routing a continuous OscillatorNode into ctx.destination, which triggers
+    // STREAM_MUSIC vs VOICE_COMMUNICATION mixing conflicts and AEC ducking on Android Chrome.
+    // Instead, observe AudioContext state changes passively and resume cleanly when permitted.
     const keepAliveCtx = getSharedConnectAudioContext();
-    let osc: OscillatorNode | null = null;
-    let silentGain: GainNode | null = null;
     if (keepAliveCtx) {
-      try {
-        osc = keepAliveCtx.createOscillator();
-        silentGain = keepAliveCtx.createGain();
-        silentGain.gain.value = 0.00001;
-        osc.connect(silentGain);
-        silentGain.connect(keepAliveCtx.destination);
-        osc.start();
-        keepAliveCtx.onstatechange = () => {
-          // On transient OS audio interruptions (screen lock, notification chime),
-          // prompt to resume incoming audio rather than force-muting the entire call into Hold.
-          if (
-            keepAliveCtx &&
-            (keepAliveCtx.state as string) === 'interrupted' &&
-            !localHoldRef.current
-          ) {
+      keepAliveCtx.onstatechange = () => {
+        const stateStr = keepAliveCtx.state as string;
+        if (stateStr === 'running') {
+          if (room.canPlaybackAudio) setAudioPlaybackBlocked(false);
+          return;
+        }
+        if (
+          (stateStr === 'interrupted' || stateStr === 'suspended') &&
+          !localHoldRef.current &&
+          document.visibilityState === 'visible'
+        ) {
+          void keepAliveCtx.resume().catch(() => {
             setAudioPlaybackBlocked(true);
             setStatusNotice(
               'Audio was briefly interrupted by your device. Tap "Enable Audio" to restore incoming voices.'
             );
-          }
-        };
-      } catch {
-        // Ignore Web Audio keepalive unavailability
-      }
+          });
+        }
+      };
     }
 
     return () => {
       document.removeEventListener('visibilitychange', handleVisibilityRestore);
+      if (keepAliveCtx && keepAliveCtx.onstatechange) {
+        keepAliveCtx.onstatechange = null;
+      }
       if (wakeSentinel?.release) {
         void wakeSentinel.release().catch(() => undefined);
       }
-      if (osc) {
-        try {
-          osc.stop();
-          osc.disconnect();
-        } catch {
-          // Ignore
-        }
-      }
-      if (silentGain) {
-        try {
-          silentGain.disconnect();
-        } catch {
-          // Ignore
-        }
-      }
     };
-  }, [connState, meeting.scheduledDate, meeting.startTime, meeting.title]);
+  }, [connState, meeting.scheduledDate, meeting.startTime, meeting.title, room, selectedMicId]);
 
   useEffect(() => {
     try {
@@ -665,7 +952,14 @@ export function ConnectLiveRoom({
 
     if (wasMicOnBeforeHoldRef.current) {
       try {
-        await room.localParticipant.setMicrophoneEnabled(true);
+        await room.localParticipant.setMicrophoneEnabled(
+          true,
+          {
+            ...CONNECT_AUDIO_CAPTURE_DEFAULTS,
+            ...(selectedMicId ? { deviceId: selectedMicId } : {}),
+          },
+          CONNECT_AUDIO_PUBLISH_DEFAULTS
+        );
         setMicOn(true);
       } catch {
         setStatusNotice('Microphone could not be auto-resumed. Tap Unmute if needed.');
@@ -691,64 +985,118 @@ export function ConnectLiveRoom({
     });
   }, [currentUser.displayName, currentUser.uid, facingMode, publishRoomPacket, room]);
 
-  // Monitor unexpected mic track termination from OS phone call interruption
-  // (ignore brief transient `mute` events on Android Chrome that previously muted both sides!)
+  // Monitor unexpected mic track termination (OS phone call vs Bluetooth/audio-route shift).
+  // Attempt safe track recovery on first drop or Bluetooth/screen-share events so incoming
+  // participants are never silenced unless a sustained phone-call interruption persists.
   useEffect(() => {
     if (connState !== ConnectionState.Connected) return;
     const micPub = room.localParticipant.getTrackPublication(Track.Source.Microphone);
-    const mediaTrack = micPub?.audioTrack?.mediaStreamTrack;
-    if (!mediaTrack) return;
+    const localAudio = micPub?.audioTrack as LocalAudioTrack | undefined;
+    const mediaTrack = localAudio?.mediaStreamTrack;
+    if (!mediaTrack || !localAudio) return;
 
-    let sustainedMuteTimer: number | null = null;
-    const clearMuteTimer = () => {
-      if (sustainedMuteTimer !== null) {
-        window.clearTimeout(sustainedMuteTimer);
-        sustainedMuteTimer = null;
-      }
-    };
+    let mutedCheckTimer: number | null = null;
 
-    const handleOsTrackMute = () => {
-      if (intentionalMicMuteRef.current || localHoldRef.current) return;
-      clearMuteTimer();
-      sustainedMuteTimer = window.setTimeout(() => {
-        if (
-          !intentionalMicMuteRef.current &&
-          !localHoldRef.current &&
-          mediaTrack.muted &&
-          document.visibilityState === 'hidden'
-        ) {
-          void engageHoldMode('phone_call');
-        }
-      }, 4000);
+    const attemptSafeMicRestart = async () => {
+      micRestartAttemptedRef.current = true;
+      processedMediaTrackIdRef.current = '';
+      await localAudio
+        .restartTrack({
+          ...CONNECT_AUDIO_CAPTURE_DEFAULTS,
+          ...(selectedMicId ? { deviceId: selectedMicId } : {}),
+        })
+        .then(() => {
+          setAudioTrackRevision((r) => r + 1);
+        })
+        .catch(() => undefined);
     };
 
     const handleOsTrackEnd = () => {
-      clearMuteTimer();
-      if (intentionalMicMuteRef.current || localHoldRef.current) return;
+      const recentDeviceChange = Date.now() - lastDeviceChangeAtRef.current < 8_000;
+      const decision = shouldTriggerHoldOnTrackEnd({
+        intentionalMute: intentionalMicMuteRef.current,
+        alreadyOnHold: localHoldRef.current,
+        externalAppLaunchActive: isWithinExternalAppLaunchWindow(),
+        screenSharingActive: screenOnRef.current,
+        recentDeviceChange,
+        priorRestartAttempted: micRestartAttemptedRef.current,
+        pageHidden: document.visibilityState === 'hidden',
+      });
+
+      if (decision === 'ignore') return;
+      if (decision === 'attempt_track_recovery') {
+        if (recoveryGuardRef.current.canAttempt('mic_restart_on_end', { cooldownMs: 8_000, maxPerWindow: 3 })) {
+          recoveryGuardRef.current.recordAttempt('mic_restart_on_end');
+          void attemptSafeMicRestart();
+        }
+        return;
+      }
       void engageHoldMode('phone_call');
     };
 
-    mediaTrack.addEventListener('mute', handleOsTrackMute);
-    mediaTrack.addEventListener('unmute', clearMuteTimer);
-    mediaTrack.addEventListener('ended', handleOsTrackEnd);
-    return () => {
-      clearMuteTimer();
-      mediaTrack.removeEventListener('mute', handleOsTrackMute);
-      mediaTrack.removeEventListener('unmute', clearMuteTimer);
-      mediaTrack.removeEventListener('ended', handleOsTrackEnd);
+    const handleOsTrackMute = () => {
+      if (mutedCheckTimer !== null) window.clearTimeout(mutedCheckTimer);
+      mutedCheckTimer = window.setTimeout(() => {
+        if (
+          mediaTrack.muted &&
+          !intentionalMicMuteRef.current &&
+          !localHoldRef.current &&
+          micOwnershipRef.current.owner === 'browser' &&
+          recoveryGuardRef.current.canAttempt('mic_restart_on_os_mute', { cooldownMs: 15_000, maxPerWindow: 2 })
+        ) {
+          recoveryGuardRef.current.recordAttempt('mic_restart_on_os_mute');
+          void attemptSafeMicRestart();
+        }
+      }, 4_500);
     };
-  }, [connState, engageHoldMode, micOn, room]);
+
+    const handleOsTrackUnmute = () => {
+      micRestartAttemptedRef.current = false;
+      if (mutedCheckTimer !== null) {
+        window.clearTimeout(mutedCheckTimer);
+        mutedCheckTimer = null;
+      }
+    };
+
+    mediaTrack.addEventListener('ended', handleOsTrackEnd);
+    mediaTrack.addEventListener('mute', handleOsTrackMute);
+    mediaTrack.addEventListener('unmute', handleOsTrackUnmute);
+    return () => {
+      if (mutedCheckTimer !== null) window.clearTimeout(mutedCheckTimer);
+      mediaTrack.removeEventListener('ended', handleOsTrackEnd);
+      mediaTrack.removeEventListener('mute', handleOsTrackMute);
+      mediaTrack.removeEventListener('unmute', handleOsTrackUnmute);
+    };
+  }, [connState, engageHoldMode, micOn, room, selectedMicId]);
+
+  const registerAudioElement = useCallback((trackKey: string, el: HTMLAudioElement | null) => {
+    if (el) {
+      mountedAudioElementsRef.current.set(trackKey, el);
+    } else {
+      mountedAudioElementsRef.current.delete(trackKey);
+    }
+  }, []);
+
+  const handlePlaybackBlockedCb = useCallback(() => {
+    setAudioPlaybackBlocked(true);
+  }, []);
 
   const refreshRemoteTiles = useCallback(() => {
     const tiles: RemoteTileState[] = [];
+    const rawAudioPubs: Array<{
+      identity: string;
+      parentUid?: string;
+      companionApp?: string;
+      source: Track.Source;
+      trackSid: string;
+      mediaTrackId?: string;
+      isMuted: boolean;
+      track: RemoteTrack;
+    }> = [];
+
     room.remoteParticipants.forEach((p: RemoteParticipant) => {
-      let role = 'member';
-      try {
-        const meta = JSON.parse(p.metadata || '{}') as { role?: string };
-        if (meta.role) role = meta.role;
-      } catch {
-        // Ignore invalid metadata JSON
-      }
+      const meta = parseParticipantMetadata(p.metadata);
+      const role = meta.role || 'member';
 
       let cameraTrack: RemoteTrack | null = null;
       let screenTrack: RemoteTrack | null = null;
@@ -766,14 +1114,67 @@ export function ConnectLiveRoom({
           }
         } else if (pub.kind === Track.Kind.Audio) {
           if (!pub.isMuted) audioMuted = false;
-          if (pub.track) audioTracks.push(pub.track);
+          if (pub.track) {
+            audioTracks.push(pub.track);
+            rawAudioPubs.push({
+              identity: p.identity,
+              parentUid: meta.parentUid,
+              companionApp: meta.companionApp,
+              source: pub.source,
+              trackSid: pub.trackSid || pub.track.sid || `${p.identity}_${pub.source}`,
+              mediaTrackId: pub.track.mediaStreamTrack?.id,
+              isMuted: pub.isMuted,
+              track: pub.track,
+            });
+          }
         }
       });
+
+      // Enforce single authoritative mic owner if own AllyMember companion publishes mic audio
+      if (isAllyMemberCompanionForUser(p.identity, p.metadata, currentUserRef.current.uid)) {
+        const companionHasMic = audioTracks.some(
+          (t) => t.source === Track.Source.Microphone
+        );
+        if (companionHasMic && !audioMuted && micOwnershipRef.current.owner !== 'ally_member') {
+          setMicOwnership(
+            resolveNextMicOwnership(micOwnershipRef.current, {
+              type: 'companion_claimed_mic',
+              companionIdentity: p.identity,
+            })
+          );
+          if (room.localParticipant.isMicrophoneEnabled) {
+            intentionalMicMuteRef.current = true;
+            void room.localParticipant
+              .setMicrophoneEnabled(false)
+              .then(() => setMicOn(false))
+              .catch(() => undefined)
+              .finally(() => {
+                window.setTimeout(() => {
+                  intentionalMicMuteRef.current = false;
+                }, 400);
+              });
+          }
+        } else if (
+          !companionHasMic &&
+          screenTrack &&
+          (micOwnershipRef.current.owner !== 'browser' ||
+            !micOwnershipRef.current.companionConnected ||
+            micOwnershipRef.current.companionIdentity !== p.identity)
+        ) {
+          setMicOwnership((prev) =>
+            resolveNextMicOwnership(prev, {
+              type: 'companion_screenshare_only',
+              companionIdentity: p.identity,
+            })
+          );
+        }
+      }
 
       tiles.push({
         identity: p.identity,
         name: p.name || 'Success Allies Member',
         role,
+        companionApp: meta.companionApp,
         cameraTrack,
         screenTrack,
         audioTracks,
@@ -783,19 +1184,494 @@ export function ConnectLiveRoom({
         quality: p.connectionQuality,
       });
     });
+
+    const dedupedAudio = deduplicateRemoteAudioTracks(rawAudioPubs).map((item) => ({
+      track: item.track,
+      trackSid: item.trackSid,
+      participantIdentity: item.identity,
+      source: item.source,
+    }));
+
+    setRemoteAudioDescriptors(dedupedAudio);
     setRemoteTiles(tiles);
   }, [room]);
 
-  // Enumerate speaker / audio output devices where supported
-  useEffect(() => {
+  // Enumerate microphone + speaker audio devices and keep in sync on Bluetooth/headset changes
+  const refreshAudioDeviceLists = useCallback(async () => {
     if (typeof navigator === 'undefined' || !navigator.mediaDevices?.enumerateDevices) return;
-    void navigator.mediaDevices
-      .enumerateDevices()
-      .then((devices) => {
-        setAudioOutputs(devices.filter((d) => d.kind === 'audiooutput'));
-      })
-      .catch(() => undefined);
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const inputs = devices.filter((d) => d.kind === 'audioinput' && d.deviceId);
+      const outputs = devices.filter((d) => d.kind === 'audiooutput' && d.deviceId);
+      setAudioInputs(inputs);
+      setAudioOutputs(outputs);
+
+      setSelectedMicId((prev) => {
+        if (prev && !inputs.some((d) => d.deviceId === prev)) {
+          saveStoredAudioPreference(PREFERRED_MIC_STORAGE_KEY, '');
+          return '';
+        }
+        return prev;
+      });
+      setSelectedSinkId((prev) => {
+        if (prev && !outputs.some((d) => d.deviceId === prev)) {
+          saveStoredAudioPreference(PREFERRED_SPEAKER_STORAGE_KEY, '');
+          return '';
+        }
+        return prev;
+      });
+    } catch {
+      // Ignore enumerateDevices failures on restricted browsers
+    }
   }, []);
+
+  useEffect(() => {
+    void refreshAudioDeviceLists();
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.addEventListener) return;
+    const handleDeviceChange = () => {
+      lastDeviceChangeAtRef.current = Date.now();
+      void refreshAudioDeviceLists();
+    };
+    navigator.mediaDevices.addEventListener('devicechange', handleDeviceChange);
+    return () => {
+      navigator.mediaDevices.removeEventListener('devicechange', handleDeviceChange);
+    };
+  }, [refreshAudioDeviceLists]);
+
+  const handleSelectMicDevice = useCallback(
+    async (deviceId: string) => {
+      setSelectedMicId(deviceId);
+      saveStoredAudioPreference(PREFERRED_MIC_STORAGE_KEY, deviceId);
+      if (connState === ConnectionState.Connected) {
+        try {
+          await room.switchActiveDevice('audioinput', deviceId || 'default');
+          const micPub = room.localParticipant.getTrackPublication(Track.Source.Microphone);
+          const localAudio = micPub?.audioTrack as LocalAudioTrack | undefined;
+          await localAudio?.applyConstraints({
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          });
+          processedMediaTrackIdRef.current = '';
+          setAudioTrackRevision((r) => r + 1);
+          setStatusNotice('Microphone switched successfully.');
+        } catch {
+          setStatusNotice('Could not switch microphone on this device.');
+        }
+      }
+    },
+    [connState, room]
+  );
+
+  const handleSelectSpeakerDevice = useCallback(
+    async (deviceId: string) => {
+      setSelectedSinkId(deviceId);
+      saveStoredAudioPreference(PREFERRED_SPEAKER_STORAGE_KEY, deviceId);
+      if (connState === ConnectionState.Connected) {
+        try {
+          await room.switchActiveDevice('audiooutput', deviceId || 'default');
+        } catch {
+          // Some Android browsers route speakers via OS Bluetooth/media control instead of setSinkId
+        }
+      }
+    },
+    [connState, room]
+  );
+
+  // Passive Web Audio AnalyserNode + Bounded Adaptive Speech Level Processor
+  // (never routes audio back to ctx.destination, avoiding echo & Android ducking)
+  useEffect(() => {
+    if (connState !== ConnectionState.Connected || !micOn || localHold) {
+      micLevelRef.current = classifyMicSignal(0, 0);
+      adaptiveGainRef.current = 1.0;
+      speechProcessorRef.current?.setTargetGain(1.0);
+      return;
+    }
+    const micPub = room.localParticipant.getTrackPublication(Track.Source.Microphone);
+    const localAudio = micPub?.audioTrack as LocalAudioTrack | undefined;
+    const mediaTrack = localAudio?.mediaStreamTrack;
+    const ctx = getSharedConnectAudioContext();
+    if (!mediaTrack || !localAudio || !ctx) return;
+
+    let cancelled = false;
+    let sourceNode: MediaStreamAudioSourceNode | null = null;
+    let analyser: AnalyserNode | null = null;
+    let timerId: number | null = null;
+
+    // Attach bounded speech leveler (+6 dB ceiling, peak limiter) ONLY while visible
+    // so locked-screen / backgrounded Android Chrome keeps publishing the raw hardware mic track.
+    if (
+      document.visibilityState === 'visible' &&
+      processedMediaTrackIdRef.current !== mediaTrack.id &&
+      ctx.state !== 'closed' &&
+      typeof localAudio.setAudioContext === 'function' &&
+      typeof localAudio.setProcessor === 'function'
+    ) {
+      void (async () => {
+        try {
+          if (ctx.state === 'suspended' || (ctx.state as string) === 'interrupted') {
+            await ctx.resume().catch(() => undefined);
+          }
+          if (cancelled || ctx.state === 'closed') return;
+          if (speechProcessorRef.current) {
+            await localAudio.stopProcessor().catch(() => undefined);
+            speechProcessorRef.current = null;
+          }
+          await localAudio.setAudioContext(ctx);
+          const proc = new AdaptiveSpeechLevelProcessor();
+          proc.setTargetGain(adaptiveGainRef.current);
+          await localAudio.setProcessor(proc);
+          if (cancelled) {
+            await localAudio.stopProcessor().catch(() => undefined);
+            return;
+          }
+          processedMediaTrackIdRef.current = mediaTrack.id;
+          speechProcessorRef.current = proc;
+        } catch {
+          // Safe fallback: raw WebRTC audio track stays published without disruption
+          speechProcessorRef.current = null;
+        }
+      })();
+    }
+
+    try {
+      const stream = new MediaStream([mediaTrack]);
+      sourceNode = ctx.createMediaStreamSource(stream);
+      analyser = ctx.createAnalyser();
+      analyser.fftSize = 512;
+      sourceNode.connect(analyser);
+      const buffer = new Float32Array(analyser.fftSize);
+
+      timerId = window.setInterval(() => {
+        if (!analyser) return;
+        analyser.getFloatTimeDomainData(buffer);
+        let sumSq = 0;
+        let peak = 0;
+        for (let i = 0; i < buffer.length; i += 1) {
+          const abs = Math.abs(buffer[i]);
+          if (abs > peak) peak = abs;
+          sumSq += buffer[i] * buffer[i];
+        }
+        const rms = Math.sqrt(sumSq / buffer.length);
+        const sample = classifyMicSignal(rms, peak);
+        micLevelRef.current = sample;
+
+        if (sample.classification === 'clipped') {
+          micCountersRef.current.clipped += 1;
+          micCountersRef.current.weak = 0;
+          micCountersRef.current.silent = 0;
+        } else if (sample.classification === 'weak') {
+          micCountersRef.current.weak += 1;
+          micCountersRef.current.clipped = 0;
+          micCountersRef.current.silent = 0;
+        } else if (sample.classification === 'silent') {
+          micCountersRef.current.silent += 1;
+          micCountersRef.current.clipped = 0;
+        } else {
+          micCountersRef.current.weak = 0;
+          micCountersRef.current.silent = 0;
+          micCountersRef.current.clipped = 0;
+        }
+
+        const nextGain = computeSafeAdaptiveMicGain({
+          currentGain: adaptiveGainRef.current,
+          sample,
+          consecutiveWeakSamples: micCountersRef.current.weak,
+          packetLossPct: latestSenderLossRef.current,
+          micOn: true,
+          localHold: false,
+          roomState: room.state,
+        });
+        if (nextGain !== adaptiveGainRef.current) {
+          adaptiveGainRef.current = nextGain;
+          speechProcessorRef.current?.setTargetGain(nextGain);
+        }
+      }, 400);
+    } catch {
+      // Ignore analyser unavailability
+    }
+
+    return () => {
+      cancelled = true;
+      if (timerId !== null) window.clearInterval(timerId);
+      try {
+        sourceNode?.disconnect();
+        analyser?.disconnect();
+      } catch {
+        // Ignore cleanup errors
+      }
+    };
+  }, [audioTrackRevision, connState, localHold, micOn, room, selectedMicId]);
+
+  // Periodic WebRTC Delta Stats Monitor & Circuit-Breaker Safe Audio Recovery (every 3s)
+  useEffect(() => {
+    if (connState !== ConnectionState.Connected) return;
+
+    const runDiagnosticsAndRecovery = async () => {
+      const nowMs = Date.now();
+
+      // 1. Local Sender Stats + Safe Mic Recovery + Speech Bitrate Priority
+      const micPub = room.localParticipant.getTrackPublication(Track.Source.Microphone);
+      const localTrack = micPub?.audioTrack as LocalAudioTrack | undefined;
+      const mediaTrack = localTrack?.mediaStreamTrack;
+
+      let senderDelta = null;
+      if (localTrack && typeof localTrack.getSenderStats === 'function') {
+        try {
+          const rawSender = await localTrack.getSenderStats();
+          if (rawSender) {
+            const snap = toSenderSnapshot(rawSender);
+            senderDelta = computeSenderStatsDelta(prevSenderStatsRef.current, snap);
+            prevSenderStatsRef.current = snap;
+          }
+        } catch {
+          // Ignore transient stats read error
+        }
+      }
+
+      latestSenderLossRef.current = senderDelta?.packetLossPct ?? 0;
+
+      const micTrackEnded = Boolean(micOn && !localHold && mediaTrack?.readyState === 'ended');
+      const micTrackMutedByOs = Boolean(micOn && !localHold && mediaTrack?.muted);
+
+      const nextLocalDiag = classifyLocalAudioHealth({
+        roomState: room.state,
+        connectionQuality: localQuality,
+        micOn,
+        localHold,
+        micTrackEnded,
+        micTrackMutedByOs,
+        micLevel: micLevelRef.current,
+        consecutiveWeakSamples: micCountersRef.current.weak,
+        consecutiveSilentSamples: micCountersRef.current.silent,
+        consecutiveClippedSamples: micCountersRef.current.clipped,
+        delta: senderDelta,
+        nowMs,
+      });
+      setLocalAudioDiag(nextLocalDiag);
+
+      // Prioritize intelligible voice over video under sustained uplink degradation
+      const camPub = room.localParticipant.getTrackPublication(Track.Source.Camera);
+      const camSender = (camPub?.videoTrack as LocalVideoTrack & { sender?: RTCRtpSender })?.sender;
+      if (camSender && typeof camSender.getParameters === 'function' && typeof camSender.setParameters === 'function') {
+        const heavyNetworkStress =
+          senderDelta !== null && (senderDelta.packetLossPct >= 6 || senderDelta.rttMs >= 400);
+        if (heavyNetworkStress && !videoBitrateThrottledRef.current) {
+          try {
+            const params = camSender.getParameters();
+            if (params.encodings && params.encodings.length > 0) {
+              params.encodings[0].maxBitrate = 220_000;
+              await camSender.setParameters(params);
+              videoBitrateThrottledRef.current = true;
+            }
+          } catch {
+            // Optional browser support
+          }
+        } else if (
+          videoBitrateThrottledRef.current &&
+          senderDelta !== null &&
+          senderDelta.packetLossPct < 2 &&
+          senderDelta.rttMs < 200
+        ) {
+          try {
+            const params = camSender.getParameters();
+            if (params.encodings && params.encodings.length > 0) {
+              params.encodings[0].maxBitrate = 850_000;
+              await camSender.setParameters(params);
+              videoBitrateThrottledRef.current = false;
+            }
+          } catch {
+            // Optional browser support
+          }
+        }
+      }
+
+      // Safe local mic recovery (never raises gain due to packet loss!)
+      if (
+        micOn &&
+        !localHold &&
+        micOwnershipRef.current.owner === 'browser' &&
+        localTrack
+      ) {
+        if (
+          micTrackEnded &&
+          recoveryGuardRef.current.canAttempt('local_mic_restart', {
+            cooldownMs: 15_000,
+            maxPerWindow: 3,
+            nowMs,
+          })
+        ) {
+          recoveryGuardRef.current.recordAttempt('local_mic_restart', nowMs);
+          processedMediaTrackIdRef.current = '';
+          void localTrack
+            .restartTrack({
+              ...CONNECT_AUDIO_CAPTURE_DEFAULTS,
+              ...(selectedMicId ? { deviceId: selectedMicId } : {}),
+            })
+            .catch(() => undefined);
+        } else if (
+          nextLocalDiag.origin === 'sender' &&
+          micCountersRef.current.weak >= 10 &&
+          !speechProcessorRef.current?.processedTrack &&
+          senderDelta !== null &&
+          senderDelta.packetLossPct < 4 &&
+          recoveryGuardRef.current.canAttempt('local_mic_constraints', {
+            cooldownMs: 30_000,
+            maxPerWindow: 2,
+            nowMs,
+          })
+        ) {
+          recoveryGuardRef.current.recordAttempt('local_mic_constraints', nowMs);
+          void localTrack
+            .applyConstraints({
+              echoCancellation: true,
+              noiseSuppression: true,
+              autoGainControl: true,
+            })
+            .catch(() => undefined);
+        }
+      }
+
+      // 2. Remote Receiver Stats + Stalled Stream & Playback Recovery
+      const nextRemoteDiag: Record<string, ParticipantAudioDiagnostics> = {};
+      for (const participant of room.remoteParticipants.values()) {
+        let micRemotePub: RemoteTrackPublication | undefined;
+        participant.trackPublications.forEach((pub) => {
+          if (pub.kind === Track.Kind.Audio && pub.source === Track.Source.Microphone) {
+            micRemotePub = pub;
+          } else if (pub.kind === Track.Kind.Audio && !micRemotePub) {
+            micRemotePub = pub;
+          }
+        });
+
+        const remoteTrack = micRemotePub?.audioTrack as RemoteAudioTrack | undefined;
+        let receiverDelta = null;
+        if (remoteTrack && typeof remoteTrack.getReceiverStats === 'function') {
+          try {
+            const rawReceiver = await remoteTrack.getReceiverStats();
+            if (rawReceiver) {
+              const snap = toReceiverSnapshot(rawReceiver);
+              const prev = prevReceiverStatsRef.current.get(participant.identity);
+              receiverDelta = computeReceiverStatsDelta(prev, snap);
+              prevReceiverStatsRef.current.set(participant.identity, snap);
+            }
+          } catch {
+            // Ignore transient receiver stats read error
+          }
+        }
+
+        const audioMuted = micRemotePub ? micRemotePub.isMuted : true;
+        const hasSubscribed = Boolean(micRemotePub?.isSubscribed && remoteTrack);
+
+        // Safe subscription restore if desired audio track dropped subscription
+        if (
+          micRemotePub &&
+          !micRemotePub.isSubscribed &&
+          micRemotePub.isDesired !== false &&
+          recoveryGuardRef.current.canAttempt(`sub_${participant.identity}`, {
+            cooldownMs: 15_000,
+            maxPerWindow: 3,
+            nowMs,
+          })
+        ) {
+          recoveryGuardRef.current.recordAttempt(`sub_${participant.identity}`, nowMs);
+          try {
+            micRemotePub.setSubscribed(true);
+          } catch {
+            // Ignore if server denied
+          }
+        }
+
+        // Safe zero-packet stall recovery if subscribed track yields 0 RTP packets for >=6s while speaking
+        const stalled = detectZeroPacketMediaStall({
+          audioMuted,
+          hasSubscribedAudioTrack: hasSubscribed,
+          isSpeaking: participant.isSpeaking,
+          delta: receiverDelta,
+        });
+        const prevStallCount = zeroPacketStallCountRef.current.get(participant.identity) ?? 0;
+        const nextStallCount = stalled ? prevStallCount + 1 : 0;
+        zeroPacketStallCountRef.current.set(participant.identity, nextStallCount);
+
+        if (
+          micRemotePub &&
+          nextStallCount >= 2 &&
+          recoveryGuardRef.current.canAttempt(`resub_stall_${participant.identity}`, {
+            cooldownMs: 25_000,
+            maxPerWindow: 2,
+            nowMs,
+          })
+        ) {
+          recoveryGuardRef.current.recordAttempt(`resub_stall_${participant.identity}`, nowMs);
+          zeroPacketStallCountRef.current.set(participant.identity, 0);
+          try {
+            micRemotePub.setSubscribed(false);
+            window.setTimeout(() => {
+              try {
+                micRemotePub?.setSubscribed(true);
+              } catch {
+                // Ignore
+              }
+            }, 180);
+          } catch {
+            // Ignore
+          }
+        }
+
+        // Check mounted <audio> element health & safely recover paused playback
+        let playbackPaused = false;
+        if (
+          remoteTrack &&
+          !localHold &&
+          !participantLocalMutesRef.current[participant.identity]
+        ) {
+          const trackKey = remoteTrack.sid || remoteTrack.mediaStreamTrack?.id || participant.identity;
+          const el = mountedAudioElementsRef.current.get(trackKey);
+          if (el && el.paused && el.srcObject) {
+            playbackPaused = true;
+            if (
+              recoveryGuardRef.current.canAttempt(`play_${trackKey}`, {
+                cooldownMs: 10_000,
+                maxPerWindow: 2,
+                nowMs,
+              })
+            ) {
+              recoveryGuardRef.current.recordAttempt(`play_${trackKey}`, nowMs);
+              void el
+                .play()
+                .then(() => {
+                  if (room.canPlaybackAudio) setAudioPlaybackBlocked(false);
+                })
+                .catch(() => {
+                  setAudioPlaybackBlocked(true);
+                });
+            }
+          }
+        }
+
+        nextRemoteDiag[participant.identity] = classifyRemoteParticipantAudio({
+          identity: participant.name || participant.identity,
+          connectionQuality: participant.connectionQuality,
+          roomState: room.state,
+          audioMuted,
+          hasSubscribedAudioTrack: hasSubscribed,
+          isSpeaking: participant.isSpeaking,
+          playbackBlockedOrPaused: playbackPaused || audioPlaybackBlockedRef.current,
+          delta: receiverDelta,
+          nowMs,
+        });
+      }
+
+      setParticipantAudioDiag(nextRemoteDiag);
+    };
+
+    void runDiagnosticsAndRecovery();
+    const intervalId = window.setInterval(() => {
+      void runDiagnosticsAndRecovery();
+    }, 3000);
+
+    return () => window.clearInterval(intervalId);
+  }, [connState, localHold, localQuality, micOn, room, selectedMicId]);
 
   // LiveKit Room Listeners (Media, DataChannel Reactions, Hands, Hold, Captions, Presentations)
   useEffect(() => {
@@ -812,6 +1688,7 @@ export function ConnectLiveRoom({
     const handleTrackChange = () => {
       const camPub = room.localParticipant.getTrackPublication(Track.Source.Camera);
       setLocalCameraTrack((camPub?.videoTrack as LocalVideoTrack) || null);
+      setScreenOn(Boolean(room.localParticipant.isScreenShareEnabled));
       refreshRemoteTiles();
     };
     const handleQuality = (q: ConnectionQuality, participant: { identity: string }) => {
@@ -898,10 +1775,45 @@ export function ConnectLiveRoom({
             if (prev.some((item) => item.id === seg.id)) return prev;
             return [...prev.slice(-199), seg];
           });
+        } else if (
+          msg.type === 'mic_ownership_claim' &&
+          (msg as { owner?: string }).owner === 'ally_member' &&
+          msg.senderUid === currentUserRef.current.uid
+        ) {
+          setMicOwnership(
+            resolveNextMicOwnership(micOwnershipRef.current, {
+              type: 'companion_claimed_mic',
+              companionIdentity: `${currentUserRef.current.uid}__allymember`,
+            })
+          );
+          if (room.localParticipant.isMicrophoneEnabled) {
+            intentionalMicMuteRef.current = true;
+            void room.localParticipant
+              .setMicrophoneEnabled(false)
+              .then(() => setMicOn(false))
+              .catch(() => undefined)
+              .finally(() => {
+                window.setTimeout(() => {
+                  intentionalMicMuteRef.current = false;
+                }, 400);
+              });
+          }
         }
       } catch {
         // Ignore malformed data packets
       }
+    };
+    const handleParticipantDisconnected = (p: RemoteParticipant) => {
+      prevReceiverStatsRef.current.delete(p.identity);
+      if (isAllyMemberCompanionForUser(p.identity, p.metadata, currentUserRef.current.uid)) {
+        setMicOwnership((prev) =>
+          resolveNextMicOwnership(prev, {
+            type: 'companion_disconnected',
+            companionIdentity: p.identity,
+          })
+        );
+      }
+      refreshRemoteTiles();
     };
     const handleAudioPlaybackStatus = () => {
       setAudioPlaybackBlocked(!room.canPlaybackAudio);
@@ -930,7 +1842,9 @@ export function ConnectLiveRoom({
         }
       }
     };
-    const handlePageHide = () => {
+    const handlePageHide = (event: PageTransitionEvent) => {
+      // Do NOT end or leave the meeting when mobile OS freezes/backgrounds the tab on screen lock
+      if (event.persisted) return;
       if (joinedSuccessfullyRef.current && !explicitLeavingRef.current) {
         void leaveConnectMeetingApi(meeting.meetingId, true).catch(() => undefined);
       }
@@ -939,7 +1853,7 @@ export function ConnectLiveRoom({
     room.on(RoomEvent.ConnectionStateChanged, handleStateChanged);
     room.on(RoomEvent.AudioPlaybackStatusChanged, handleAudioPlaybackStatus);
     room.on(RoomEvent.ParticipantConnected, refreshRemoteTiles);
-    room.on(RoomEvent.ParticipantDisconnected, refreshRemoteTiles);
+    room.on(RoomEvent.ParticipantDisconnected, handleParticipantDisconnected);
     room.on(RoomEvent.TrackSubscribed, handleTrackChange);
     room.on(RoomEvent.TrackUnsubscribed, handleTrackChange);
     room.on(RoomEvent.TrackMuted, handleTrackChange);
@@ -957,7 +1871,7 @@ export function ConnectLiveRoom({
       room.off(RoomEvent.ConnectionStateChanged, handleStateChanged);
       room.off(RoomEvent.AudioPlaybackStatusChanged, handleAudioPlaybackStatus);
       room.off(RoomEvent.ParticipantConnected, refreshRemoteTiles);
-      room.off(RoomEvent.ParticipantDisconnected, refreshRemoteTiles);
+      room.off(RoomEvent.ParticipantDisconnected, handleParticipantDisconnected);
       room.off(RoomEvent.TrackSubscribed, handleTrackChange);
       room.off(RoomEvent.TrackUnsubscribed, handleTrackChange);
       room.off(RoomEvent.TrackMuted, handleTrackChange);
@@ -995,6 +1909,12 @@ export function ConnectLiveRoom({
   // Connect to LiveKit room after consent gate
   const connectToRoom = useCallback(
     async (audioOnly: boolean) => {
+      const gate = evaluateConnectMeetingActivationGate(meeting, Date.now());
+      if (!gate.isOpen) {
+        setConnState(ConnectionState.Disconnected);
+        setRoomError(gate.reason);
+        return;
+      }
       setRoomError('');
       setWaitingAdmission(false);
       setConnState(ConnectionState.Connecting);
@@ -1059,9 +1979,19 @@ export function ConnectLiveRoom({
 
         let micReady = false;
         try {
-          await room.localParticipant.setMicrophoneEnabled(true);
+          await room.localParticipant.setMicrophoneEnabled(
+            true,
+            {
+              ...CONNECT_AUDIO_CAPTURE_DEFAULTS,
+              ...(selectedMicId ? { deviceId: selectedMicId } : {}),
+            },
+            CONNECT_AUDIO_PUBLISH_DEFAULTS
+          );
           micReady = Boolean(room.localParticipant.isMicrophoneEnabled);
           setMicOn(micReady);
+          processedMediaTrackIdRef.current = '';
+          setAudioTrackRevision((r) => r + 1);
+          void refreshAudioDeviceLists();
           if (!micReady) {
             setStatusNotice('Microphone could not start. Tap Unmute and allow microphone permission in your browser.');
           }
@@ -1129,8 +2059,10 @@ export function ConnectLiveRoom({
       isSecretary,
       meeting,
       recChoice,
+      refreshAudioDeviceLists,
       refreshRemoteTiles,
       room,
+      selectedMicId,
     ]
   );
 
@@ -1155,18 +2087,20 @@ export function ConnectLiveRoom({
   const handleEnableRoomAudio = useCallback(async () => {
     try {
       const ctx = getSharedConnectAudioContext();
-      if (ctx && ctx.state === 'suspended') {
+      if (ctx && (ctx.state === 'suspended' || (ctx.state as string) === 'interrupted')) {
         await ctx.resume().catch(() => undefined);
       }
       await room.startAudio();
       const els = document.querySelectorAll('audio[data-connect-remote-audio="1"]');
-      els.forEach((node) => {
+      for (const node of Array.from(els)) {
         const audio = node as HTMLAudioElement;
-        if (!localHoldRef.current) {
+        const identity = audio.getAttribute('data-connect-participant') || '';
+        const locallyMuted = Boolean(identity && participantLocalMutesRef.current[identity]);
+        if (!localHoldRef.current && !locallyMuted && audio.volume > 0) {
           audio.muted = false;
-          void audio.play().catch(() => undefined);
+          await audio.play().catch(() => undefined);
         }
-      });
+      }
       setAudioPlaybackBlocked(false);
     } catch {
       setAudioPlaybackBlocked(true);
@@ -1174,9 +2108,152 @@ export function ConnectLiveRoom({
     }
   }, [room]);
 
+  const handleReclaimBrowserMic = useCallback(async () => {
+    try {
+      await publishRoomPacket({
+        type: 'mic_ownership_release',
+        senderUid: currentUser.uid,
+        owner: 'browser',
+      });
+      setMicOwnership((prev) =>
+        resolveNextMicOwnership(prev, { type: 'browser_reclaimed_mic' })
+      );
+      await room.localParticipant.setMicrophoneEnabled(
+        true,
+        {
+          ...CONNECT_AUDIO_CAPTURE_DEFAULTS,
+          ...(selectedMicId ? { deviceId: selectedMicId } : {}),
+        },
+        CONNECT_AUDIO_PUBLISH_DEFAULTS
+      );
+      setMicOn(Boolean(room.localParticipant.isMicrophoneEnabled));
+      processedMediaTrackIdRef.current = '';
+      setAudioTrackRevision((r) => r + 1);
+      setStatusNotice('Microphone returned to browser meeting tab.');
+    } catch {
+      setStatusNotice('Could not reclaim microphone. Tap Unmute to retry.');
+    }
+  }, [currentUser.uid, publishRoomPacket, room, selectedMicId]);
+
+  const handlePlaySpeakerTestTone = useCallback(async () => {
+    if (speakerTestPlaying) return;
+    setSpeakerTestPlaying(true);
+    try {
+      const ctx = getSharedConnectAudioContext();
+      if (!ctx) {
+        setStatusNotice('Web Audio test tone unavailable on this browser.');
+        setSpeakerTestPlaying(false);
+        return;
+      }
+      if (ctx.state === 'suspended') await ctx.resume();
+
+      const dest = ctx.createMediaStreamDestination();
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      const now = ctx.currentTime;
+      osc.frequency.setValueAtTime(440, now);
+      osc.frequency.setValueAtTime(660, now + 0.18);
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.linearRampToValueAtTime(0.16 * clampSafeVolume(masterVolume, 0.9), now + 0.03);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.45);
+      osc.connect(gain);
+      gain.connect(dest);
+
+      const testAudio = new Audio() as HTMLAudioElement & { setSinkId?: (id: string) => Promise<void> };
+      testAudio.srcObject = dest.stream;
+      testAudio.volume = clampSafeVolume(masterVolume, 0.9);
+      if (selectedSinkId && typeof testAudio.setSinkId === 'function') {
+        await testAudio.setSinkId(selectedSinkId).catch(() => undefined);
+      }
+      await testAudio.play();
+      osc.start(now);
+      osc.stop(now + 0.46);
+      window.setTimeout(() => {
+        try {
+          osc.disconnect();
+          gain.disconnect();
+          testAudio.pause();
+          testAudio.srcObject = null;
+        } catch {
+          // Ignore
+        }
+        setSpeakerTestPlaying(false);
+      }, 520);
+    } catch {
+      setSpeakerTestPlaying(false);
+      setStatusNotice('Speaker test blocked by browser — tap "Enable Audio" first.');
+    }
+  }, [masterVolume, selectedSinkId, speakerTestPlaying]);
+
+  const handleRunMicLoopbackTest = useCallback(async () => {
+    if (micSelfTestState !== 'idle') return;
+    if (typeof MediaRecorder === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+      setMicSelfTestMessage('Local mic recording test is unavailable on this browser — use the live mic bar above.');
+      return;
+    }
+    setMicSelfTestState('recording');
+    setMicSelfTestMessage('Speak normally for 2.5 seconds...');
+    try {
+      const micPub = room.localParticipant.getTrackPublication(Track.Source.Microphone);
+      const existingTrack = micPub?.audioTrack?.mediaStreamTrack;
+      let tempStream: MediaStream | null = null;
+      const testStream =
+        existingTrack && existingTrack.readyState === 'live'
+          ? new MediaStream([existingTrack])
+          : (tempStream = await navigator.mediaDevices.getUserMedia({
+              audio: {
+                ...CONNECT_AUDIO_CAPTURE_DEFAULTS,
+                ...(selectedMicId ? { deviceId: selectedMicId } : {}),
+              },
+            }));
+
+      const chunks: BlobPart[] = [];
+      const recorder = new MediaRecorder(testStream);
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+      };
+      recorder.onstop = () => {
+        if (tempStream) tempStream.getTracks().forEach((t) => t.stop());
+        const blob = new Blob(chunks, { type: recorder.mimeType || 'audio/webm' });
+        const url = URL.createObjectURL(blob);
+        const playback = new Audio(url) as HTMLAudioElement & {
+          setSinkId?: (id: string) => Promise<void>;
+        };
+        playback.volume = clampSafeVolume(masterVolume, 0.9);
+        if (selectedSinkId && typeof playback.setSinkId === 'function') {
+          void playback.setSinkId(selectedSinkId).catch(() => undefined);
+        }
+        setMicSelfTestState('playing');
+        setMicSelfTestMessage('Playing back your microphone test locally...');
+        playback.onended = () => {
+          URL.revokeObjectURL(url);
+          setMicSelfTestState('idle');
+          setMicSelfTestMessage('Mic test complete. If voice was faint, move closer or pick another mic.');
+        };
+        void playback.play().catch(() => {
+          URL.revokeObjectURL(url);
+          setMicSelfTestState('idle');
+          setMicSelfTestMessage('Playback blocked — tap Enable Audio and try again.');
+        });
+      };
+      recorder.start();
+      window.setTimeout(() => {
+        if (recorder.state !== 'inactive') recorder.stop();
+      }, 2500);
+    } catch {
+      setMicSelfTestState('idle');
+      setMicSelfTestMessage('Could not access microphone for self-test.');
+    }
+  }, [masterVolume, micSelfTestState, room, selectedMicId, selectedSinkId]);
+
   const handleToggleMic = async () => {
     if (localHold) {
       await resumeFromHoldMode();
+      return;
+    }
+    if (micOwnership.owner === 'ally_member') {
+      await handleReclaimBrowserMic();
       return;
     }
     const next = !micOn;
@@ -1185,8 +2262,21 @@ export function ConnectLiveRoom({
         void handleEnableRoomAudio();
       }
       intentionalMicMuteRef.current = !next;
-      await room.localParticipant.setMicrophoneEnabled(next);
+      await room.localParticipant.setMicrophoneEnabled(
+        next,
+        next
+          ? {
+              ...CONNECT_AUDIO_CAPTURE_DEFAULTS,
+              ...(selectedMicId ? { deviceId: selectedMicId } : {}),
+            }
+          : undefined,
+        next ? CONNECT_AUDIO_PUBLISH_DEFAULTS : undefined
+      );
       setMicOn(next);
+      if (next) {
+        processedMediaTrackIdRef.current = '';
+        setAudioTrackRevision((r) => r + 1);
+      }
       void upsertConnectParticipantState({
         meetingId: meeting.meetingId,
         user: currentUser,
@@ -1246,9 +2336,167 @@ export function ConnectLiveRoom({
     }
   };
 
+  const allyMemberPresentUri = useMemo(
+    () =>
+      buildAllyMemberPresentUri({
+        meetingId: meeting.meetingId,
+        meetingTitle: meeting.title,
+        joinUrl: meeting.joinUrl,
+        roomName: meeting.roomName || meeting.meetingId,
+        memberUid: currentUser.uid,
+        memberName: currentUser.displayName,
+        role: currentUser.role,
+        mode: 'screenshare',
+      }),
+    [
+      currentUser.displayName,
+      currentUser.role,
+      currentUser.uid,
+      meeting.joinUrl,
+      meeting.meetingId,
+      meeting.roomName,
+      meeting.title,
+    ]
+  );
+
+  const audioAssistUri = useMemo(
+    () =>
+      buildAllyMemberAudioAssistUri({
+        meetingId: meeting.meetingId,
+        meetingTitle: meeting.title,
+        roomName: meeting.roomName || meeting.meetingId,
+        joinUrl: meeting.joinUrl,
+        memberUid: currentUser.uid,
+        memberName: currentUser.displayName,
+        role: currentUser.role,
+        micOwner: 'browser',
+      }),
+    [
+      currentUser.displayName,
+      currentUser.role,
+      currentUser.uid,
+      meeting.joinUrl,
+      meeting.meetingId,
+      meeting.roomName,
+      meeting.title,
+    ]
+  );
+
+  const activePresenterTile = useMemo(() => {
+    const screenSharer = remoteTiles.find((t) => Boolean(t.screenTrack));
+    if (screenSharer) return screenSharer;
+    const speaker = remoteTiles.find((t) => t.isSpeaking);
+    if (speaker) return speaker;
+    return remoteTiles[0] || null;
+  }, [remoteTiles]);
+
+  const allyMemberPipUri = useMemo(
+    () =>
+      buildAllyMemberPipUri({
+        roomId: meeting.meetingId,
+        uid: currentUser.uid,
+        role: currentUser.role,
+        name: currentUser.displayName,
+        presenterName: (activePresenterTile?.name || meeting.createdByName || currentUser.displayName)
+          .replace(/\s*\(AllyMember\)\s*$/i, '')
+          .trim(),
+        presenterRole: activePresenterTile?.role || meeting.createdByRole || currentUser.role,
+        joinUrl: meeting.joinUrl,
+        meetingTitle: meeting.title,
+        audioEnabled: micOn && !localHold,
+      }),
+    [
+      activePresenterTile?.name,
+      activePresenterTile?.role,
+      currentUser.displayName,
+      currentUser.role,
+      currentUser.uid,
+      localHold,
+      meeting.createdByName,
+      meeting.createdByRole,
+      meeting.joinUrl,
+      meeting.meetingId,
+      meeting.title,
+      micOn,
+    ]
+  );
+
+  const handleOpenAllyMemberPip = useCallback(
+    (e: MouseEvent<HTMLAnchorElement>) => {
+      if (pipLaunchBusy) {
+        e.preventDefault();
+        return;
+      }
+      markExternalAppLaunchWindow(120_000);
+      let settled = false;
+      const pendingTimer = window.setTimeout(() => {
+        if (!settled) {
+          setPipLaunchBusy(true);
+          setAudioAssistStatus('Checking AllyMember floating PiP response...');
+        }
+      }, 180);
+      void observeExternalAppLaunch(1600)
+        .then((launched) => {
+          settled = true;
+          window.clearTimeout(pendingTimer);
+          if (launched) {
+            setAudioAssistStatus(
+              'AllyMember floating PiP triggered — tap Maximize in the bubble to return here.'
+            );
+          } else {
+            setAudioAssistStatus(
+              'No response from AllyMember on this device. Install or update AllyMember on Android with "Display over other apps" enabled.'
+            );
+          }
+        })
+        .catch(() => {
+          settled = true;
+          window.clearTimeout(pendingTimer);
+          setAudioAssistStatus('Could not reach AllyMember PiP. Your browser meeting room stays open.');
+        })
+        .finally(() => {
+          setPipLaunchBusy(false);
+        });
+    },
+    [pipLaunchBusy]
+  );
+
+  const handleAllyMemberPresentAnchorClick = useCallback(() => {
+    markExternalAppLaunchWindow(300_000);
+    let settled = false;
+    // Keep the clicked <a href="allymember://..."> mounted and unobstructed
+    // while Android Chrome dispatches the custom-scheme Intent.
+    const pendingTimer = window.setTimeout(() => {
+      if (!settled) {
+        const msg = 'Opening AllyMember in translucent background mode to share your screen...';
+        setAllyMemberLaunchStatus(msg);
+        setStatusNotice(msg);
+      }
+    }, 180);
+    void observeExternalAppLaunch(1600).then((launched) => {
+      settled = true;
+      window.clearTimeout(pendingTimer);
+      if (launched) {
+        const msg =
+          'AllyMember opened in translucent background overlay. Keep this meeting tab open so members continue seeing and hearing you live.';
+        setAllyMemberLaunchStatus(msg);
+        setStatusNotice(msg);
+        setShowAllyMemberSharePrompt(false);
+      } else {
+        const msg =
+          'No response from AllyMember app on this device. Install or update AllyMember on Android, or use "Present Video" right here.';
+        setAllyMemberLaunchStatus(msg);
+        setStatusNotice(msg);
+        setShowAllyMemberSharePrompt(screenShareSupport.isAndroid);
+      }
+    });
+  }, [screenShareSupport.isAndroid]);
+
   const handleLaunchAllyMemberPresentation = useCallback(
     async (mode: 'screenshare' | 'video_presentation') => {
-      setAllyMemberLaunchStatus('Opening AllyMember in translucent overlay mode...');
+      const openingMsg = 'Opening AllyMember in translucent overlay mode...';
+      setAllyMemberLaunchStatus(openingMsg);
+      setStatusNotice(openingMsg);
       const res = await openAllyMemberPresentationBridge({
         meetingId: meeting.meetingId,
         meetingTitle: meeting.title,
@@ -1260,16 +2508,61 @@ export function ConnectLiveRoom({
         mode,
       });
       if (res.launched) {
-        setAllyMemberLaunchStatus(
-          'AllyMember opened in translucent background overlay. Keep this meeting tab open so members continue seeing and hearing you live.'
-        );
+        const msg =
+          'AllyMember opened in translucent background overlay. Keep this meeting tab open so members continue seeing and hearing you live.';
+        setAllyMemberLaunchStatus(msg);
+        setStatusNotice(msg);
+        setShowAllyMemberSharePrompt(false);
       } else {
-        setAllyMemberLaunchStatus(
-          'AllyMember overlay bridge signal sent without closing this tab. If the app did not appear, update AllyMember or use "Present Video" right here.'
-        );
+        const msg =
+          'No response from AllyMember app on this device. Install or update AllyMember on Android, or use "Present Video" right here.';
+        setAllyMemberLaunchStatus(msg);
+        setStatusNotice(msg);
       }
     },
     [currentUser.displayName, currentUser.role, currentUser.uid, meeting.joinUrl, meeting.meetingId, meeting.roomName, meeting.title]
+  );
+
+  const handleOpenAllyMemberAudioAssist = useCallback(
+    (e: MouseEvent<HTMLAnchorElement>) => {
+      if (audioAssistBusy) {
+        e.preventDefault();
+        return;
+      }
+      // Mark launch window immediately so brief Android focus/route shifts never trigger Hold or auto-lock.
+      markExternalAppLaunchWindow(120_000);
+      let settled = false;
+      // Defer state update slightly so Android Chrome finishes dispatching the <a href="allymember://..."> Intent.
+      const pendingTimer = window.setTimeout(() => {
+        if (!settled) {
+          setAudioAssistBusy(true);
+          setAudioAssistStatus('Checking AllyMember Audio Helper response...');
+        }
+      }, 180);
+      void observeExternalAppLaunch(1600)
+        .then((launched) => {
+          settled = true;
+          window.clearTimeout(pendingTimer);
+          if (launched) {
+            setAudioAssistStatus(
+              'AllyMember responded in background — browser mic & meeting tab stay open.'
+            );
+          } else {
+            setAudioAssistStatus(
+              'No response from AllyMember on this device. Install or update AllyMember on Android for Bluetooth/speaker helper, or keep using browser audio here.'
+            );
+          }
+        })
+        .catch(() => {
+          settled = true;
+          window.clearTimeout(pendingTimer);
+          setAudioAssistStatus('Could not reach AllyMember helper. Your browser meeting audio remains active.');
+        })
+        .finally(() => {
+          setAudioAssistBusy(false);
+        });
+    },
+    [audioAssistBusy]
   );
 
   const handleToggleScreenShare = async () => {
@@ -1296,6 +2589,7 @@ export function ConnectLiveRoom({
       await room.localParticipant.setScreenShareEnabled(next);
       setScreenOn(next);
       setShowAllyMemberSharePrompt(false);
+      void room.startAudio().catch(() => undefined);
       void upsertConnectParticipantState({
         meetingId: meeting.meetingId,
         user: currentUser,
@@ -1661,6 +2955,14 @@ export function ConnectLiveRoom({
       ]);
     }
     await room.disconnect().catch(() => undefined);
+    recoveryGuardRef.current.reset();
+    prevSenderStatsRef.current = null;
+    prevReceiverStatsRef.current.clear();
+    zeroPacketStallCountRef.current.clear();
+    processedMediaTrackIdRef.current = '';
+    speechProcessorRef.current = null;
+    adaptiveGainRef.current = 1.0;
+    videoBitrateThrottledRef.current = false;
     let expired = false;
     if (wasJoined) {
       const leaveRes = await leaveConnectMeetingApi(meeting.meetingId).catch(() => null);
@@ -1682,6 +2984,12 @@ export function ConnectLiveRoom({
         meetingId: meeting.meetingId,
         user: currentUser,
         completed: true,
+      }).catch(() => undefined);
+      void notifySecretaryConnectMinutesReady({
+        meeting,
+        actor: currentUser,
+        directory,
+        meetingCode: meeting.scheduledDate ? `PENDING-${meeting.scheduledDate}` : 'PENDING',
       }).catch(() => undefined);
       setConnectMeetingKeepAlive(false);
       await room.disconnect().catch(() => undefined);
@@ -1722,12 +3030,34 @@ export function ConnectLiveRoom({
     [consents, meeting.meetingId, participants]
   );
 
+  // Hide screen-share-only AllyMember companion participants from avatar grid/counts
+  // while keeping their screenTrack visible in activeScreenShareTile for every member.
+  const visibleRemoteTiles = useMemo(
+    () =>
+      remoteTiles.filter(
+        (t) => !(t.companionApp === 'ally_member' && !t.cameraTrack && !t.isSpeaking)
+      ),
+    [remoteTiles]
+  );
   const activeScreenShareTile = remoteTiles.find((t) => Boolean(t.screenTrack));
+  const activeScreenPresenterName = activeScreenShareTile
+    ? activeScreenShareTile.name.replace(/\s*\(AllyMember\)\s*$/i, '').trim()
+    : '';
+  const isOwnCompanionScreenShare = Boolean(
+    activeScreenShareTile &&
+      activeScreenShareTile.identity === `${currentUser.uid}__allymember`
+  );
   const roomMessages = chatMessages.filter((c) => c.meetingId === meeting.meetingId);
-  const activeSpeakerTile = remoteTiles.find((t) => t.isSpeaking && !t.audioMuted);
-  const myQualityBadge = qualityLabel(localQuality);
+  const activeSpeakerTile = visibleRemoteTiles.find((t) => t.isSpeaking && !t.audioMuted);
+  const myQualityBadge = tierDisplayStyle(localAudioDiag.tier);
+  const remoteIssueSummary = useMemo(
+    () => summarizeRemoteAudioIssues(participantAudioDiag),
+    [participantAudioDiag]
+  );
   const participantCount =
-    connState === ConnectionState.Connected ? remoteTiles.length + 1 : remoteTiles.length;
+    connState === ConnectionState.Connected
+      ? visibleRemoteTiles.length + 1
+      : visibleRemoteTiles.length;
   const activeHandList = Object.entries(raisedHands);
 
   useEffect(() => {
@@ -1740,7 +3070,7 @@ export function ConnectLiveRoom({
   }, [drawerTab, roomMessages.length]);
 
   const activeSpeakerSummary = activeScreenShareTile
-    ? `Presenting: ${activeScreenShareTile.name}`
+    ? `Presenting: ${activeScreenPresenterName}`
     : activeSpeakerTile
       ? `Speaking: ${activeSpeakerTile.name}`
       : micOn && !localHold
@@ -1936,6 +3266,7 @@ export function ConnectLiveRoom({
 
   // Screen 1: Pre-Join Consent & Audio-Only Option
   if (!consentConfirmed || (connState === ConnectionState.Disconnected && !waitingAdmission)) {
+    const activationGate = evaluateConnectMeetingActivationGate(meeting, Date.now());
     return (
       <div className="bg-white dark:bg-[#18271D] border border-[#DCE5DC] dark:border-[#2A3D30] rounded-2xl p-5 sm:p-7 max-w-2xl mx-auto space-y-5">
         <div className="flex items-start justify-between gap-3">
@@ -1959,6 +3290,19 @@ export function ConnectLiveRoom({
             Back
           </button>
         </div>
+
+        {!activationGate.isOpen && (
+          <div
+            role="status"
+            className="rounded-xl border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/30 p-3.5 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2.5"
+          >
+            <Clock className="w-4 h-4 shrink-0 mt-0.5 text-amber-700 dark:text-amber-300" />
+            <div className="space-y-0.5">
+              <div className="font-bold">Scheduled Link Opens at {activationGate.opensAtEatLabel}</div>
+              <p className="leading-relaxed">{activationGate.reason}</p>
+            </div>
+          </div>
+        )}
 
         {meeting.agenda && (
           <div className="rounded-xl bg-[#FAFAF8] dark:bg-[#132018] border border-[#DCE5DC] dark:border-[#2A3D30] p-3.5 text-xs space-y-1">
@@ -2033,14 +3377,21 @@ export function ConnectLiveRoom({
           </div>
           <button
             type="button"
+            disabled={!activationGate.isOpen}
             onClick={() => {
+              if (!activationGate.isOpen) {
+                setRoomError(activationGate.reason);
+                return;
+              }
               setConsentConfirmed(true);
               void connectToRoom(joinAudioOnly);
             }}
-            className="inline-flex items-center gap-2 px-5 py-3 min-h-[48px] rounded-xl bg-[#0E6B38] hover:bg-[#0B572D] text-white text-xs sm:text-sm font-bold cursor-pointer"
+            className="inline-flex items-center gap-2 px-5 py-3 min-h-[48px] rounded-xl bg-[#0E6B38] hover:bg-[#0B572D] disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs sm:text-sm font-bold cursor-pointer"
           >
-            <Video className="w-4 h-4" />
-            Enter Live Meeting Room
+            {activationGate.isOpen ? <Video className="w-4 h-4" /> : <Clock className="w-4 h-4" />}
+            {activationGate.isOpen
+              ? 'Enter Live Meeting Room'
+              : `Opens at ${activationGate.opensAtEatLabel}`}
           </button>
         </div>
       </div>
@@ -2073,23 +3424,31 @@ export function ConnectLiveRoom({
 
   return (
     <div className="rounded-2xl border border-[#2A3D30] bg-[#0F1A13] text-[#EAF2EC] overflow-hidden flex flex-col min-h-[76vh] relative">
-      {/* Mounted Non-Hidden Remote Audio Renderers (avoid display:none which silences Android Chrome!) */}
+      {/* Mounted Non-Hidden Deduplicated Remote Audio Renderers (avoid display:none which silences Android Chrome!) */}
       <div
         className="fixed -left-[9999px] top-0 w-px h-px overflow-hidden opacity-0 pointer-events-none"
         aria-hidden="true"
       >
-        {remoteTiles.flatMap((tile) =>
-          tile.audioTracks.map((track, idx) => (
+        {remoteAudioDescriptors.map((desc) => {
+          const effectiveVol = computeEffectivePlaybackVolume({
+            masterVolume,
+            participantVolume: participantVolumes[desc.participantIdentity] ?? 1.0,
+            localHold,
+            participantLocallyMuted: Boolean(participantLocalMutes[desc.participantIdentity]),
+          });
+          return (
             <RemoteAudioElement
-              key={track.sid || `${tile.identity}_audio_${idx}`}
-              track={track}
+              key={desc.trackSid}
+              track={desc.track}
+              participantIdentity={desc.participantIdentity}
               sinkId={selectedSinkId}
-              muted={localHold}
-              gainBoost={speakerBoost}
-              onPlaybackBlocked={() => setAudioPlaybackBlocked(true)}
+              muted={localHold || Boolean(participantLocalMutes[desc.participantIdentity])}
+              volume={effectiveVol}
+              onPlaybackBlocked={handlePlaybackBlockedCb}
+              onRegisterElement={registerAudioElement}
             />
-          ))
-        )}
+          );
+        })}
       </div>
 
       {/* Top Meeting Bar + 1-Hour Countdown Clock */}
@@ -2260,6 +3619,44 @@ export function ConnectLiveRoom({
         </div>
       )}
 
+      {/* AllyMember Single-Mic Ownership Guard Banner */}
+      {micOwnership.owner === 'ally_member' && (
+        <div className="px-4 py-2 bg-emerald-950/85 border-b border-emerald-600/50 text-emerald-100 text-xs flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 font-semibold">
+            <Smartphone className="w-4 h-4 text-[#6EE7A0] shrink-0" />
+            <span>
+              AllyMember app holds microphone ownership — browser mic paused to prevent duplicate audio.
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => void handleReclaimBrowserMic()}
+            className="px-3 py-1 rounded-lg bg-[#0E6B38] hover:bg-[#0B572D] text-white font-bold cursor-pointer"
+          >
+            Use Browser Mic Here
+          </button>
+        </div>
+      )}
+
+      {/* Discreet Local or Remote Audio Root-Cause Hint */}
+      {(localAudioDiag.tier === 'Poor' || remoteIssueSummary.hasIssue) && !localHold && (
+        <div className="px-4 py-1.5 bg-amber-950/50 border-b border-amber-700/40 text-amber-200 text-[11px] flex items-center justify-between gap-2">
+          <span className="inline-flex items-center gap-1.5">
+            <Activity className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+            <span>
+              {localAudioDiag.tier === 'Poor' ? localAudioDiag.reason : remoteIssueSummary.label}
+            </span>
+          </span>
+          <button
+            type="button"
+            onClick={() => setDrawerTab('controls')}
+            className="underline text-[#6EE7A0] cursor-pointer shrink-0"
+          >
+            Audio Check
+          </button>
+        </div>
+      )}
+
       {/* Status Notice Banner */}
       {statusNotice && !localHold && (
         <div className="px-4 py-2 bg-amber-950/60 border-b border-amber-700/50 text-amber-200 text-xs flex flex-wrap items-center justify-between gap-2">
@@ -2269,14 +3666,14 @@ export function ConnectLiveRoom({
           </div>
           <div className="flex items-center gap-2 shrink-0">
             {showAllyMemberSharePrompt && canScreenShare && (
-              <button
-                type="button"
-                onClick={() => void handleLaunchAllyMemberPresentation('screenshare')}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#0E6B38] hover:bg-[#0B572D] text-white font-bold cursor-pointer"
+              <a
+                href={allyMemberPresentUri}
+                onClick={handleAllyMemberPresentAnchorClick}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#0E6B38] hover:bg-[#0B572D] text-white font-bold cursor-pointer no-underline"
               >
                 <Smartphone className="w-3.5 h-3.5" />
                 Share via AllyMember App
-              </button>
+              </a>
             )}
             <button
               type="button"
@@ -2344,8 +3741,16 @@ export function ConnectLiveRoom({
         <div className="flex-1 p-3 sm:p-4 flex flex-col gap-3 overflow-y-auto">
           {activeScreenShareTile?.screenTrack && (
             <div className="rounded-xl border border-emerald-700/60 bg-black overflow-hidden">
-              <div className="px-3 py-1.5 bg-[#15241A] text-xs font-semibold flex items-center justify-between">
-                <span>Presentation / Screen Share — {activeScreenShareTile.name}</span>
+              <div className="px-3 py-1.5 bg-[#15241A] text-xs font-semibold flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  {isOwnCompanionScreenShare
+                    ? 'You are sharing your screen (Live via AllyMember)'
+                    : `Presenting Screen — ${activeScreenPresenterName}${
+                        activeScreenShareTile.companionApp === 'ally_member'
+                          ? ' (Live via AllyMember)'
+                          : ''
+                      }`}
+                </span>
                 <span className="text-[#6EE7A0] text-[11px]">Live Stream</span>
               </div>
               <div className="aspect-video max-h-[380px] w-full">
@@ -2442,8 +3847,10 @@ export function ConnectLiveRoom({
             </div>
 
             {/* Remote Participant Tiles */}
-            {remoteTiles.map((tile) => {
-              const rq = qualityLabel(tile.quality);
+            {visibleRemoteTiles.map((tile) => {
+              const diag = participantAudioDiag[tile.identity];
+              const tier = diag?.tier || qualityToTier(tile.quality);
+              const rq = tierDisplayStyle(tier);
               const tileHand = Boolean(raisedHands[tile.identity]);
               const tileHold = Boolean(heldParticipants[tile.identity]?.held);
               return (
@@ -2490,9 +3897,18 @@ export function ConnectLiveRoom({
                     </div>
                   )}
 
-                  <div className="absolute top-2 right-2 text-[10px] px-2 py-0.5 rounded bg-black/60 font-semibold">
+                  <div
+                    title={diag?.reason || rq.text}
+                    className="absolute top-2 right-2 text-[10px] px-2 py-0.5 rounded bg-black/70 font-semibold flex items-center gap-1.5"
+                  >
+                    <span className={`w-1.5 h-1.5 rounded-full ${rq.dot}`} />
                     <span className={rq.color}>{rq.text}</span>
                   </div>
+                  {diag && diag.tier === 'Poor' && diag.reason && (
+                    <div className="absolute top-8 right-2 max-w-[75%] text-[10px] px-2 py-0.5 rounded bg-amber-950/90 border border-amber-500/40 text-amber-200 truncate">
+                      {diag.reason}
+                    </div>
+                  )}
 
                   <div className="absolute bottom-2 left-2 right-2 flex items-center justify-between gap-2 px-2.5 py-1 rounded-lg bg-black/65 backdrop-blur-xs text-[11px]">
                     <span className="font-semibold truncate">
@@ -2633,7 +4049,7 @@ export function ConnectLiveRoom({
                     {localHold ? 'On Hold' : 'Connected'}
                   </span>
                 </div>
-                {remoteTiles.map((tile) => (
+                {visibleRemoteTiles.map((tile) => (
                   <div
                     key={tile.identity}
                     className="rounded-xl bg-[#1E3125] p-3 flex items-center justify-between gap-2"
@@ -2725,14 +4141,14 @@ export function ConnectLiveRoom({
 
                 {canScreenShare && (
                   <div className="space-y-1.5 rounded-xl border border-[#2A3D30] bg-[#0F1A13] p-2.5">
-                    <button
-                      type="button"
-                      onClick={() => void handleLaunchAllyMemberPresentation('screenshare')}
-                      className="inline-flex items-center justify-center gap-2 w-full px-3 py-2.5 rounded-xl bg-[#1E3125] hover:bg-[#274030] border border-[#0E6B38] text-[#6EE7A0] font-semibold cursor-pointer"
+                    <a
+                      href={allyMemberPresentUri}
+                      onClick={handleAllyMemberPresentAnchorClick}
+                      className="inline-flex items-center justify-center gap-2 w-full px-3 py-2.5 rounded-xl bg-[#1E3125] hover:bg-[#274030] border border-[#0E6B38] text-[#6EE7A0] font-semibold cursor-pointer no-underline"
                     >
                       <Smartphone className="w-4 h-4" />
                       Share via AllyMember (Translucent Overlay)
-                    </button>
+                    </a>
                     {allyMemberLaunchStatus && (
                       <p className="text-[11px] text-[#9DB0A2] leading-relaxed">
                         {allyMemberLaunchStatus}
@@ -2825,27 +4241,46 @@ export function ConnectLiveRoom({
 
             {drawerTab === 'controls' && (
               <div className="flex-1 overflow-y-auto p-3.5 space-y-3 text-xs">
-                {/* Meeting Speaker Level */}
+                {/* Master Meeting Volume Control (Capped Safely at 100%) */}
                 <div className="space-y-2 rounded-xl bg-[#1E3125] p-3 border border-[#2A3D30]">
-                  <div className="font-semibold flex items-center gap-1.5">
-                    <Volume2 className="w-4 h-4 text-[#6EE7A0]" />
-                    Incoming Audio Volume
+                  <div className="font-semibold flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5">
+                      <Volume2 className="w-4 h-4 text-[#6EE7A0]" />
+                      Master Meeting Volume
+                    </span>
+                    <span className="font-mono-num text-[#6EE7A0]">
+                      {Math.round(masterVolume * 100)}%
+                    </span>
                   </div>
-                  <p className="text-[11px] text-[#9DB0A2]">
-                    Direct 48 kHz WebRTC audio with echo cancellation, noise suppression, auto-gain control, and packet-loss redundancy (RED). Use your phone volume buttons for extra loudness.
-                  </p>
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    step={5}
+                    value={Math.round(masterVolume * 100)}
+                    onChange={(e) => {
+                      const next = clampSafeVolume(Number(e.target.value) / 100, 0.9);
+                      setMasterVolume(next);
+                      saveStoredAudioPreference(MASTER_VOLUME_STORAGE_KEY, String(next));
+                    }}
+                    className="w-full accent-[#0E6B38] cursor-pointer"
+                    aria-label="Master meeting volume"
+                  />
                   <div className="flex gap-1.5">
                     {[
                       { label: 'Quiet (70%)', val: 0.7 },
-                      { label: 'Balanced (85%)', val: 0.85 },
+                      { label: 'Balanced (90%)', val: 0.9 },
                       { label: 'Full (100%)', val: 1.0 },
                     ].map((opt) => (
                       <button
                         key={opt.val}
                         type="button"
-                        onClick={() => setSpeakerBoost(opt.val)}
+                        onClick={() => {
+                          setMasterVolume(opt.val);
+                          saveStoredAudioPreference(MASTER_VOLUME_STORAGE_KEY, String(opt.val));
+                        }}
                         className={`flex-1 py-1.5 px-2 rounded-lg text-[11px] font-semibold cursor-pointer ${
-                          speakerBoost === opt.val
+                          Math.abs(masterVolume - opt.val) < 0.03
                             ? 'bg-[#0E6B38] text-white'
                             : 'bg-[#0F1A13] border border-[#2A3D30] text-[#9DB0A2]'
                         }`}
@@ -2856,27 +4291,245 @@ export function ConnectLiveRoom({
                   </div>
                 </div>
 
-                {/* Audio Speaker Output Selection */}
-                {audioOutputs.length > 0 && (
-                  <div className="space-y-1.5 rounded-xl bg-[#1E3125] p-3">
-                    <div className="font-semibold flex items-center gap-1.5">
-                      <Volume2 className="w-4 h-4 text-[#6EE7A0]" />
-                      Speaker / Audio Output
-                    </div>
-                    <select
-                      value={selectedSinkId}
-                      onChange={(e) => setSelectedSinkId(e.target.value)}
-                      className="w-full px-2.5 py-1.5 rounded-lg bg-[#0F1A13] border border-[#2A3D30] text-white"
-                    >
-                      <option value="">System Default Speaker</option>
-                      {audioOutputs.map((dev) => (
-                        <option key={dev.deviceId} value={dev.deviceId}>
-                          {dev.label || `Speaker (${dev.deviceId.slice(0, 6)})`}
-                        </option>
-                      ))}
-                    </select>
+                {/* Individual Participant Volume Controls */}
+                <div className="space-y-2 rounded-xl bg-[#1E3125] p-3 border border-[#2A3D30]">
+                  <div className="font-semibold flex items-center gap-1.5">
+                    <Users className="w-4 h-4 text-[#6EE7A0]" />
+                    Individual Member Volume
                   </div>
-                )}
+                  {visibleRemoteTiles.length === 0 ? (
+                    <p className="text-[11px] text-[#9DB0A2]">
+                      Per-member sliders appear automatically as other participants join.
+                    </p>
+                  ) : (
+                    <div className="space-y-2.5">
+                      {visibleRemoteTiles.map((tile) => {
+                        const pVol = participantVolumes[tile.identity] ?? 1.0;
+                        const pLocalMuted = Boolean(participantLocalMutes[tile.identity]);
+                        const diag = participantAudioDiag[tile.identity];
+                        const tierInfo = tierDisplayStyle(diag?.tier || qualityToTier(tile.quality));
+                        return (
+                          <div
+                            key={tile.identity}
+                            className="rounded-lg bg-[#0F1A13] border border-[#2A3D30] p-2 space-y-1.5"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="min-w-0">
+                                <div className="font-semibold truncate">{tile.name}</div>
+                                <div className={`text-[10px] ${tierInfo.color}`}>
+                                  {tierInfo.text}
+                                  {diag && diag.incomingBitrateKbps > 0
+                                    ? ` · ${diag.incomingBitrateKbps} kbps · ${diag.packetLossPct}% loss`
+                                    : ''}
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setParticipantLocalMutes((prev) => ({
+                                    ...prev,
+                                    [tile.identity]: !prev[tile.identity],
+                                  }))
+                                }
+                                title={pLocalMuted ? 'Unmute for me' : 'Mute for me'}
+                                className={`p-1.5 rounded-lg cursor-pointer ${
+                                  pLocalMuted
+                                    ? 'bg-red-900/70 text-red-200'
+                                    : 'bg-[#1E3125] text-[#6EE7A0]'
+                                }`}
+                              >
+                                {pLocalMuted ? (
+                                  <VolumeX className="w-3.5 h-3.5" />
+                                ) : (
+                                  <Volume2 className="w-3.5 h-3.5" />
+                                )}
+                              </button>
+                            </div>
+                            <div className="flex items-center gap-2">
+                              <input
+                                type="range"
+                                min={0}
+                                max={100}
+                                step={5}
+                                value={pLocalMuted ? 0 : Math.round(pVol * 100)}
+                                onChange={(e) => {
+                                  const nextVol = clampSafeVolume(Number(e.target.value) / 100, 1.0);
+                                  setParticipantLocalMutes((prev) => ({
+                                    ...prev,
+                                    [tile.identity]: nextVol === 0,
+                                  }));
+                                  setParticipantVolumes((prev) => {
+                                    const nextMap = { ...prev, [tile.identity]: nextVol };
+                                    saveStoredParticipantVolumes(nextMap);
+                                    return nextMap;
+                                  });
+                                }}
+                                className="flex-1 accent-[#0E6B38] cursor-pointer"
+                                aria-label={`Volume for ${tile.name}`}
+                              />
+                              <span className="font-mono-num text-[10px] w-9 text-right text-[#9DB0A2]">
+                                {pLocalMuted ? '0%' : `${Math.round(pVol * 100)}%`}
+                              </span>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                {/* Microphone & Speaker Device Routing */}
+                <div className="space-y-2.5 rounded-xl bg-[#1E3125] p-3 border border-[#2A3D30]">
+                  <div className="font-semibold flex items-center gap-1.5">
+                    <Headphones className="w-4 h-4 text-[#6EE7A0]" />
+                    Microphone &amp; Speaker Routing
+                  </div>
+                  {audioInputs.length > 0 && (
+                    <label className="block space-y-1">
+                      <span className="text-[11px] text-[#9DB0A2]">Microphone Input</span>
+                      <select
+                        value={selectedMicId}
+                        onChange={(e) => void handleSelectMicDevice(e.target.value)}
+                        className="w-full px-2.5 py-1.5 rounded-lg bg-[#0F1A13] border border-[#2A3D30] text-white"
+                      >
+                        <option value="">System Default Microphone</option>
+                        {audioInputs.map((dev) => (
+                          <option key={dev.deviceId} value={dev.deviceId}>
+                            {dev.label || `Microphone (${dev.deviceId.slice(0, 6)})`}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
+
+                  {audioOutputs.length > 0 && (
+                    <label className="block space-y-1">
+                      <span className="text-[11px] text-[#9DB0A2]">Speaker / Bluetooth Output</span>
+                      <select
+                        value={selectedSinkId}
+                        onChange={(e) => void handleSelectSpeakerDevice(e.target.value)}
+                        className="w-full px-2.5 py-1.5 rounded-lg bg-[#0F1A13] border border-[#2A3D30] text-white"
+                      >
+                        <option value="">System Default Speaker</option>
+                        {audioOutputs.map((dev) => (
+                          <option key={dev.deviceId} value={dev.deviceId}>
+                            {dev.label || `Speaker (${dev.deviceId.slice(0, 6)})`}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                    <a
+                      href={audioAssistUri}
+                      onClick={handleOpenAllyMemberAudioAssist}
+                      aria-disabled={audioAssistBusy}
+                      className={`w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg bg-[#0F1A13] hover:bg-[#274030] border border-[#0E6B38]/60 text-[#6EE7A0] font-semibold cursor-pointer no-underline ${
+                        audioAssistBusy ? 'opacity-60' : ''
+                      }`}
+                    >
+                      <Smartphone className="w-3.5 h-3.5 shrink-0" />
+                      <span>
+                        {audioAssistBusy ? 'Starting...' : 'Audio Helper (AllyMember)'}
+                      </span>
+                    </a>
+                    <a
+                      href={allyMemberPipUri}
+                      onClick={handleOpenAllyMemberPip}
+                      aria-disabled={pipLaunchBusy}
+                      className={`w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg bg-[#0F1A13] hover:bg-[#274030] border border-[#0E6B38]/60 text-[#6EE7A0] font-semibold cursor-pointer no-underline ${
+                        pipLaunchBusy ? 'opacity-60' : ''
+                      }`}
+                    >
+                      <MonitorUp className="w-3.5 h-3.5 shrink-0" />
+                      <span>
+                        {pipLaunchBusy ? 'Opening PiP...' : 'Float PiP (AllyMember)'}
+                      </span>
+                    </a>
+                  </div>
+                  {audioAssistStatus && (
+                    <p className="text-[11px] text-[#9DB0A2] leading-snug">{audioAssistStatus}</p>
+                  )}
+                </div>
+
+                {/* Live Audio Diagnostics & Self-Test */}
+                <div className="space-y-2.5 rounded-xl bg-[#1E3125] p-3 border border-[#2A3D30]">
+                  <div className="font-semibold flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5">
+                      <Activity className="w-4 h-4 text-[#6EE7A0]" />
+                      Audio Health &amp; Self-Test
+                    </span>
+                    <span className={`text-[11px] font-bold ${myQualityBadge.color}`}>
+                      {localAudioDiag.tier}
+                    </span>
+                  </div>
+
+                  {/* Live Mic Input Level Bar */}
+                  <div className="space-y-1">
+                    <div className="flex justify-between text-[10px] text-[#9DB0A2]">
+                      <span>Mic Input ({localAudioDiag.micLevel.dbfs} dBFS)</span>
+                      <span className="capitalize">{localAudioDiag.micLevel.classification}</span>
+                    </div>
+                    <div className="h-2 rounded-full bg-[#0F1A13] overflow-hidden border border-[#2A3D30]">
+                      <div
+                        className={`h-full transition-all duration-150 ${
+                          localAudioDiag.micLevel.classification === 'clipped'
+                            ? 'bg-red-500'
+                            : localAudioDiag.micLevel.classification === 'weak'
+                              ? 'bg-amber-400'
+                              : 'bg-emerald-400'
+                        }`}
+                        style={{
+                          width: `${Math.min(100, Math.max(4, Math.round(localAudioDiag.micLevel.rms * 420)))}%`,
+                        }}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-1.5 text-[10px] font-mono-num">
+                    <div className="rounded bg-[#0F1A13] px-2 py-1">
+                      <div className="text-[#9DB0A2]">Uplink</div>
+                      <div>{localAudioDiag.outgoingBitrateKbps} kbps</div>
+                    </div>
+                    <div className="rounded bg-[#0F1A13] px-2 py-1">
+                      <div className="text-[#9DB0A2]">Loss / Jitter</div>
+                      <div>
+                        {localAudioDiag.packetLossPct}% / {Math.round(localAudioDiag.jitterMs)}ms
+                      </div>
+                    </div>
+                    <div className="rounded bg-[#0F1A13] px-2 py-1">
+                      <div className="text-[#9DB0A2]">RTT</div>
+                      <div>{localAudioDiag.rttMs} ms</div>
+                    </div>
+                  </div>
+
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      disabled={speakerTestPlaying}
+                      onClick={() => void handlePlaySpeakerTestTone()}
+                      className="flex-1 py-2 px-2.5 rounded-lg bg-[#0F1A13] hover:bg-[#274030] border border-[#2A3D30] text-[#6EE7A0] font-semibold cursor-pointer disabled:opacity-50"
+                    >
+                      {speakerTestPlaying ? 'Playing Chime...' : 'Test Speaker'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={micSelfTestState !== 'idle'}
+                      onClick={() => void handleRunMicLoopbackTest()}
+                      className="flex-1 py-2 px-2.5 rounded-lg bg-[#0F1A13] hover:bg-[#274030] border border-[#2A3D30] text-[#6EE7A0] font-semibold cursor-pointer disabled:opacity-50"
+                    >
+                      {micSelfTestState === 'recording'
+                        ? 'Recording 2.5s...'
+                        : micSelfTestState === 'playing'
+                          ? 'Playing Back...'
+                          : 'Test Mic (2.5s)'}
+                    </button>
+                  </div>
+                  {micSelfTestMessage && (
+                    <p className="text-[11px] text-[#9DB0A2]">{micSelfTestMessage}</p>
+                  )}
+                </div>
 
                 {/* Recording Control with Live Consent Gate */}
                 {canRecordMeeting && (
@@ -3074,18 +4727,30 @@ export function ConnectLiveRoom({
           </button>
         )}
 
-        <button
-          type="button"
-          onClick={() => void handleToggleScreenShare()}
-          className={`inline-flex items-center gap-1.5 px-3.5 py-2.5 min-h-[46px] rounded-xl text-xs font-bold cursor-pointer ${
-            screenOn
-              ? 'bg-[#0E6B38] text-white'
-              : 'bg-[#1E3125] hover:bg-[#274030] text-white'
-          }`}
-        >
-          <MonitorUp className="w-4 h-4" />
-          <span className="hidden sm:inline">{screenOn ? 'Stop Share' : 'Share Screen'}</span>
-        </button>
+        {canScreenShare && !screenOn && !screenShareSupport.supported && screenShareSupport.isAndroid ? (
+          <a
+            href={allyMemberPresentUri}
+            onClick={handleAllyMemberPresentAnchorClick}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2.5 min-h-[46px] rounded-xl text-xs font-bold cursor-pointer no-underline bg-[#1E3125] hover:bg-[#274030] border border-[#0E6B38]/60 text-[#6EE7A0]"
+            title="Share your Android screen via AllyMember translucent overlay"
+          >
+            <MonitorUp className="w-4 h-4" />
+            <span className="hidden sm:inline">Share Screen</span>
+          </a>
+        ) : (
+          <button
+            type="button"
+            onClick={() => void handleToggleScreenShare()}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-2.5 min-h-[46px] rounded-xl text-xs font-bold cursor-pointer ${
+              screenOn
+                ? 'bg-[#0E6B38] text-white'
+                : 'bg-[#1E3125] hover:bg-[#274030] text-white'
+            }`}
+          >
+            <MonitorUp className="w-4 h-4" />
+            <span className="hidden sm:inline">{screenOn ? 'Stop Share' : 'Share Screen'}</span>
+          </button>
+        )}
 
         <button
           type="button"

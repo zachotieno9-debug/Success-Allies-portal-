@@ -1,11 +1,37 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildAllyMemberAudioAssistUri,
+  buildAllyMemberPipUri,
   buildAllyMemberPresentUri,
+  buildAllyMemberScreenShareUri,
   COMPANION_APPS,
   evaluateCompanionAppStatus,
   getEligibleCompanionAppsForRole,
 } from './companionApps.ts';
+import {
+  ADAPTIVE_MIC_GAIN_MAX,
+  ADAPTIVE_MIC_GAIN_MIN,
+  AudioRecoveryGuard,
+  clampSafeVolume,
+  classifyLocalAudioHealth,
+  classifyMicSignal,
+  classifyRemoteParticipantAudio,
+  computeEffectivePlaybackVolume,
+  computeReceiverStatsDelta,
+  computeSafeAdaptiveMicGain,
+  computeSenderStatsDelta,
+  CONNECT_AUDIO_CAPTURE_DEFAULTS,
+  CONNECT_AUDIO_PUBLISH_DEFAULTS,
+  CONNECT_VIDEO_CAPTURE_DEFAULTS,
+  deduplicateRemoteAudioTracks,
+  detectZeroPacketMediaStall,
+  isAllyMemberCompanionForUser,
+  resolveNextMicOwnership,
+  shouldTriggerHoldOnTrackEnd,
+  summarizeRemoteAudioIssues,
+} from './connectAudioEngine.ts';
+import { ConnectionQuality, ConnectionState, Track } from 'livekit-client';
 import { readFileSync, existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import {
@@ -24,7 +50,12 @@ import {
   resolvePaymentCategoryMetadata,
   shouldShowPaymentPatienceNotice,
 } from './integrationMatching';
-import { deriveAttendanceRosterForDate, generateNextMeetingCode } from './minutesGenerator';
+import {
+  buildDeterministicSavaMinutesDraft,
+  deriveAttendanceRosterForDate,
+  extractMeetingInsightsFromTranscript,
+  generateNextMeetingCode,
+} from './minutesGenerator';
 import { buildMoneyFlowReport } from './moneyFlowAnalytics';
 import { runLocalSavaEngine } from './savaLocalEngine';
 import {
@@ -39,11 +70,14 @@ import {
   compareRepaymentMethods,
 } from './loanCalculator';
 import { buildWeeklyCooperativeTrends, getIsoMonday } from './ledgerTrends';
+import { buildChairpersonAnalyticsReport } from './chairpersonAnalytics';
 import {
+  AUTO_SCHEDULED_MEETING_MARKER,
   buildConnectWhatsAppShareUrl,
   computeConnectMeetingCountdown,
   computeUpdatedReconnectAttendance,
   CONNECT_QUICK_REACTIONS,
+  evaluateConnectMeetingActivationGate,
   evaluateRecordingConsentGate,
   extractMeetingIdFromPathname,
   formatBytesHuman,
@@ -52,11 +86,15 @@ import {
   parseMeetingIdFromInput,
   setConnectMeetingKeepAlive,
 } from './connectHelpers';
+import express from 'express';
 import {
   buildMeetingJoinUrl,
+  buildScheduledDispatchPlan,
+  createConnectRouter,
   createPresignedS3GetUrl,
   generateCryptographicMeetingId,
   resolveLiveKitRolePermissions,
+  resolveScheduledMondayWave,
 } from '../../server/connectRoutes';
 import {
   assessMemberLoanCapacity,
@@ -79,6 +117,10 @@ import {
 import {
   buildAllyMemberPayUri,
   isAllyMemberApkConfigured,
+  isWithinExternalAppLaunchWindow,
+  markExternalAppLaunchWindow,
+  sanitizeProfilePictureUrl,
+  shortenExternalAppLaunchGrace,
 } from './portalService';
 import {
   assistedUssdPaymentProvider,
@@ -125,9 +167,20 @@ import {
 import crypto from 'node:crypto';
 import { connectedFirebaseConfig } from './firebaseApp';
 import {
+  normalizeMpesaRefForLock,
+  parseReceiptVerificationInput,
   stampReceiptSecurityFields,
   verifyDigitalReceiptAuthenticity,
+  verifyReceiptOfflineQrPreview,
 } from './receiptSecurity';
+import { parseReceiptTextLines } from './receiptFileParser';
+import {
+  buildServerCanonicalString,
+  computeReceiptHmacSha256,
+  formatShortSeal,
+  verifyBackendReceiptRecord,
+  type StoredBackendReceiptRecord,
+} from '../../server/receiptRoutes';
 import {
   buildTriLingualLoanExplanation,
   classifyCreditScoreCategory,
@@ -773,8 +826,8 @@ test('Financial Accounting: 3% monthly reducing balance loan interest & live pos
 test('Financial Accounting: unique receipt number generation format', () => {
   const r1 = generateReceiptNumber();
   const r2 = generateReceiptNumber();
-  assert.match(r1, /^SA-\d{8}-\d{4}$/);
-  assert.match(r2, /^SA-\d{8}-\d{4}$/);
+  assert.match(r1, /^SA-\d{4}-\d{6}$/);
+  assert.match(r2, /^SA-\d{4}-\d{6}$/);
   assert.notEqual(r1, r2);
 });
 
@@ -1662,8 +1715,9 @@ test('AllyMember 8:10 AM & 9:10 PM EAT Bell + Multi-Stage Schedule: 5-stage time
   assert.equal(state905.isNineTenMeetStartWindow, false);
 
   const stages905 = getMondayMeetScheduleStages(state905);
-  assert.equal(stages905.length, 5);
+  assert.equal(stages905.length, 6);
   assert.equal(stages905.find((s) => s.key === '810am_agenda_link')?.state, 'completed');
+  assert.equal(stages905.find((s) => s.key === '830pm_reminder')?.state, 'completed');
   assert.equal(stages905.find((s) => s.key === '9pm_notice')?.state, 'completed');
   assert.equal(stages905.find((s) => s.key === '905pm_final_call')?.state, 'active');
   assert.equal(stages905.find((s) => s.key === '910pm_sound_bell')?.state, 'upcoming');
@@ -1682,7 +1736,9 @@ test('AllyMember 8:10 AM & 9:10 PM EAT Bell + Multi-Stage Schedule: 5-stage time
   assert.ok(alertUri.startsWith('allymember://meet-alert?'));
   const parsed = new URL(alertUri);
   assert.equal(parsed.searchParams.get('earlyNoticeTime'), '08:10_EAT');
+  assert.equal(parsed.searchParams.get('midNoticeTime'), '20:30_EAT');
   assert.equal(parsed.searchParams.get('noticeTime'), '21:00_EAT');
+  assert.equal(parsed.searchParams.get('linkActivatesAt'), '21:00_EAT');
   assert.equal(parsed.searchParams.get('soundTime'), '21:10_EAT');
   assert.equal(parsed.searchParams.get('cadence'), 'fortnightly_14d');
   assert.equal(parsed.searchParams.get('soundProfile'), 'cooperative_bell_910pm');
@@ -3614,8 +3670,15 @@ test('Tamper-evident digital receipts: QR payload, cryptographic seal, and fraud
     actorName: 'Treasurer Faith',
   };
 
-  assert.equal(receiptDoc.securityVersion, 'SA-V2');
-  assert.ok(receiptDoc.qrPayload?.includes('verifyReceipt=RCP-20270104-8821'));
+  assert.equal(receiptDoc.securityVersion, 'SA-V3');
+  assert.ok(receiptDoc.qrPayload?.includes('receipt=RCP-20270104-8821'));
+
+  // Supports both ?receipt= and legacy ?verifyReceipt= parameter parsing
+  assert.equal(parseReceiptVerificationInput(receiptDoc.qrPayload!).receiptNumber, 'RCP-20270104-8821');
+  assert.equal(
+    parseReceiptVerificationInput('https://success-allies-2026-za.web.app/?verifyReceipt=RCP-20270104-8821').receiptNumber,
+    'RCP-20270104-8821'
+  );
 
   // 1. Authentic QR URL passes all integrity checks
   const okRes = verifyDigitalReceiptAuthenticity({
@@ -4689,6 +4752,1676 @@ test('Money Flow & Member Contributions Analytics: prevents double-counting, exc
   assert.equal(report.pipeline.treasurerQueueCount, 1);
   assert.equal(report.pipeline.treasurerQueueKes, 200);
 });
+
+test('Success Allies Connect Adaptive Audio Engine: constraints, safe volume, delta stats, root-cause diagnostics, dedup, circuit breaker & AllyMember ownership', () => {
+  // 1. Capture & Speech Publish constraints
+  assert.equal(CONNECT_AUDIO_CAPTURE_DEFAULTS.echoCancellation, true);
+  assert.equal(CONNECT_AUDIO_CAPTURE_DEFAULTS.noiseSuppression, true);
+  assert.equal(CONNECT_AUDIO_CAPTURE_DEFAULTS.autoGainControl, true);
+  assert.deepEqual(CONNECT_AUDIO_CAPTURE_DEFAULTS.sampleRate, { ideal: 48000 });
+  assert.deepEqual(CONNECT_AUDIO_CAPTURE_DEFAULTS.channelCount, { ideal: 1 });
+  assert.equal(CONNECT_AUDIO_PUBLISH_DEFAULTS.audioPreset.maxBitrate, 32_000);
+  assert.equal(CONNECT_AUDIO_PUBLISH_DEFAULTS.audioPreset.priority, 'high');
+  assert.equal(CONNECT_AUDIO_PUBLISH_DEFAULTS.dtx, false);
+  assert.equal(CONNECT_AUDIO_PUBLISH_DEFAULTS.red, true);
+  assert.equal(CONNECT_AUDIO_PUBLISH_DEFAULTS.stopMicTrackOnMute, false);
+
+  // 2. Safe playback volume clamping never exceeds device max (1.0) and respects hold/mute
+  assert.equal(clampSafeVolume(1.8), 1);
+  assert.equal(clampSafeVolume(-0.4), 0);
+  assert.equal(clampSafeVolume(Number.NaN, 0.9), 0.9);
+  assert.equal(
+    computeEffectivePlaybackVolume({
+      masterVolume: 0.8,
+      participantVolume: 1.5,
+      localHold: false,
+      participantLocallyMuted: false,
+    }),
+    0.8
+  );
+  assert.equal(
+    computeEffectivePlaybackVolume({
+      masterVolume: 1.0,
+      participantVolume: 1.0,
+      localHold: true,
+      participantLocallyMuted: false,
+    }),
+    0
+  );
+  assert.equal(
+    computeEffectivePlaybackVolume({
+      masterVolume: 1.0,
+      participantVolume: 1.0,
+      localHold: false,
+      participantLocallyMuted: true,
+    }),
+    0
+  );
+
+  // 3. Mic signal level classification (silent vs weak vs healthy vs clipped)
+  assert.equal(classifyMicSignal(0.0002, 0.0005).classification, 'silent');
+  assert.equal(classifyMicSignal(0.005, 0.012).classification, 'weak');
+  assert.equal(classifyMicSignal(0.08, 0.28).classification, 'healthy');
+  assert.equal(classifyMicSignal(0.45, 0.98).classification, 'clipped');
+
+  // 4. Successive-sample delta stats (never misreads cumulative counters as instantaneous)
+  assert.equal(
+    computeSenderStatsDelta(null, {
+      timestamp: 10_000,
+      bytesSent: 120_000,
+      packetsSent: 500,
+      packetsLost: 20,
+      jitter: 0.01,
+      roundTripTime: 0.05,
+    }),
+    null
+  );
+  const senderDelta = computeSenderStatsDelta(
+    {
+      timestamp: 10_000,
+      bytesSent: 120_000,
+      packetsSent: 500,
+      packetsLost: 100, // high cumulative historical loss must NOT distort next clean window
+      jitter: 0.01,
+      roundTripTime: 0.05,
+    },
+    {
+      timestamp: 13_000, // 3 seconds later
+      bytesSent: 132_000, // +12,000 bytes = 32 kbps
+      packetsSent: 650, // +150 packets
+      packetsLost: 100, // +0 new packets lost in interval
+      jitter: 0.008,
+      roundTripTime: 0.06,
+    }
+  );
+  assert.ok(senderDelta);
+  assert.equal(senderDelta.outgoingBitrateKbps, 32);
+  assert.equal(senderDelta.packetLossPct, 0);
+  assert.equal(senderDelta.rttMs, 60);
+
+  const receiverCleanDelta = computeReceiverStatsDelta(
+    {
+      timestamp: 20_000,
+      bytesReceived: 50_000,
+      packetsReceived: 200,
+      packetsLost: 10,
+      jitter: 0.01,
+      jitterBufferDelay: 1.0,
+      concealedSamples: 0,
+      silentConcealedSamples: 0,
+      totalSamplesDuration: 10,
+      totalAudioEnergy: 0.5,
+    },
+    {
+      timestamp: 23_000,
+      bytesReceived: 62_000,
+      packetsReceived: 350,
+      packetsLost: 10,
+      jitter: 0.009,
+      jitterBufferDelay: 2.5,
+      concealedSamples: 0,
+      silentConcealedSamples: 0,
+      totalSamplesDuration: 13,
+      totalAudioEnergy: 0.50004, // very low energy despite speaking & clean network => weak sender mic
+    }
+  );
+  assert.ok(receiverCleanDelta);
+  assert.equal(receiverCleanDelta.incomingBitrateKbps, 32);
+  assert.equal(receiverCleanDelta.packetLossPct, 0);
+
+  // 5. Root-cause diagnostics distinguish sender weak mic vs poor network vs playback stall vs reconnecting
+  const weakMicDiag = classifyRemoteParticipantAudio({
+    identity: 'Alice',
+    connectionQuality: ConnectionQuality.Excellent,
+    roomState: ConnectionState.Connected,
+    audioMuted: false,
+    hasSubscribedAudioTrack: true,
+    isSpeaking: true,
+    playbackBlockedOrPaused: false,
+    delta: receiverCleanDelta,
+  });
+  assert.equal(weakMicDiag.tier, 'Poor');
+  assert.equal(weakMicDiag.origin, 'sender');
+  assert.equal(weakMicDiag.isWeakInput, true);
+
+  const playbackStallDiag = classifyRemoteParticipantAudio({
+    identity: 'Brian',
+    connectionQuality: ConnectionQuality.Excellent,
+    roomState: ConnectionState.Connected,
+    audioMuted: false,
+    hasSubscribedAudioTrack: true,
+    isSpeaking: true,
+    playbackBlockedOrPaused: true,
+    delta: receiverCleanDelta,
+  });
+  assert.equal(playbackStallDiag.tier, 'Poor');
+  assert.equal(playbackStallDiag.origin, 'playback');
+
+  const poorNetDiag = classifyRemoteParticipantAudio({
+    identity: 'Carol',
+    connectionQuality: ConnectionQuality.Poor,
+    roomState: ConnectionState.Connected,
+    audioMuted: false,
+    hasSubscribedAudioTrack: true,
+    isSpeaking: true,
+    playbackBlockedOrPaused: false,
+    delta: {
+      ...receiverCleanDelta,
+      packetLossPct: 9.5,
+      jitterMs: 55,
+      concealmentRatio: 0.15,
+    },
+  });
+  assert.equal(poorNetDiag.tier, 'Poor');
+  assert.equal(poorNetDiag.origin, 'network');
+
+  const reconnectingDiag = classifyLocalAudioHealth({
+    roomState: ConnectionState.Reconnecting,
+    connectionQuality: ConnectionQuality.Lost,
+    micOn: true,
+    localHold: false,
+    micTrackEnded: false,
+    micTrackMutedByOs: false,
+    micLevel: classifyMicSignal(0.05, 0.2),
+    consecutiveWeakSamples: 0,
+    consecutiveSilentSamples: 0,
+    consecutiveClippedSamples: 0,
+    delta: senderDelta,
+  });
+  assert.equal(reconnectingDiag.tier, 'Reconnecting');
+
+  // 6. Track & companion deduplication prevents double playback
+  const deduped = deduplicateRemoteAudioTracks([
+    {
+      identity: 'u_chair',
+      source: Track.Source.Microphone,
+      trackSid: 'TR_MIC_1',
+      isMuted: false,
+    },
+    {
+      identity: 'u_chair',
+      source: Track.Source.Microphone,
+      trackSid: 'TR_MIC_1', // same trackSid duplicate
+      isMuted: false,
+    },
+    {
+      identity: 'u_chair__allymember',
+      parentUid: 'u_chair',
+      companionApp: 'ally_member',
+      source: Track.Source.Microphone,
+      trackSid: 'TR_MIC_COMPANION', // duplicate companion mic for same parent member
+      isMuted: false,
+    },
+    {
+      identity: 'u_chair__allymember',
+      parentUid: 'u_chair',
+      companionApp: 'ally_member',
+      source: Track.Source.ScreenShareAudio,
+      trackSid: 'TR_SCREEN_AUD',
+      isMuted: false,
+    },
+  ]);
+  assert.equal(deduped.length, 2);
+  assert.equal(deduped[0].trackSid, 'TR_MIC_1');
+  assert.equal(deduped[1].trackSid, 'TR_SCREEN_AUD');
+
+  // 7. Recovery Circuit Breaker prevents endless loops
+  const guard = new AudioRecoveryGuard();
+  assert.equal(guard.canAttempt('mic', { cooldownMs: 10_000, maxPerWindow: 2, nowMs: 1000 }), true);
+  guard.recordAttempt('mic', 1000);
+  assert.equal(guard.canAttempt('mic', { cooldownMs: 10_000, maxPerWindow: 2, nowMs: 5000 }), false);
+  assert.equal(guard.canAttempt('mic', { cooldownMs: 10_000, maxPerWindow: 2, nowMs: 12_000 }), true);
+  guard.recordAttempt('mic', 12_000);
+  assert.equal(guard.canAttempt('mic', { cooldownMs: 10_000, maxPerWindow: 2, nowMs: 30_000 }), false);
+
+  // 8. AllyMember single-authoritative-mic ownership + URI contract
+  assert.equal(
+    isAllyMemberCompanionForUser(
+      'u_chair__allymember',
+      JSON.stringify({ companionApp: 'ally_member', parentUid: 'u_chair' }),
+      'u_chair'
+    ),
+    true
+  );
+  let ownership = resolveNextMicOwnership(
+    {
+      owner: 'browser',
+      companionIdentity: null,
+      companionConnected: false,
+      lastChangedAtMs: 0,
+      reason: 'init',
+    },
+    { type: 'companion_claimed_mic', companionIdentity: 'u_chair__allymember', nowMs: 100 }
+  );
+  assert.equal(ownership.owner, 'ally_member');
+  ownership = resolveNextMicOwnership(ownership, { type: 'browser_reclaimed_mic', nowMs: 200 });
+  assert.equal(ownership.owner, 'browser');
+  ownership = resolveNextMicOwnership(ownership, {
+    type: 'companion_disconnected',
+    companionIdentity: 'u_chair__allymember',
+    nowMs: 300,
+  });
+  assert.equal(ownership.owner, 'browser');
+  assert.equal(ownership.companionConnected, false);
+
+  const shareUri = new URL(
+    buildAllyMemberPresentUri({
+      meetingId: 'sac_audio_01',
+      meetingTitle: 'Board Call',
+      joinUrl: 'https://success-allies-2026-za.web.app/meeting/sac_audio_01',
+      roomName: 'sac_audio_01',
+      memberUid: 'u_chair',
+      memberName: 'Chair',
+      role: 'chairperson',
+      mode: 'screenshare',
+    })
+  );
+  assert.equal(shareUri.searchParams.get('micOwner'), 'browser');
+  assert.equal(shareUri.searchParams.get('allowDuplicateMic'), 'false');
+  assert.equal(shareUri.searchParams.get('companionRole'), 'ally_member_screenshare');
+  assert.equal(shareUri.searchParams.get('audioFocusPolicy'), 'preserve_browser_audio');
+});
+
+test('Profile Picture Upload & Camera Capture: preserves compressed base64 data URLs, prevents auto-lock on picker launch, and permits Firestore sync', () => {
+  // 1. Compressed JPEG Data URLs (> 500 chars) are NOT truncated and unsafe schemes are rejected
+  const sampleBase64 = `data:image/jpeg;base64,${'A'.repeat(2000)}`;
+  assert.equal(sanitizeProfilePictureUrl(sampleBase64), sampleBase64);
+  assert.equal(sanitizeProfilePictureUrl('https://example.com/avatar.jpg'), 'https://example.com/avatar.jpg');
+  assert.equal(sanitizeProfilePictureUrl('javascript:alert(1)'), '');
+  assert.equal(sanitizeProfilePictureUrl('data:text/html;base64,PGgxPkhlbGxvPC9oMT4='), '');
+
+  // 2. External file picker grace prevents session lock while returning from phone gallery
+  markExternalAppLaunchWindow(180_000);
+  assert.equal(isWithinExternalAppLaunchWindow(), true);
+  shortenExternalAppLaunchGrace(0);
+  assert.equal(isWithinExternalAppLaunchWindow(Date.now() + 50), false);
+
+  // 3. Firestore rules and ProfileSettingsView align with gallery + in-page camera separation
+  const rulesText = readFileSync(resolve(process.cwd(), 'firestore.rules'), 'utf8');
+  assert.ok(rulesText.includes("'profilePictureUrl'"));
+
+  const sharedViewsText = readFileSync(resolve(process.cwd(), 'src/components/SharedViews.tsx'), 'utf8');
+  assert.ok(!sharedViewsText.includes('capture="user"'), 'Must not force OS camera-only on gallery upload input');
+  assert.ok(sharedViewsText.includes('openInPageCamera'));
+});
+
+test('Chairperson Executive Analytics: correlates attendance vs finances, builds Treasurer pipeline funnel, prevents double-counting, and computes loan capacity', () => {
+  const cfg = {
+    ...DEFAULT_GROUP_CONFIG,
+    updatedByUid: 'chair_1',
+    updatedByName: 'Chairperson',
+  };
+
+  const report = buildChairpersonAnalyticsReport({
+    members: [
+      { uid: 'u1', displayName: 'Alice Wambui', memberCode: 'SA-001' },
+      { uid: 'u2', displayName: 'Brian Otieno', memberCode: 'SA-002' },
+    ],
+    contributions: [
+      {
+        id: 'c1',
+        memberUid: 'u1',
+        memberName: 'Alice Wambui',
+        weekDate: '2027-01-04',
+        totalAmountKes: 200,
+        growthAllocationKes: 50,
+        savingsAllocationKes: 150,
+        storageAccountLabel: 'M-Shwari',
+        referenceCode: 'MP001',
+        receiptNumber: 'RCP-001',
+        status: 'posted',
+        reversalOfId: '',
+        recordedByUid: 't1',
+        recordedByName: 'Treasurer',
+        notes: '',
+      },
+      {
+        id: 'c2',
+        memberUid: 'u2',
+        memberName: 'Brian Otieno',
+        weekDate: '2027-01-04',
+        totalAmountKes: 200,
+        growthAllocationKes: 50,
+        savingsAllocationKes: 150,
+        storageAccountLabel: 'M-Shwari',
+        referenceCode: 'MP002',
+        receiptNumber: 'RCP-002',
+        status: 'posted',
+        reversalOfId: '',
+        recordedByUid: 't1',
+        recordedByName: 'Treasurer',
+        notes: '',
+      },
+      {
+        id: 'c3',
+        memberUid: 'u1',
+        memberName: 'Alice Wambui',
+        weekDate: '2027-01-11',
+        totalAmountKes: 200,
+        growthAllocationKes: 50,
+        savingsAllocationKes: 150,
+        storageAccountLabel: 'M-Shwari',
+        referenceCode: 'MP003',
+        receiptNumber: 'RCP-003',
+        status: 'posted',
+        reversalOfId: '',
+        recordedByUid: 't1',
+        recordedByName: 'Treasurer',
+        notes: '',
+      },
+    ],
+    transactions: [
+      // Duplicate companion ledger row for c1 (must NOT double count)
+      {
+        id: 'tx_dup_1',
+        memberUid: 'u1',
+        memberName: 'Alice Wambui',
+        transactionDate: '2027-01-04',
+        type: 'contribution_savings',
+        direction: 'credit',
+        fundCategory: 'individual_savings',
+        amountKes: 150,
+        referenceNumber: 'MP001',
+        receiptNumber: 'RCP-001',
+        description: 'Companion savings row',
+        manualEntryNotice: '',
+        status: 'posted',
+        reversalOfId: '',
+        actorUid: 't1',
+        actorName: 'Treasurer',
+      },
+      // Penalty income in Week 2 when Brian was absent
+      {
+        id: 'tx_pen_2',
+        memberUid: 'u2',
+        memberName: 'Brian Otieno',
+        transactionDate: '2027-01-11',
+        type: 'penalty_absence',
+        direction: 'credit',
+        fundCategory: 'penalty_income',
+        amountKes: 100,
+        referenceNumber: 'PEN-002',
+        receiptNumber: 'RCP-PEN-002',
+        description: 'Absence penalty',
+        manualEntryNotice: '',
+        status: 'posted',
+        reversalOfId: '',
+        actorUid: 't1',
+        actorName: 'Treasurer',
+      },
+    ],
+    attendanceRecords: [
+      {
+        id: 'a1',
+        weekDate: '2027-01-04',
+        memberUid: 'u1',
+        memberName: 'Alice Wambui',
+        status: 'present',
+        penaltyKes: 0,
+        penaltyTxId: '',
+        recordedByUid: 'sec_1',
+        notes: '',
+      },
+      {
+        id: 'a2',
+        weekDate: '2027-01-04',
+        memberUid: 'u2',
+        memberName: 'Brian Otieno',
+        status: 'present',
+        penaltyKes: 0,
+        penaltyTxId: '',
+        recordedByUid: 'sec_1',
+        notes: '',
+      },
+      {
+        id: 'a3',
+        weekDate: '2027-01-11',
+        memberUid: 'u1',
+        memberName: 'Alice Wambui',
+        status: 'present',
+        penaltyKes: 0,
+        penaltyTxId: '',
+        recordedByUid: 'sec_1',
+        notes: '',
+      },
+      {
+        id: 'a4',
+        weekDate: '2027-01-11',
+        memberUid: 'u2',
+        memberName: 'Brian Otieno',
+        status: 'absent_cutoff',
+        penaltyKes: 100,
+        penaltyTxId: '',
+        fineStatus: 'unpaid',
+        recordedByUid: 'sec_1',
+        notes: '',
+      },
+    ],
+    loans: [
+      {
+        id: 'loan_1',
+        memberUid: 'u1',
+        memberName: 'Alice Wambui',
+        principalKes: 200,
+        interestRatePercent: 3,
+        purpose: 'Textbooks',
+        eligibilityNote: 'Test',
+        status: 'disbursed',
+        reviewedByUid: 'chair_1',
+        reviewedByName: 'Chair',
+        dueDate: '2027-03-01',
+        disbursedDate: '2027-01-12',
+      },
+    ],
+    repayments: [],
+    paymentRequests: [
+      {
+        id: 'pr1',
+        memberUid: 'u1',
+        memberName: 'Alice Wambui',
+        memberCode: 'SA-001',
+        category: 'contribution',
+        amountKes: 200,
+        notes: '',
+        relatedEntityType: 'contribution',
+        relatedEntityId: '',
+        treasurerName: 'Treasurer',
+        treasurerPhone: '254700000000',
+        source: 'website',
+        selectedSimSlot: 1,
+        status: 'verified',
+        mpesaCode: 'MP003',
+        rejectionReason: '',
+        verifiedByUid: 't1',
+        verifiedByName: 'Treasurer',
+        postedEntityType: 'contribution',
+        postedEntityId: 'c3',
+      },
+      {
+        id: 'pr2',
+        memberUid: 'u2',
+        memberName: 'Brian Otieno',
+        memberCode: 'SA-002',
+        category: 'fine',
+        amountKes: 100,
+        notes: '',
+        relatedEntityType: 'attendance',
+        relatedEntityId: 'a4',
+        treasurerName: 'Treasurer',
+        treasurerPhone: '254700000000',
+        source: 'ally_member',
+        selectedSimSlot: 1,
+        status: 'awaiting_verification',
+        mpesaCode: '',
+        rejectionReason: '',
+        verifiedByUid: '',
+        verifiedByName: '',
+        postedEntityType: '',
+        postedEntityId: '',
+      },
+    ],
+    treasurerSubmissions: [
+      {
+        id: 'ts1',
+        mpesaCode: 'MP003',
+        senderName: 'ALICE WAMBUI',
+        senderPhone: '254711111111',
+        amountKes: 200,
+        recipientPhone: '254700000000',
+        recipientName: 'Treasurer',
+        txDate: '2027-01-11',
+        txTime: '20:00',
+        smsReceivedAtIso: '2027-01-11T17:00:00Z',
+        rawSummary: 'SMS',
+        matchedRequestId: 'pr1',
+        matchedMemberUid: 'u1',
+        matchedMemberName: 'Alice Wambui',
+        matchingResult: 'exact_match',
+        matchingConfidence: 0.99,
+        matchingExplanation: 'Matched',
+        candidateRequestIds: ['pr1'],
+        processingStatus: 'verified',
+        sourceApp: 'allies_treasurer',
+        sourceDeviceId: 'dev_1',
+        rejectionReason: '',
+        verifiedByUid: 't1',
+        verifiedByName: 'Treasurer',
+        postedEntityType: 'contribution',
+        postedEntityId: 'c3',
+        receiptNumber: 'RCP-003',
+        submittedByUid: 't1',
+      },
+    ],
+    groupConfig: cfg,
+    windowRange: '12w',
+    asOfDateIso: '2027-01-15',
+  });
+
+  // Weekly series: 2 weeks, no double-counting, Week 1 100% att, Week 2 50% att + 100 KES penalty
+  assert.equal(report.weeklySeries.length, 2);
+  assert.equal(report.weeklySeries[0].contributionsKes, 400);
+  assert.equal(report.weeklySeries[0].attendanceRatePercent, 100);
+  assert.equal(report.weeklySeries[1].contributionsKes, 200);
+  assert.equal(report.weeklySeries[1].penaltiesKes, 100);
+  assert.equal(report.weeklySeries[1].attendanceRatePercent, 50);
+  assert.equal(report.weeklySeries[1].quorumMet50, true);
+  assert.equal(report.windowContributionsKes, 600);
+  assert.equal(report.windowPenaltiesKes, 100);
+  assert.equal(report.latestCumulativePoolKes, 700);
+
+  // Pipeline funnel
+  assert.equal(report.pipeline.openRequestsCount, 1);
+  assert.equal(report.pipeline.openRequestsKes, 100);
+  assert.equal(report.pipeline.verifiedConversionPercent, 100);
+
+  // Member discipline matrix
+  const alice = report.memberDiscipline.find((m) => m.uid === 'u1')!;
+  const brian = report.memberDiscipline.find((m) => m.uid === 'u2')!;
+  assert.equal(alice.attendanceRatePercent, 100);
+  assert.equal(alice.contributionCompliancePercent, 100);
+  assert.equal(alice.quadrant, 'exemplary');
+  assert.equal(brian.attendanceRatePercent, 50);
+  assert.equal(brian.contributionCompliancePercent, 50);
+  assert.equal(brian.unpaidFinesKes, 100);
+  assert.equal(brian.quadrant, 'needs_followup');
+
+  // Loan capacity & 2027-10-26 activation gate
+  assert.equal(report.loanCapacity.loanActivationDateIso, '2027-10-26');
+  assert.equal(report.loanCapacity.isLoanProgrammeActive, false);
+  assert.ok(report.loanCapacity.daysToActivation > 200);
+  assert.equal(report.loanCapacity.healthyActivePrincipalKes, 200);
+});
+
+// -----------------------------------------------------------------------------
+// SECURE DIGITAL RECEIPT SYSTEM: HMAC-SHA256 & 9 EDGE CASE SCENARIOS
+// -----------------------------------------------------------------------------
+test('Secure Digital Receipt System: genuine HMAC receipt, tampering detection, duplicate locks, revocation, and offline mode', () => {
+  const testSigningKey = crypto.createHash('sha256').update('test-receipt-key-ephemeral').digest('hex');
+
+  const baseFields = {
+    receiptNumber: 'SA-2026-000185',
+    transactionId: 'tx_sa_000185',
+    memberUid: 'uid_alice',
+    memberName: 'ALICE WAMBUI',
+    memberCode: 'SA-MEM-001',
+    category: 'Weekly Contribution',
+    amountKes: 200,
+    paymentMethod: 'M-Pesa',
+    mpesaReference: 'UAB9900185',
+    receiptDate: '2026-12-25',
+    issuedAtEat: '25 Dec 2026 • 7:15 PM EAT',
+    status: 'valid' as const,
+  };
+
+  const canonical = buildServerCanonicalString(baseFields);
+  const serverSignature = computeReceiptHmacSha256(canonical, testSigningKey);
+  const serverShortSeal = formatShortSeal(serverSignature);
+
+  const backendRecord: StoredBackendReceiptRecord = {
+    ...baseFields,
+    signature: serverSignature,
+    shortSeal: serverShortSeal,
+    qrPayload: `https://success-allies-2026-za.web.app/verify?receipt=${baseFields.receiptNumber}&seal=${serverShortSeal}&amt=200&tx=UAB9900185&mid=SA-MEM-001&member=ALICE+WAMBUI&cat=Weekly+Contribution`,
+    issuedAt: '2026-12-25T16:15:00.000Z',
+    issuedByUid: 'uid_treasurer',
+    issuedByName: 'Treasurer Faith',
+  };
+
+  const clientStamped = stampReceiptSecurityFields({
+    receiptNumber: baseFields.receiptNumber,
+    transactionId: baseFields.transactionId,
+    memberUid: baseFields.memberUid,
+    memberName: baseFields.memberName,
+    memberCode: baseFields.memberCode,
+    category: baseFields.category,
+    amountKes: 200,
+    growthSplitKes: 50,
+    savingsSplitKes: 150,
+    paymentMethod: 'M-Pesa',
+    mpesaReference: 'UAB9900185',
+    receiptDate: '2026-12-25',
+    issuedByUid: 'uid_treasurer',
+    signature: serverSignature,
+    qrPayload: backendRecord.qrPayload,
+  });
+
+  const clientReceipt: DigitalReceipt = {
+    ...clientStamped,
+    id: 'rcp_000185',
+    issuedAtEat: baseFields.issuedAtEat,
+    issuedByName: 'Treasurer Faith',
+    status: 'valid',
+    storageAccountLabel: 'M-Shwari Holding',
+    manualEntryNotice: 'Verified via Success Allies Secure Receipt System',
+  };
+
+  const postedTx: LedgerTransaction = {
+    id: baseFields.transactionId,
+    transactionDate: '2026-12-25',
+    type: 'contribution_savings',
+    fundCategory: 'individual_savings',
+    direction: 'credit',
+    amountKes: 200,
+    memberUid: 'uid_alice',
+    memberName: 'ALICE WAMBUI',
+    referenceNumber: 'UAB9900185',
+    description: 'Weekly contribution',
+    receiptNumber: baseFields.receiptNumber,
+    manualEntryNotice: 'Official entry',
+    status: 'posted',
+    reversalOfId: '',
+    actorUid: 'uid_treasurer',
+    actorName: 'Treasurer Faith',
+  };
+
+  // Scenario 1: Genuine receipt passes both backend HMAC-SHA256 verification and client cross-check
+  const backendGenuine = verifyBackendReceiptRecord({
+    record: backendRecord,
+    claimedSeal: serverShortSeal,
+    claimedAmountKes: 200,
+    claimedTxId: 'UAB9900185',
+    claimedMemberName: 'ALICE WAMBUI',
+    claimedMemberCode: 'SA-MEM-001',
+    claimedCategory: 'Weekly Contribution',
+    secret: testSigningKey,
+  });
+  assert.equal(backendGenuine.verdict, 'authentic');
+  assert.equal(backendGenuine.checks.every((c) => c.passed), true);
+
+  const clientGenuine = verifyDigitalReceiptAuthenticity({
+    queryInput: backendRecord.qrPayload,
+    receipts: [clientReceipt],
+    transactions: [postedTx],
+    contributions: [],
+  });
+  assert.equal(clientGenuine.verdict, 'authentic');
+
+  // Scenario 2: Altered amount fails both backend & client verification with field mismatch
+  const backendAlteredAmt = verifyBackendReceiptRecord({
+    record: backendRecord,
+    claimedAmountKes: 5000,
+    secret: testSigningKey,
+  });
+  assert.equal(backendAlteredAmt.verdict, 'tampered');
+  assert.ok(backendAlteredAmt.fieldMismatches?.some((m) => m.field.includes('Amount')));
+
+  const clientAlteredAmt = verifyDigitalReceiptAuthenticity({
+    queryInput: backendRecord.qrPayload.replace('amt=200', 'amt=5000'),
+    receipts: [clientReceipt],
+    transactions: [postedTx],
+    contributions: [],
+  });
+  assert.equal(clientAlteredAmt.verdict, 'tampered');
+
+  // Scenario 3: Altered member name fails both backend & client verification
+  const backendAlteredName = verifyBackendReceiptRecord({
+    record: backendRecord,
+    claimedMemberName: 'IMPOSTOR PERSON',
+    secret: testSigningKey,
+  });
+  assert.equal(backendAlteredName.verdict, 'tampered');
+  assert.ok(backendAlteredName.fieldMismatches?.some((m) => m.field.includes('Member Name')));
+
+  const clientAlteredName = verifyDigitalReceiptAuthenticity({
+    queryInput: backendRecord.qrPayload.replace('member=ALICE+WAMBUI', 'member=IMPOSTOR+PERSON'),
+    receipts: [clientReceipt],
+    transactions: [postedTx],
+    contributions: [],
+  });
+  assert.equal(clientAlteredName.verdict, 'tampered');
+
+  // Scenario 4: Invalid / fabricated receipt number is rejected as not_found
+  const unknownRes = verifyDigitalReceiptAuthenticity({
+    queryInput: 'SA-2026-999999',
+    receipts: [clientReceipt],
+    transactions: [postedTx],
+    contributions: [],
+  });
+  assert.equal(unknownRes.verdict, 'not_found');
+
+  // Scenario 5: Duplicate M-Pesa transaction reference normalization prevents duplicate receipts
+  assert.equal(normalizeMpesaRefForLock(' uab-9900185 '), 'UAB-9900185');
+  assert.equal(normalizeMpesaRefForLock('N/A'), '');
+  assert.equal(normalizeMpesaRefForLock('uab9900185'), normalizeMpesaRefForLock('UAB9900185'));
+
+  // Scenario 6: Reversed payment (status voided + reversed tx) flags voided while preserving HMAC integrity
+  const backendReversed = verifyBackendReceiptRecord({
+    record: { ...backendRecord, status: 'voided' },
+    claimedSeal: serverShortSeal,
+    claimedAmountKes: 200,
+    secret: testSigningKey,
+  });
+  assert.equal(backendReversed.verdict, 'voided');
+
+  const clientReversed = verifyDigitalReceiptAuthenticity({
+    queryInput: baseFields.receiptNumber,
+    receipts: [{ ...clientReceipt, status: 'voided' }],
+    transactions: [{ ...postedTx, status: 'reversed' }],
+    contributions: [],
+  });
+  assert.equal(clientReversed.verdict, 'voided');
+
+  // Scenario 7: Revoked receipt flags revoked/voided headline without reusing receipt number
+  const backendRevoked = verifyBackendReceiptRecord({
+    record: {
+      ...backendRecord,
+      status: 'revoked',
+      revocationReason: 'Posted to wrong member account',
+    },
+    claimedSeal: serverShortSeal,
+    secret: testSigningKey,
+  });
+  assert.equal(backendRevoked.verdict, 'voided');
+  assert.ok(backendRevoked.headline.includes('REVOKED'));
+
+  const clientRevoked = verifyDigitalReceiptAuthenticity({
+    queryInput: baseFields.receiptNumber,
+    receipts: [
+      {
+        ...clientReceipt,
+        status: 'revoked',
+        revocationReason: 'Posted to wrong member account',
+      },
+    ],
+    transactions: [postedTx],
+    contributions: [],
+  });
+  assert.equal(clientRevoked.verdict, 'voided');
+  assert.ok(clientRevoked.headline.includes('REVOKED'));
+
+  // Scenario 8: Invalid / missing / wrong-secret signature detected as tampered
+  const backendBadSig = verifyBackendReceiptRecord({
+    record: { ...backendRecord, signature: 'DEADBEEF'.repeat(8) },
+    secret: testSigningKey,
+  });
+  assert.equal(backendBadSig.verdict, 'tampered');
+
+  const backendEmptySig = verifyBackendReceiptRecord({
+    record: { ...backendRecord, signature: '' },
+    secret: testSigningKey,
+  });
+  assert.equal(backendEmptySig.verdict, 'tampered');
+
+  const clientMalformedSig = verifyDigitalReceiptAuthenticity({
+    queryInput: baseFields.receiptNumber,
+    receipts: [{ ...clientReceipt, signature: 'NOT_A_VALID_HEX_SIG' }],
+    transactions: [postedTx],
+    contributions: [],
+  });
+  assert.equal(clientMalformedSig.verdict, 'tampered');
+
+  // Scenario 9: Offline verification attempt cannot mark receipt authentic and warns clearly
+  const offlineRes = verifyDigitalReceiptAuthenticity({
+    queryInput: backendRecord.qrPayload,
+    receipts: [clientReceipt],
+    transactions: [postedTx],
+    contributions: [],
+    isOnline: false,
+  });
+  assert.equal(offlineRes.verdict, 'offline_unverified');
+  assert.ok(offlineRes.headline.includes('NOT VERIFIED'));
+  const previewOnly = verifyReceiptOfflineQrPreview(backendRecord.qrPayload);
+  assert.equal(previewOnly.verdict, 'offline_unverified');
+  assert.equal(previewOnly.offlinePreview?.receiptNumber, 'SA-2026-000185');
+
+  // Scenario 10: Fabricated receipt explicitly returns INVALID RECEIPT headline
+  assert.ok(unknownRes.headline.toUpperCase().includes('INVALID RECEIPT'));
+
+  // Scenario 11: Uploaded PDF text extraction + visible-text-vs-QR tamper detection
+  const extractedPdfFields = parseReceiptTextLines([
+    'SUCCESS ALLIES',
+    'OFFICIAL PAYMENT RECEIPT',
+    'RECEIPT NUMBER',
+    'SA-2026-000185',
+    'DATE & TIME',
+    '25 Dec 2026 • 7:15 PM EAT',
+    'MEMBER NAME',
+    'ALICE WAMBUI',
+    'MEMBER ID',
+    'SA-MEM-001',
+    'PAYMENT CATEGORY',
+    'Weekly Contribution',
+    'PAYMENT METHOD',
+    'M-Pesa',
+    'M-PESA TRANSACTION REFERENCE',
+    'UAB9900185',
+    'AMOUNT RECEIVED',
+    'KSh 200.00',
+  ]);
+  assert.equal(extractedPdfFields.receiptNumber, 'SA-2026-000185');
+  assert.equal(extractedPdfFields.claimedMemberName, 'ALICE WAMBUI');
+  assert.equal(extractedPdfFields.claimedMemberCode, 'SA-MEM-001');
+  assert.equal(extractedPdfFields.claimedTxId, 'UAB9900185');
+  assert.equal(extractedPdfFields.claimedAmountKes, 200);
+
+  const genuineUploadedPdf = verifyDigitalReceiptAuthenticity({
+    queryInput: backendRecord.qrPayload,
+    receipts: [clientReceipt],
+    transactions: [postedTx],
+    contributions: [],
+    claimedOverrides: extractedPdfFields,
+  });
+  assert.equal(genuineUploadedPdf.verdict, 'authentic');
+
+  // Visually altered PDF amount (KSh 2,500.00) while keeping authentic QR payload (amt=200) must fail
+  const tamperedUploadedPdf = verifyDigitalReceiptAuthenticity({
+    queryInput: backendRecord.qrPayload,
+    receipts: [clientReceipt],
+    transactions: [postedTx],
+    contributions: [],
+    claimedOverrides: {
+      ...extractedPdfFields,
+      claimedAmountKes: 2500,
+    },
+  });
+  assert.equal(tamperedUploadedPdf.verdict, 'tampered');
+  assert.ok(tamperedUploadedPdf.headline.toUpperCase().includes('INVALID RECEIPT'));
+  assert.ok(tamperedUploadedPdf.fieldMismatches?.some((m) => m.field.includes('Amount')));
+
+  // Conflicting Receipt Number between PDF text and QR payload must fail even if both are real formats
+  const conflictingReceiptNumberPdf = verifyDigitalReceiptAuthenticity({
+    queryInput: backendRecord.qrPayload,
+    receipts: [clientReceipt],
+    transactions: [postedTx],
+    contributions: [],
+    claimedOverrides: {
+      receiptNumber: 'SA-2026-000999',
+    },
+  });
+  assert.equal(conflictingReceiptNumberPdf.verdict, 'tampered');
+  assert.ok(conflictingReceiptNumberPdf.fieldMismatches?.some((m) => m.field.includes('Receipt Number')));
+});
+
+test('Official Branded PDFs & Receipt Card: circular gold-ringed logo, translucent watermark, and unboxed QR coverage', () => {
+  const pdfExportSrc = readFileSync(resolve(process.cwd(), 'src/lib/pdfExport.ts'), 'utf-8');
+  assert.ok(pdfExportSrc.includes('loadBrandAssetsForPdf'));
+  assert.ok(pdfExportSrc.includes('addBrandedPageHeaderAndWatermark'));
+  assert.ok(pdfExportSrc.includes('addBrandedPageFooter'));
+  assert.equal(pdfExportSrc.includes('addBrandHeader('), false, 'Legacy logo-less addBrandHeader must not remain');
+  assert.ok(pdfExportSrc.includes('const zoom = 1.06;'), 'Circular clip must zoom past outer white image edges');
+  assert.ok(pdfExportSrc.includes('SAMPLE DESIGN ONLY • NOT A VALID PAYMENT RECEIPT'));
+  assert.ok(pdfExportSrc.includes('OFFICIAL LOAN DISBURSEMENT RECEIPT'));
+
+  const receiptCardSrc = readFileSync(resolve(process.cwd(), 'src/components/ReceiptPreviewCard.tsx'), 'utf-8');
+  assert.ok(receiptCardSrc.includes('scale-[1.06]'));
+  assert.ok(receiptCardSrc.includes('flex-row items-start'));
+});
+
+// -----------------------------------------------------------------------------
+// CONNECT ADAPTIVE AUDIO ENGINE V2: SAFETY, STALL RECOVERY & ANDROID BLUETOOTH
+// -----------------------------------------------------------------------------
+test('Connect Adaptive Audio v2: ideal Bluetooth-safe constraints, bounded gain without packet-loss boosting, stall & Hold guards', () => {
+  // 1. Ideal constraints preserve AEC/NS/AGC & support Bluetooth HFP/SCO sample rates cleanly
+  assert.equal(CONNECT_AUDIO_CAPTURE_DEFAULTS.echoCancellation, true);
+  assert.equal(CONNECT_AUDIO_CAPTURE_DEFAULTS.noiseSuppression, true);
+  assert.equal(CONNECT_AUDIO_CAPTURE_DEFAULTS.autoGainControl, true);
+  assert.deepEqual(CONNECT_AUDIO_CAPTURE_DEFAULTS.sampleRate, { ideal: 48000 });
+  assert.equal(CONNECT_AUDIO_PUBLISH_DEFAULTS.dtx, false);
+  assert.equal(CONNECT_AUDIO_PUBLISH_DEFAULTS.red, true);
+  assert.ok(CONNECT_VIDEO_CAPTURE_DEFAULTS.resolution);
+
+  // 2. Bounded adaptive mic gain: raises weak vocal speech gently when network is healthy
+  const weakVocal = classifyMicSignal(0.008, 0.12);
+  const boosted = computeSafeAdaptiveMicGain({
+    currentGain: 1.0,
+    sample: weakVocal,
+    consecutiveWeakSamples: 6,
+    packetLossPct: 0.5,
+    micOn: true,
+    localHold: false,
+    roomState: ConnectionState.Connected,
+  });
+  assert.ok(boosted > 1.0 && boosted <= ADAPTIVE_MIC_GAIN_MAX);
+
+  // Must NEVER boost microphone gain when packet loss >= 4% or reconnecting
+  const blockedOnLoss = computeSafeAdaptiveMicGain({
+    currentGain: 1.0,
+    sample: weakVocal,
+    consecutiveWeakSamples: 12,
+    packetLossPct: 6.5,
+    micOn: true,
+    localHold: false,
+    roomState: ConnectionState.Connected,
+  });
+  assert.equal(blockedOnLoss, 1.0);
+
+  const blockedOnReconnect = computeSafeAdaptiveMicGain({
+    currentGain: 1.0,
+    sample: weakVocal,
+    consecutiveWeakSamples: 12,
+    packetLossPct: 0,
+    micOn: true,
+    localHold: false,
+    roomState: ConnectionState.Reconnecting,
+  });
+  assert.equal(blockedOnReconnect, 1.0);
+
+  // Immediately steps down on clipping peaks >= 0.90 and obeys lower bound [0.75, 2.0]
+  const clippedSample = classifyMicSignal(0.25, 0.97);
+  const reduced = computeSafeAdaptiveMicGain({
+    currentGain: 1.2,
+    sample: clippedSample,
+    consecutiveWeakSamples: 0,
+    packetLossPct: 0,
+    micOn: true,
+    localHold: false,
+    roomState: ConnectionState.Connected,
+  });
+  assert.ok(reduced < 1.2 && reduced >= ADAPTIVE_MIC_GAIN_MIN);
+
+  // 3. Bluetooth / app-switch / screen-share track ends must attempt recovery, not falsely mute room
+  assert.equal(
+    shouldTriggerHoldOnTrackEnd({
+      intentionalMute: false,
+      alreadyOnHold: false,
+      externalAppLaunchActive: false,
+      screenSharingActive: false,
+      recentDeviceChange: true,
+      priorRestartAttempted: true,
+    }),
+    'attempt_track_recovery'
+  );
+  assert.equal(
+    shouldTriggerHoldOnTrackEnd({
+      intentionalMute: false,
+      alreadyOnHold: false,
+      externalAppLaunchActive: false,
+      screenSharingActive: true,
+      recentDeviceChange: false,
+      priorRestartAttempted: true,
+    }),
+    'attempt_track_recovery'
+  );
+  assert.equal(
+    shouldTriggerHoldOnTrackEnd({
+      intentionalMute: false,
+      alreadyOnHold: false,
+      externalAppLaunchActive: false,
+      screenSharingActive: false,
+      recentDeviceChange: false,
+      priorRestartAttempted: false,
+    }),
+    'attempt_track_recovery'
+  );
+  assert.equal(
+    shouldTriggerHoldOnTrackEnd({
+      intentionalMute: false,
+      alreadyOnHold: false,
+      externalAppLaunchActive: false,
+      screenSharingActive: false,
+      recentDeviceChange: false,
+      priorRestartAttempted: true,
+    }),
+    'engage_hold'
+  );
+
+  // 4. Zero-packet media stall detection
+  assert.equal(
+    detectZeroPacketMediaStall({
+      audioMuted: false,
+      hasSubscribedAudioTrack: true,
+      isSpeaking: true,
+      delta: {
+        dtSeconds: 3,
+        incomingBitrateKbps: 0,
+        deltaPacketsReceived: 0,
+        deltaPacketsLost: 0,
+        packetLossPct: 0,
+        jitterMs: 0,
+        jitterBufferDelayMs: 0,
+        deltaConcealedSamples: 0,
+        concealmentRatio: 0,
+        deltaAudioEnergy: 0,
+      },
+    }),
+    true
+  );
+  assert.equal(
+    detectZeroPacketMediaStall({
+      audioMuted: true,
+      hasSubscribedAudioTrack: true,
+      isSpeaking: true,
+      delta: {
+        dtSeconds: 3,
+        incomingBitrateKbps: 0,
+        deltaPacketsReceived: 0,
+        deltaPacketsLost: 0,
+        packetLossPct: 0,
+        jitterMs: 0,
+        jitterBufferDelayMs: 0,
+        deltaConcealedSamples: 0,
+        concealmentRatio: 0,
+        deltaAudioEnergy: 0,
+      },
+    }),
+    false
+  );
+
+  // 5. Remote audio summary categorizes sender vs network vs playback issues cleanly
+  const summarySender = summarizeRemoteAudioIssues({
+    u1: {
+      identity: 'Faith Akinyi',
+      tier: 'Poor',
+      origin: 'sender',
+      reason: 'Weak microphone input from speaker',
+      incomingBitrateKbps: 24,
+      packetLossPct: 0,
+      jitterMs: 4,
+      concealmentRatio: 0,
+      jitterBufferDelayMs: 12,
+      isSilentInput: false,
+      isWeakInput: true,
+      isPlaybackStalled: false,
+      updatedAtMs: 1000,
+    },
+  });
+  assert.equal(summarySender.hasIssue, true);
+  assert.ok(summarySender.label.includes('Faith Akinyi'));
+  assert.ok(summarySender.label.includes('weak microphone input'));
+
+  // 6. Verify ConnectLiveRoom no longer keeps an active OscillatorNode routed to ctx.destination
+  const liveRoomSrc = readFileSync(
+    resolve(process.cwd(), 'src/components/connect/ConnectLiveRoom.tsx'),
+    'utf-8'
+  );
+  assert.equal(liveRoomSrc.includes('silentGain.connect(keepAliveCtx.destination)'), false);
+  assert.ok(liveRoomSrc.includes('AdaptiveSpeechLevelProcessor'));
+});
+
+test('AllyMember Audio Helper Bridge: preserves browser mic ownership, Chrome tab & focus policy', () => {
+  const uri = buildAllyMemberAudioAssistUri({
+    meetingId: 'sac_audio_123',
+    meetingTitle: 'Monday Savings Review',
+    roomName: 'sac_room_123',
+    joinUrl: 'https://success-allies-2026-za.web.app/meeting/sac_audio_123',
+    memberUid: 'uid_member_1',
+    memberName: 'Faith Akinyi',
+    role: 'treasurer',
+  });
+  assert.ok(uri.startsWith('allymember://audio-assist?'));
+  const parsed = new URL(uri);
+  assert.equal(parsed.protocol, 'allymember:');
+  assert.equal(parsed.hostname, 'audio-assist');
+  assert.equal(parsed.searchParams.get('roomId'), 'sac_audio_123');
+  assert.equal(parsed.searchParams.get('meetingId'), 'sac_audio_123');
+  assert.equal(parsed.searchParams.get('micOwner'), 'browser');
+  assert.equal(parsed.searchParams.get('allowDuplicateMic'), 'false');
+  assert.equal(parsed.searchParams.get('audioFocusPolicy'), 'preserve_browser_audio');
+  assert.equal(parsed.searchParams.get('overlay'), 'translucent');
+  assert.equal(parsed.searchParams.get('keepWebsiteOpen'), 'true');
+  assert.equal(parsed.searchParams.get('companionRole'), 'ally_member_audio_assist');
+
+  const companionSrc = readFileSync(
+    resolve(process.cwd(), 'src/lib/companionApps.ts'),
+    'utf-8'
+  );
+  assert.equal(companionSrc.includes("createElement('iframe')"), true);
+  // Ensure audio-assist & presentation bridges do not use blocked hidden iframes
+  const audioAssistFnIdx = companionSrc.indexOf('export function openAllyMemberAudioAssistBridge');
+  const audioAssistFnSrc = companionSrc.slice(audioAssistFnIdx);
+  assert.equal(audioAssistFnSrc.includes('iframe'), false);
+  assert.ok(audioAssistFnSrc.includes('dispatchCustomSchemeAnchor'));
+  const presentFnIdx = companionSrc.indexOf('export function openAllyMemberPresentationBridge');
+  const presentFnSrc = companionSrc.slice(presentFnIdx, companionSrc.indexOf('export interface AllyMemberScreenShareParams'));
+  assert.equal(presentFnSrc.includes('iframe'), false);
+  assert.ok(presentFnSrc.includes('dispatchCustomSchemeAnchor'));
+
+  const liveRoomSrc = readFileSync(
+    resolve(process.cwd(), 'src/components/connect/ConnectLiveRoom.tsx'),
+    'utf-8'
+  );
+  assert.ok(liveRoomSrc.includes('buildAllyMemberAudioAssistUri'));
+  assert.ok(liveRoomSrc.includes('href={audioAssistUri}'));
+  assert.ok(liveRoomSrc.includes('href={allyMemberPresentUri}'));
+  assert.ok(liveRoomSrc.includes('Audio Helper (AllyMember)'));
+  assert.ok(liveRoomSrc.includes('observeExternalAppLaunch'));
+  assert.ok(liveRoomSrc.includes('No response from AllyMember on this device'));
+  assert.ok(liveRoomSrc.includes('participantLocalMutesRef.current[identity]'));
+  assert.equal(liveRoomSrc.includes('sampleRate: 48000'), false);
+});
+
+test('AllyMember Floating PiP & Screen Share deep-link contracts preserve Maximize URL, dual roles, and mic state', () => {
+  const pipUri = buildAllyMemberPipUri({
+    roomId: 'sac_pip_789',
+    uid: 'uid_member_7',
+    role: 'member',
+    name: 'Brian Omondi',
+    presenterName: 'Mary Atieno',
+    presenterRole: 'chairperson',
+    joinUrl: 'https://success-allies-2026-za.web.app/meeting/sac_pip_789',
+    meetingTitle: 'Weekly Strategy Call',
+    audioEnabled: true,
+  });
+  const parsedPip = new URL(pipUri);
+  assert.equal(parsedPip.protocol, 'allymember:');
+  assert.equal(parsedPip.hostname, 'pip-mode');
+  assert.equal(parsedPip.searchParams.get('roomId'), 'sac_pip_789');
+  assert.equal(parsedPip.searchParams.get('uid'), 'uid_member_7');
+  assert.equal(parsedPip.searchParams.get('role'), 'member');
+  assert.equal(parsedPip.searchParams.get('name'), 'Brian Omondi');
+  assert.equal(parsedPip.searchParams.get('presenterName'), 'Mary Atieno');
+  assert.equal(parsedPip.searchParams.get('presenterRole'), 'chairperson');
+  assert.equal(parsedPip.searchParams.get('audioEnabled'), 'true');
+  assert.equal(parsedPip.searchParams.get('returnToWebsite'), 'true');
+  assert.equal(parsedPip.searchParams.get('keepWebsiteOpen'), 'true');
+  assert.equal(
+    parsedPip.searchParams.get('joinUrl'),
+    'https://success-allies-2026-za.web.app/meeting/sac_pip_789'
+  );
+  assert.equal(parsedPip.searchParams.get('micOwner'), 'browser');
+  assert.equal(parsedPip.searchParams.get('allowDuplicateMic'), 'false');
+
+  const shareUri = buildAllyMemberScreenShareUri({
+    roomId: 'sac_pip_789',
+    uid: 'uid_member_7',
+    role: 'treasurer',
+    name: 'Mary Atieno',
+    joinUrl: 'https://success-allies-2026-za.web.app/meeting/sac_pip_789',
+    meetingTitle: 'Weekly Strategy Call',
+    tokenEndpoint: 'https://connect.example.org/api/connect/token',
+  });
+  const parsedShare = new URL(shareUri);
+  assert.equal(parsedShare.protocol, 'allymember:');
+  assert.equal(parsedShare.hostname, 'share-screen');
+  assert.equal(parsedShare.searchParams.get('keepWebsiteOpen'), 'true');
+  assert.equal(
+    parsedShare.searchParams.get('joinUrl'),
+    'https://success-allies-2026-za.web.app/meeting/sac_pip_789'
+  );
+  assert.equal(
+    parsedShare.searchParams.get('tokenEndpoint'),
+    'https://connect.example.org/api/connect/token'
+  );
+  assert.equal(parsedShare.searchParams.get('allowDuplicateMic'), 'false');
+
+  const presentUri = buildAllyMemberPresentUri({
+    meetingId: 'sac_pip_789',
+    meetingTitle: 'Weekly Strategy Call',
+    joinUrl: 'https://success-allies-2026-za.web.app/meeting/sac_pip_789',
+    roomName: 'sac_pip_789',
+    memberUid: 'uid_member_7',
+    memberName: 'Mary Atieno',
+    role: 'treasurer',
+    mode: 'screenshare',
+    tokenEndpoint: 'https://connect.example.org/api/connect/token',
+  });
+  const parsedPresent = new URL(presentUri);
+  assert.equal(parsedPresent.protocol, 'allymember:');
+  assert.equal(parsedPresent.hostname, 'present');
+  assert.equal(parsedPresent.searchParams.get('roomId'), 'sac_pip_789');
+  assert.equal(parsedPresent.searchParams.get('meetingId'), 'sac_pip_789');
+  assert.equal(
+    parsedPresent.searchParams.get('tokenEndpoint'),
+    'https://connect.example.org/api/connect/token'
+  );
+  assert.equal(parsedPresent.searchParams.get('companionRole'), 'ally_member_screenshare');
+  assert.equal(parsedPresent.searchParams.get('allowDuplicateMic'), 'false');
+
+  const liveRoomSrc = readFileSync(
+    resolve(process.cwd(), 'src/components/connect/ConnectLiveRoom.tsx'),
+    'utf-8'
+  );
+  assert.ok(liveRoomSrc.includes('buildAllyMemberPipUri'));
+  assert.ok(liveRoomSrc.includes('href={allyMemberPipUri}'));
+  assert.ok(liveRoomSrc.includes('Float PiP (AllyMember)'));
+  assert.ok(liveRoomSrc.includes('const visibleRemoteTiles = useMemo'));
+  assert.ok(liveRoomSrc.includes('Live via AllyMember'));
+  assert.ok(liveRoomSrc.includes('canScreenShare && !screenOn && !screenShareSupport.supported && screenShareSupport.isAndroid'));
+
+  const serverConnectSrc = readFileSync(
+    resolve(process.cwd(), 'server/connectRoutes.ts'),
+    'utf-8'
+  );
+  assert.ok(serverConnectSrc.includes("companionRoleRaw === 'ally_member_screenshare'"));
+  assert.ok(serverConnectSrc.includes('`${caller.uid}__allymember`'));
+  assert.ok(serverConnectSrc.includes('TrackSource.SCREEN_SHARE'));
+});
+
+test('Connect Screen-Lock Continuity: raw mic bypass on hidden, SignalReconnecting keepAlive, BFCache pagehide & safe Hold guard', () => {
+  assert.equal(
+    shouldTriggerHoldOnTrackEnd({
+      intentionalMute: false,
+      alreadyOnHold: false,
+      externalAppLaunchActive: false,
+      screenSharingActive: false,
+      recentDeviceChange: false,
+      priorRestartAttempted: true,
+      pageHidden: true,
+    }),
+    'attempt_track_recovery'
+  );
+
+  const liveRoomSrc = readFileSync(
+    resolve(process.cwd(), 'src/components/connect/ConnectLiveRoom.tsx'),
+    'utf-8'
+  );
+  assert.ok(liveRoomSrc.includes('ConnectionState.SignalReconnecting'));
+  assert.ok(liveRoomSrc.includes("document.visibilityState === 'hidden'"));
+  assert.ok(liveRoomSrc.includes('localAudio.stopProcessor()'));
+  assert.ok(liveRoomSrc.includes('if (event.persisted) return;'));
+  assert.ok(liveRoomSrc.includes('pageHidden: document.visibilityState === \'hidden\''));
+  assert.ok(liveRoomSrc.includes("setActionHandler('togglemicrophone'"));
+  assert.ok(liveRoomSrc.includes('mic_restart_on_unlock'));
+  assert.ok(liveRoomSrc.includes('if (ctx.retryCount > 15) return null;'));
+});
+
+test('Auto Monday Schedule Windows, 9:00 PM EAT Activation Gate & SAVA Minutes Intelligence', () => {
+  // 1. Monday 2027-01-04 schedule windows (EAT = UTC+3)
+  const mon810 = getNairobiClockState(Date.UTC(2027, 0, 4, 5, 10, 0));
+  assert.equal(mon810.isEightTenAmWindow, true);
+  assert.equal(mon810.isEightThirtyPmWindow, false);
+  assert.equal(mon810.isNinePmMeetWindow, false);
+
+  const mon2030 = getNairobiClockState(Date.UTC(2027, 0, 4, 17, 30, 0));
+  assert.equal(mon2030.isEightTenAmWindow, true);
+  assert.equal(mon2030.isEightThirtyPmWindow, true);
+  assert.equal(mon2030.isNinePmMeetWindow, false);
+
+  const mon2100 = getNairobiClockState(Date.UTC(2027, 0, 4, 18, 0, 0));
+  assert.equal(mon2100.isEightTenAmWindow, true);
+  assert.equal(mon2100.isEightThirtyPmWindow, true);
+  assert.equal(mon2100.isNinePmMeetWindow, true);
+
+  // 2. Activation gate locks auto-scheduled Monday meeting before 9:00 PM EAT
+  const autoMondayMeeting = {
+    meetingId: 'sa-2027-01-04',
+    title: 'Fortnightly General Meeting',
+    scheduledDate: '2027-01-04',
+    startTimeEat: '21:10',
+    description: `${AUTO_SCHEDULED_MEETING_MARKER} Official fortnightly sitting.`,
+    status: 'scheduled' as const,
+  };
+  assert.equal(
+    evaluateConnectMeetingActivationGate(autoMondayMeeting, Date.UTC(2027, 0, 4, 5, 10, 0)).isOpen,
+    false
+  );
+  assert.equal(
+    evaluateConnectMeetingActivationGate(autoMondayMeeting, Date.UTC(2027, 0, 4, 17, 30, 0)).isOpen,
+    false
+  );
+  assert.equal(
+    evaluateConnectMeetingActivationGate(autoMondayMeeting, Date.UTC(2027, 0, 4, 17, 59, 59)).isOpen,
+    false
+  );
+  assert.equal(
+    evaluateConnectMeetingActivationGate(autoMondayMeeting, Date.UTC(2027, 0, 4, 18, 0, 0)).isOpen,
+    true
+  );
+  assert.equal(
+    evaluateConnectMeetingActivationGate(autoMondayMeeting, Date.UTC(2027, 0, 4, 18, 10, 0)).isOpen,
+    true
+  );
+
+  // Manual ad-hoc meeting stays immediately joinable anytime
+  const manualMeeting = {
+    meetingId: 'sa-manual-01',
+    title: 'Ad-hoc Executive Check-in',
+    scheduledDate: '2027-01-06',
+    startTimeEat: '14:00',
+    description: 'Manual instant call.',
+    status: 'scheduled' as const,
+  };
+  assert.equal(
+    evaluateConnectMeetingActivationGate(manualMeeting, Date.UTC(2027, 0, 6, 6, 0, 0)).isOpen,
+    true
+  );
+
+  // 3. Transcript insight extraction matches approved members and never fabricates missing prayers
+  const approvedMembers = [
+    {
+      uid: 'u1',
+      displayName: 'Grace Wanjiku',
+      role: 'secretary' as const,
+      status: 'approved' as const,
+      memberCode: 'SA-001',
+      joinedDate: '2026-01-01',
+    },
+    {
+      uid: 'u2',
+      displayName: 'Peter Omondi',
+      role: 'treasurer' as const,
+      status: 'approved' as const,
+      memberCode: 'SA-002',
+      joinedDate: '2026-01-01',
+    },
+  ];
+  const fullInsights = extractMeetingInsightsFromTranscript(
+    [
+      'Opening prayer was led by Grace.',
+      'Peter Omondi: Proposed setting welfare reserve at KSh 5,000.',
+      'Closing prayer led by Peter Omondi.',
+    ].join('\n'),
+    approvedMembers,
+    [{ senderName: 'Grace Wanjiku', message: 'I second the welfare reserve motion.' }]
+  );
+  assert.equal(fullInsights.openingPrayerBy, 'Grace Wanjiku');
+  assert.equal(fullInsights.closingPrayerBy, 'Peter Omondi');
+  assert.ok(fullInsights.memberActivities.length >= 1);
+
+  const emptyPrayerInsights = extractMeetingInsightsFromTranscript(
+    'General discussion about upcoming contribution dates.',
+    approvedMembers
+  );
+  assert.equal(emptyPrayerInsights.openingPrayerBy, '');
+  assert.equal(emptyPrayerInsights.closingPrayerBy, '');
+
+  // 4. Sequential meeting code increments cleanly
+  assert.equal(
+    generateNextMeetingCode(
+      [{ meetingNumber: 'SA-MTG-009' }],
+      [{ meetingNumber: 'SA-MTG-010' }]
+    ),
+    'SA-MTG-011'
+  );
+
+  // 5. SAVA indexes approved minutes as binding policy and excludes drafts/submitted
+  const savaPolicyRes = runLocalSavaEngine({
+    query: 'What is our approved policy on welfare reserve?',
+    userAccount: approvedMembers[0],
+    allUsers: [],
+    directory: approvedMembers,
+    groupConfig: {
+      weeklyContributionKes: 200,
+      growthPercentage: 25,
+      savingsPercentage: 75,
+      loanEligibilityMonths: 12,
+      absencePenaltyKes: 100,
+      latePenaltyKes: 50,
+      meetingDay: 'Monday',
+      meetingTime: '9:10 PM EAT',
+      mshwariNote: '',
+      loanInterestConfigured: true,
+      loanInterestRatePercent: 3,
+      loanInterestPolicyNote: '',
+      groupStartDate: '2027-01-04',
+      updatedByUid: 'u_chair',
+      updatedByName: 'Chair',
+    },
+    meetings: [],
+    minutes: [
+      {
+        id: 'm_approved',
+        meetingId: 'mtg_10',
+        meetingNumber: 'SA-MTG-010',
+        meetingTitle: 'Fortnightly Sitting',
+        meetingDate: '2027-01-04',
+        meetingTime: '9:10 PM EAT',
+        venue: 'Success Allies Connect',
+        attendeesList: 'Grace Wanjiku, Peter Omondi',
+        apologiesList: 'None',
+        openingPrayerBy: 'Grace Wanjiku',
+        agendaItems: 'Welfare reserve policy',
+        discussionNotes: 'Members reviewed the welfare reserve.',
+        resolutions: 'Welfare reserve set at KSh 5,000 for 2027.',
+        aob: '',
+        closingNote: 'Meeting adjourned at 10:10 PM EAT.',
+        closingPrayerBy: 'Peter Omondi',
+        formattedDocument: 'SA-MTG-010: Welfare reserve set at KSh 5,000 for 2027.',
+        status: 'approved',
+        rejectionReason: '',
+        authoredByUid: 'u1',
+        authoredByName: 'Grace Wanjiku',
+        approvedByUid: 'u_chair',
+        approvedByName: 'Chair',
+      },
+      {
+        id: 'm_draft',
+        meetingId: 'mtg_11',
+        meetingNumber: 'SA-MTG-011',
+        meetingTitle: 'Unapproved Draft Sitting',
+        meetingDate: '2027-01-18',
+        meetingTime: '9:10 PM EAT',
+        venue: 'Success Allies Connect',
+        attendeesList: 'Grace Wanjiku',
+        apologiesList: 'None',
+        openingPrayerBy: '',
+        agendaItems: 'Welfare reserve draft',
+        discussionNotes: 'Draft only.',
+        resolutions: 'DRAFT_ONLY_WELFARE_999999',
+        aob: '',
+        closingNote: '',
+        closingPrayerBy: '',
+        formattedDocument: 'DRAFT_ONLY_WELFARE_999999',
+        status: 'draft',
+        rejectionReason: '',
+        authoredByUid: 'u1',
+        authoredByName: 'Grace Wanjiku',
+        approvedByUid: '',
+        approvedByName: '',
+      },
+    ],
+    contributions: [],
+    transactions: [],
+    receipts: [],
+    loans: [],
+    repayments: [],
+    announcements: [],
+    attendanceRecords: [],
+    meetingResponses: [],
+    auditLogs: [],
+    clockState: mon2100,
+    officialContacts: null,
+    approvedKbChunks: [],
+  });
+  assert.ok(savaPolicyRes.answer.includes('Binding Approved Policy'));
+  assert.ok(savaPolicyRes.answer.includes('SA-MTG-010'));
+  assert.ok(!savaPolicyRes.answer.includes('DRAFT_ONLY_WELFARE_999999'));
+});
+
+
+test('Zero-Cost Deterministic SAVA Minutes Fallback & Free GitHub Actions Cron Endpoint (Live HTTP Proof)', async () => {
+  // 1. Deterministic SAVA fallback works with zero GEMINI_API_KEY and never invents names
+  const approvedMembers = [
+    { displayName: 'Grace Wanjiku' },
+    { displayName: 'Peter Omondi' },
+    { displayName: 'Lucy Otieno' },
+  ];
+  const fallbackDraft = buildDeterministicSavaMinutesDraft({
+    meetingTitle: 'Fortnightly General Meeting',
+    scheduledDate: '2027-01-04',
+    startTimeEat: '21:10',
+    resolvedAgenda: '1. Launch review\n2. Contribution targets',
+    meetingCode: 'SA-MTG-011',
+    transcriptText: [
+      'Opening prayer was led by Grace.',
+      'Peter Omondi: Proposed keeping weekly target at KSh 200.',
+      'All members agreed to adopt the KSh 200 weekly target.',
+      'Action: Treasurer to prepare the January ledger summary.',
+      'AOB: Review February venue options.',
+      'Closing prayer led by Peter Omondi.',
+    ].join('\n'),
+    chatMessages: [{ senderName: 'Lucy Otieno', message: 'I second the KSh 200 proposal.' }],
+    presentNames: ['Grace Wanjiku', 'Peter Omondi', 'Lucy Otieno'],
+    absentWithApology: ['David Oliver (Work shift)'],
+    absentWithoutApology: ['Sam Member'],
+    approvedMembers,
+    authoredByName: 'Grace Wanjiku',
+  });
+
+  assert.equal(fallbackDraft.meetingCode, 'SA-MTG-011');
+  assert.equal(fallbackDraft.openingPrayerBy, 'Grace Wanjiku');
+  assert.equal(fallbackDraft.closingPrayerBy, 'Peter Omondi');
+  assert.ok(fallbackDraft.formattedMinutesText.includes('SA-MTG-011'));
+  assert.ok(fallbackDraft.formattedMinutesText.includes('Absent with Apology: David Oliver (Work shift)'));
+  assert.ok(fallbackDraft.formattedMinutesText.includes('Absent Without Apology: Sam Member'));
+  assert.ok(fallbackDraft.confirmedDecisions.includes('KSh 200'));
+  assert.ok(fallbackDraft.suggestedActions.includes('Treasurer to prepare'));
+  assert.ok(fallbackDraft.aobAndClosing.includes('February venue'));
+  assert.ok(fallbackDraft.memberActivities.length >= 2);
+  assert.equal(fallbackDraft.verifiedAttendeesCount, 3);
+  assert.equal(fallbackDraft.absentWithApologyCount, 1);
+  assert.equal(fallbackDraft.absentWithoutApologyCount, 1);
+
+  const noPrayerDraft = buildDeterministicSavaMinutesDraft({
+    meetingTitle: 'Quick Check-in',
+    scheduledDate: '2027-01-18',
+    startTimeEat: '21:10',
+    resolvedAgenda: '1. Status update',
+    meetingCode: 'SA-MTG-012',
+    transcriptText: 'Brief update on ongoing tasks and next Monday schedule.',
+    presentNames: ['Grace Wanjiku'],
+    absentWithApology: [],
+    absentWithoutApology: [],
+    approvedMembers,
+  });
+  assert.equal(noPrayerDraft.openingPrayerBy, '');
+  assert.equal(noPrayerDraft.closingPrayerBy, '');
+  assert.ok(!noPrayerDraft.formattedMinutesText.includes('Member in attendance'));
+
+  // 2. Scheduled Monday wave resolver across EAT windows & off-weeks
+  assert.equal(resolveScheduledMondayWave(Date.UTC(2027, 0, 4, 5, 9, 59)).wave, null);
+  assert.equal(resolveScheduledMondayWave(Date.UTC(2027, 0, 4, 5, 10, 0)).wave, '08:10_EAT');
+  assert.equal(resolveScheduledMondayWave(Date.UTC(2027, 0, 4, 17, 30, 0)).wave, '20:30_EAT');
+  assert.equal(resolveScheduledMondayWave(Date.UTC(2027, 0, 4, 18, 0, 0)).wave, '21:00_EAT');
+  assert.equal(resolveScheduledMondayWave(Date.UTC(2027, 0, 11, 18, 0, 0)).isMeetingMonday, false);
+  assert.equal(resolveScheduledMondayWave(Date.UTC(2027, 0, 5, 18, 0, 0)).isMeetingMonday, false);
+
+  const plan0810 = buildScheduledDispatchPlan('2027-01-04', '08:10_EAT');
+  const plan2030 = buildScheduledDispatchPlan('2027-01-04', '20:30_EAT');
+  const plan2100 = buildScheduledDispatchPlan('2027-01-04', '21:00_EAT');
+  assert.ok(plan0810 && plan2030 && plan2100);
+  assert.equal(plan0810.agenda, plan2030.agenda);
+  assert.equal(plan2030.agenda, plan2100.agenda);
+  assert.equal(plan0810.opensAtIso, plan2100.opensAtIso);
+  assert.equal(plan0810.noticeDocId, 'auto_meet_2027-01-04_0810');
+  assert.equal(plan2030.noticeDocId, 'auto_meet_2027-01-04_2030');
+  assert.equal(plan2100.noticeDocId, 'auto_meet_2027-01-04_2100');
+
+  // 3. Free GitHub Actions workflow YAML exists with all 3 Monday UTC cron slots
+  const workflowSrc = readFileSync(
+    resolve(process.cwd(), '.github/workflows/monday-connect-dispatch.yml'),
+    'utf-8'
+  );
+  assert.ok(workflowSrc.includes("cron: '10 5 * * 1'"));
+  assert.ok(workflowSrc.includes("cron: '30 17 * * 1'"));
+  assert.ok(workflowSrc.includes("cron: '0 18 * * 1'"));
+  assert.ok(workflowSrc.includes('/api/connect/run-scheduled-dispatch'));
+
+  // 4. Live in-process Express HTTP verification of POST /api/connect/run-scheduled-dispatch
+  const prevSecret = process.env.CONNECT_DISPATCH_SECRET;
+  const prevServiceJson = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+  const app = express();
+  app.use('/api/connect', createConnectRouter());
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise<void>((res) => server.once('listening', () => res()));
+  const addr = server.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${addr.port}/api/connect/run-scheduled-dispatch`;
+
+  try {
+    // 4a. Unconfigured secret -> 503 fail-closed
+    delete process.env.CONNECT_DISPATCH_SECRET;
+    delete process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+    const res503 = await fetch(baseUrl, { method: 'POST' });
+    assert.equal(res503.status, 503);
+
+    // 4b. Wrong / missing secret -> 401 rejected
+    process.env.CONNECT_DISPATCH_SECRET = 'test-cron-secret-2027';
+    const res401Missing = await fetch(baseUrl, { method: 'POST' });
+    assert.equal(res401Missing.status, 401);
+    const res401Wrong = await fetch(baseUrl, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer wrong-secret' },
+    });
+    assert.equal(res401Wrong.status, 401);
+
+    // 4c. Off-week Monday -> 200 skipped
+    const resSkip = await fetch(baseUrl, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer test-cron-secret-2027',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ nowIso: '2027-01-11T18:00:00.000Z', dryRun: true }),
+    });
+    assert.equal(resSkip.status, 200);
+    const skipJson = (await resSkip.json()) as { ok: boolean; skipped: boolean };
+    assert.equal(skipJson.ok, true);
+    assert.equal(skipJson.skipped, true);
+
+    // 4d. Meeting Monday dry-runs prove 8:10 & 8:30 locked, 9:00 open, identical agenda
+    const res0810 = await fetch(baseUrl, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer test-cron-secret-2027',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ nowIso: '2027-01-04T05:10:00.000Z', dryRun: true }),
+    });
+    const j0810 = (await res0810.json()) as {
+      ok: boolean;
+      dryRun: boolean;
+      activationGate: { isOpen: boolean };
+      plan: { wave: string; agenda: string; noticeDocId: string };
+    };
+    assert.equal(res0810.status, 200);
+    assert.equal(j0810.dryRun, true);
+    assert.equal(j0810.plan.wave, '08:10_EAT');
+    assert.equal(j0810.activationGate.isOpen, false);
+
+    const res2030 = await fetch(baseUrl, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer test-cron-secret-2027',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ nowIso: '2027-01-04T17:30:00.000Z', dryRun: true }),
+    });
+    const j2030 = (await res2030.json()) as {
+      activationGate: { isOpen: boolean };
+      plan: { wave: string; agenda: string };
+    };
+    assert.equal(res2030.status, 200);
+    assert.equal(j2030.plan.wave, '20:30_EAT');
+    assert.equal(j2030.activationGate.isOpen, false);
+    assert.equal(j2030.plan.agenda, j0810.plan.agenda);
+
+    const res2100 = await fetch(baseUrl, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer test-cron-secret-2027',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ nowIso: '2027-01-04T18:00:00.000Z', dryRun: true }),
+    });
+    const j2100 = (await res2100.json()) as {
+      activationGate: { isOpen: boolean };
+      plan: { wave: string; agenda: string };
+    };
+    assert.equal(res2100.status, 200);
+    assert.equal(j2100.plan.wave, '21:00_EAT');
+    assert.equal(j2100.activationGate.isOpen, true);
+    assert.equal(j2100.plan.agenda, j0810.plan.agenda);
+
+    // 4e. Live call without FIREBASE_SERVICE_ACCOUNT_JSON -> honest 202 wake-up response
+    const res202 = await fetch(baseUrl, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer test-cron-secret-2027',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ nowIso: '2027-01-04T05:10:00.000Z', dryRun: false }),
+    });
+    const j202 = (await res202.json()) as {
+      ok: boolean;
+      wakeUpOk: boolean;
+      persistenceReady: boolean;
+    };
+    assert.equal(res202.status, 202);
+    assert.equal(j202.ok, true);
+    assert.equal(j202.wakeUpOk, true);
+    assert.equal(j202.persistenceReady, false);
+  } finally {
+    if (prevSecret === undefined) delete process.env.CONNECT_DISPATCH_SECRET;
+    else process.env.CONNECT_DISPATCH_SECRET = prevSecret;
+    if (prevServiceJson === undefined) delete process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+    else process.env.FIREBASE_SERVICE_ACCOUNT_JSON = prevServiceJson;
+    await new Promise<void>((res) => server.close(() => res()));
+  }
+});
+
+
+
+
 
 
 

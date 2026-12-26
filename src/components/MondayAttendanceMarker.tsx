@@ -37,12 +37,14 @@ import {
   markBatchPresentMondayAttendance,
   markMemberMondayAttendance,
 } from '../lib/portalService';
+import { MemberAvatar } from './MemberAvatar';
 
 export interface AttendanceRosterMember {
   uid: string;
   displayName: string;
   memberCode: string;
   role: string;
+  profilePictureUrl?: string;
 }
 
 interface MondayAttendanceMarkerProps {
@@ -652,6 +654,11 @@ export function MondayAttendanceMarker({
                   {/* Left: Member Identity & Exact EAT Timestamps */}
                   <div className="space-y-1">
                     <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                      <MemberAvatar
+                        src={member.profilePictureUrl}
+                        name={member.displayName}
+                        size="xs"
+                      />
                       <span className="font-semibold text-sm text-[#14231B] dark:text-[#EAF2EC]">
                         {member.displayName}
                       </span>

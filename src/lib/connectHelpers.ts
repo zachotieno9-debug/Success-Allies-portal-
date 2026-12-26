@@ -341,3 +341,117 @@ export function computeConnectMeetingCountdown(params: {
   };
 }
 
+// -----------------------------------------------------------------------------
+// Strict 9:00 PM EAT Activation Time-Gate for Auto-Generated Monday Links
+// -----------------------------------------------------------------------------
+export const AUTO_SCHEDULED_MEETING_MARKER = '[AUTO_SCHEDULED_MONDAY]';
+
+export interface ConnectMeetingActivationGate {
+  isTimeGated: boolean;
+  isOpen: boolean;
+  opensAtIso: string;
+  opensAtEatLabel: string;
+  secondsUntilOpen: number;
+  formattedUntilOpen: string;
+  reason: string;
+}
+
+/**
+ * Checks whether a meeting link is an automatically generated Monday meeting link.
+ * Auto-generated links stay locked until 9:00 PM EAT (21:00 EAT / 18:00 UTC) on the
+ * scheduled Monday meeting date (official start is 9:10 PM EAT).
+ * Manually created instant/ad-hoc meetings remain immediately joinable.
+ */
+export function isAutoScheduledMondayConnectMeeting(meeting: {
+  description?: string;
+  scheduledDate?: string;
+  startTime?: string;
+  status?: string;
+}): boolean {
+  const desc = String(meeting.description || '');
+  if (desc.includes(AUTO_SCHEDULED_MEETING_MARKER) || /^Automated\s+/i.test(desc.trim())) {
+    return true;
+  }
+  const dateStr = String(meeting.scheduledDate || '').trim();
+  const timeStr = String(meeting.startTime || '').trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(dateStr) && /^21:10\b|^9:10\s*PM/i.test(timeStr)) {
+    const [y, m, d] = dateStr.split('-').map(Number);
+    const utc = Date.UTC(y, m - 1, d);
+    const anchorUtc = Date.UTC(2027, 0, 4); // Monday 2027-01-04
+    const diffDays = Math.round((utc - anchorUtc) / 86400000);
+    if (diffDays >= 0 && diffDays % 14 === 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function evaluateConnectMeetingActivationGate(
+  meeting: {
+    description?: string;
+    scheduledDate?: string;
+    startTime?: string;
+    status?: string;
+  },
+  nowMs: number = Date.now()
+): ConnectMeetingActivationGate {
+  const isTimeGated = isAutoScheduledMondayConnectMeeting(meeting);
+  const dateStr = String(meeting.scheduledDate || '').trim();
+  const dateMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr);
+
+  if (!isTimeGated || !dateMatch) {
+    return {
+      isTimeGated: false,
+      isOpen: true,
+      opensAtIso: '',
+      opensAtEatLabel: '',
+      secondsUntilOpen: 0,
+      formattedUntilOpen: '',
+      reason: '',
+    };
+  }
+
+  const year = Number(dateMatch[1]);
+  const month = Number(dateMatch[2]);
+  const day = Number(dateMatch[3]);
+  // 21:00:00 EAT === 18:00:00 UTC (UTC+3 fixed year-round, no DST)
+  const opensAtMs = Date.UTC(year, month - 1, day, 18, 0, 0, 0);
+  const opensAtIso = new Date(opensAtMs).toISOString();
+  const opensAtEatLabel = `${dateStr} · 9:00 PM EAT`;
+
+  if (nowMs >= opensAtMs) {
+    return {
+      isTimeGated: true,
+      isOpen: true,
+      opensAtIso,
+      opensAtEatLabel,
+      secondsUntilOpen: 0,
+      formattedUntilOpen: '',
+      reason: '',
+    };
+  }
+
+  const secondsUntilOpen = Math.max(1, Math.ceil((opensAtMs - nowMs) / 1000));
+  const hrs = Math.floor(secondsUntilOpen / 3600);
+  const mins = Math.floor((secondsUntilOpen % 3600) / 60);
+  const secs = secondsUntilOpen % 60;
+  const formattedUntilOpen =
+    hrs >= 24
+      ? `${Math.floor(hrs / 24)}d ${hrs % 24}h ${mins}m`
+      : hrs > 0
+        ? `${hrs}h ${mins}m`
+        : mins > 0
+          ? `${mins}m ${secs}s`
+          : `${secs}s`;
+
+  return {
+    isTimeGated: true,
+    isOpen: false,
+    opensAtIso,
+    opensAtEatLabel,
+    secondsUntilOpen,
+    formattedUntilOpen,
+    reason: `This scheduled meeting link is not active yet. It activates automatically at 9:00 PM EAT on ${dateStr} (meeting starts 9:10 PM EAT; opens in ${formattedUntilOpen}).`,
+  };
+}
+

@@ -429,5 +429,41 @@ export const DIRTY_DOZEN_TESTS: SecurityTestCase[] = [
     path: 'paymentRequests/memberReq1',
     expected: 'PERMISSION_DENIED',
     rationale: 'Member update branch strictly freezes amountKes, treasurerPhone, category, and verified* fields; payment_confirmed in ussdStatus never grants verified ledger status.'
+  },
+  {
+    id: 'RCPT-01',
+    title: 'Member modifying own receipt amountKes or status to appear valid',
+    actorRole: 'member',
+    operation: 'update',
+    path: 'receipts/rcp1',
+    expected: 'PERMISSION_DENIED',
+    rationale: 'Receipts are strictly immutable to ordinary members and Secretary; only Finance Officers may revoke/void.'
+  },
+  {
+    id: 'RCPT-02',
+    title: 'Treasurer silently altering amountKes or memberName on an issued receipt',
+    actorRole: 'treasurer',
+    operation: 'update',
+    path: 'receipts/rcp1',
+    expected: 'PERMISSION_DENIED',
+    rationale: 'Update rule locks receiptNumber, transactionId, memberUid, memberName, category, amountKes, splits, issuedByUid, and createdAt; only status -> voided/revoked + revocation audit metadata allowed.'
+  },
+  {
+    id: 'RCPT-03',
+    title: 'Secretary reading official group receipts per existing group permissions',
+    actorRole: 'secretary',
+    operation: 'get',
+    path: 'receipts/rcp1',
+    expected: 'ALLOW',
+    rationale: 'Secretary retains read-only access to receipts while writes and revocations remain strictly denied.'
+  },
+  {
+    id: 'RCPT-04',
+    title: 'Duplicate M-Pesa transaction lock overwrite or deletion attempt',
+    actorRole: 'treasurer',
+    operation: 'delete',
+    path: 'mpesaReceiptLocks/UB12XYZ999',
+    expected: 'PERMISSION_DENIED',
+    rationale: 'mpesaReceiptLocks records are permanently append-only (update/delete always false) to enforce one-receipt-per-M-Pesa-transaction uniqueness.'
   }
 ];

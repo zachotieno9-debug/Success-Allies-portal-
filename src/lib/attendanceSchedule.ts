@@ -18,6 +18,7 @@ export interface NairobiClockState {
   isMonday: boolean;
   isEightTenAmWindow: boolean;
   isReminderActive: boolean;
+  isEightThirtyPmWindow: boolean;
   isNinePmMeetWindow: boolean;
   isFiveMinutesToNineTenWindow: boolean;
   isNineTenMeetStartWindow: boolean;
@@ -31,7 +32,8 @@ export interface NairobiClockState {
 const EAT_OFFSET_MS = 3 * 60 * 60 * 1000;
 export const EIGHT_TEN_AM_SECONDS = 8 * 3600 + 10 * 60; // 8:10:00 AM EAT (Agenda + Meeting Link + SMS Notice)
 export const REMINDER_OPEN_SECONDS = 19 * 3600; // 7:00:00 PM EAT
-export const NINE_PM_MEET_SECONDS = 21 * 3600; // 9:00:00 PM EAT (Second wave Agenda + Link + AllyMember/SMS notice)
+export const EIGHT_THIRTY_PM_SECONDS = 20 * 3600 + 30 * 60; // 8:30:00 PM EAT (Evening Agenda + Link Reminder)
+export const NINE_PM_MEET_SECONDS = 21 * 3600; // 9:00:00 PM EAT (Final Agenda + Link Drop & Link Activation Gate)
 export const FIVE_MIN_TO_START_SECONDS = 21 * 3600 + 5 * 60; // 9:05:00 PM EAT (5-minute final check-in reminder)
 export const PRESENT_DEADLINE_SECONDS = 21 * 3600 + 10 * 60; // 9:10:00 PM EAT (Meeting start & AllyMember sound alert)
 export const CUTOFF_DEADLINE_SECONDS = 21 * 3600 + 15 * 60; // 9:15:00 PM EAT
@@ -129,6 +131,7 @@ export function getNairobiClockState(nowMs: number = Date.now()): NairobiClockSt
     isMonday,
     isEightTenAmWindow: isMonday && secondsOfDay >= EIGHT_TEN_AM_SECONDS,
     isReminderActive: isMonday && secondsOfDay >= REMINDER_OPEN_SECONDS,
+    isEightThirtyPmWindow: isMonday && secondsOfDay >= EIGHT_THIRTY_PM_SECONDS,
     isNinePmMeetWindow: isMonday && secondsOfDay >= NINE_PM_MEET_SECONDS,
     isFiveMinutesToNineTenWindow:
       isMonday &&
@@ -477,7 +480,7 @@ export function playMeetingBellChime(options?: PlayMeetingBellOptions): boolean 
 }
 
 export interface MondayScheduleStageItem {
-  key: '810am_agenda_link' | '7pm_prep' | '9pm_notice' | '905pm_final_call' | '910pm_sound_bell';
+  key: '810am_agenda_link' | '7pm_prep' | '830pm_reminder' | '9pm_notice' | '905pm_final_call' | '910pm_sound_bell';
   timeLabel: string;
   label: string;
   detail: string;
@@ -499,7 +502,7 @@ export function getMondayMeetScheduleStages(clockState: NairobiClockState): Mond
       key: '810am_agenda_link',
       timeLabel: '8:10 AM EAT',
       label: 'Agenda, Link & SMS Notice',
-      detail: 'Auto-posts agenda + unique link to Portal/AllyMember & Allies Dispatch SMS',
+      detail: 'Auto-posts agenda + unique link (activates 9:00 PM EAT) to Portal/AllyMember & Allies Dispatch SMS',
       state: resolveState(EIGHT_TEN_AM_SECONDS, REMINDER_OPEN_SECONDS),
     },
     {
@@ -507,13 +510,20 @@ export function getMondayMeetScheduleStages(clockState: NairobiClockState): Mond
       timeLabel: '7:00 PM EAT',
       label: 'Check-In Opens',
       detail: 'Portal attendance & apology submission open',
-      state: resolveState(REMINDER_OPEN_SECONDS, NINE_PM_MEET_SECONDS),
+      state: resolveState(REMINDER_OPEN_SECONDS, EIGHT_THIRTY_PM_SECONDS),
+    },
+    {
+      key: '830pm_reminder',
+      timeLabel: '8:30 PM EAT',
+      label: 'Evening Agenda & Link Reminder',
+      detail: 'Re-posts the same meeting link & agenda ahead of 9:00 PM EAT activation',
+      state: resolveState(EIGHT_THIRTY_PM_SECONDS, NINE_PM_MEET_SECONDS),
     },
     {
       key: '9pm_notice',
       timeLabel: '9:00 PM EAT',
-      label: 'Agenda & Link Drop -> AllyMember',
-      detail: 'Second notice with link & agenda + Allies Dispatch SMS wave',
+      label: 'Link Activates & Final Drop',
+      detail: 'Meeting link unlocks for early entry + final notice & Allies Dispatch SMS wave',
       state: resolveState(NINE_PM_MEET_SECONDS, FIVE_MIN_TO_START_SECONDS),
     },
     {
@@ -539,14 +549,16 @@ export function buildAllyMemberMeetAlertUri(params: {
   meetingTitle?: string;
   agendaSummary?: string;
   stage?: MeetingChimeVariant;
-  noticeWave?: '08:10_EAT' | '21:00_EAT' | '21:10_EAT';
+  noticeWave?: '08:10_EAT' | '20:30_EAT' | '21:00_EAT' | '21:10_EAT';
 }): string {
   const qs = new URLSearchParams({
     mondayIso: params.mondayIso,
     meetLink: normalizeGoogleMeetUrl(params.meetLink) || params.meetLink.trim(),
     title: (params.meetingTitle || 'Success Allies Fortnightly Cooperative Meeting').trim(),
     earlyNoticeTime: '08:10_EAT',
+    midNoticeTime: '20:30_EAT',
     noticeTime: '21:00_EAT',
+    linkActivatesAt: '21:00_EAT',
     soundTime: '21:10_EAT',
     soundProfile: 'cooperative_bell_910pm',
     stage: params.stage || 'alarm_910pm',

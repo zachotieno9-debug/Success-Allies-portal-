@@ -48,10 +48,12 @@ import {
   CONNECT_BRAND_TAGLINE,
   CONNECT_BRAND_TITLE,
   detectBrowserScreenShareSupport,
+  evaluateConnectMeetingActivationGate,
   formatBytesHuman,
   formatDurationClock,
   parseMeetingIdFromInput,
 } from '../../lib/connectHelpers';
+import { CONNECT_AUDIO_CAPTURE_DEFAULTS } from '../../lib/connectAudioEngine';
 import {
   createConnectMeetingApi,
   deleteConnectRecordingApi,
@@ -392,6 +394,11 @@ export function ConnectWorkspace({
       );
       return;
     }
+    const gate = evaluateConnectMeetingActivationGate(target, Date.now());
+    if (!gate.isOpen) {
+      setJoinError(gate.reason);
+      return;
+    }
     setActiveMeetingId(meetingId);
     setSubTab('room');
   };
@@ -484,9 +491,21 @@ export function ConnectWorkspace({
     let camOk = false;
     const notes: string[] = [];
     try {
-      const aStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const aStream = await navigator.mediaDevices.getUserMedia({
+        audio: CONNECT_AUDIO_CAPTURE_DEFAULTS,
+      });
       micOk = aStream.getAudioTracks().length > 0;
       aStream.getTracks().forEach((t) => t.stop());
+      if (typeof navigator.mediaDevices.enumerateDevices === 'function') {
+        const devices = await navigator.mediaDevices.enumerateDevices().catch(() => []);
+        const micCount = devices.filter((d) => d.kind === 'audioinput').length;
+        const speakerCount = devices.filter((d) => d.kind === 'audiooutput').length;
+        if (micCount > 0) {
+          notes.push(
+            `Detected ${micCount} microphone${micCount > 1 ? 's' : ''}${speakerCount > 0 ? ` and ${speakerCount} speaker output(s)` : ''}.`
+          );
+        }
+      }
     } catch {
       notes.push('Microphone permission was blocked or no mic was detected.');
     }
@@ -700,6 +719,7 @@ export function ConnectWorkspace({
               <div className="space-y-3">
                 {[...liveMeetings, ...upcomingMeetings].map((m) => {
                   const liveCount = participantCountByMeeting.get(m.meetingId) || 0;
+                  const gate = evaluateConnectMeetingActivationGate(m, Date.now());
                   const hasRec = recordings.some(
                     (r) => r.meetingId === m.meetingId && r.status === 'completed'
                   );
@@ -714,10 +734,16 @@ export function ConnectWorkspace({
                             className={`px-2 py-0.5 rounded-md text-[10px] font-bold uppercase ${
                               m.status === 'live'
                                 ? 'bg-red-600 text-white'
-                                : 'bg-emerald-100 dark:bg-emerald-900/60 text-[#0E6B38] dark:text-[#6EE7A0]'
+                                : !gate.isOpen
+                                  ? 'bg-amber-100 dark:bg-amber-900/50 text-[#A56D0A] dark:text-[#FBBF24]'
+                                  : 'bg-emerald-100 dark:bg-emerald-900/60 text-[#0E6B38] dark:text-[#6EE7A0]'
                             }`}
                           >
-                            {m.status === 'live' ? 'LIVE NOW' : 'SCHEDULED'}
+                            {m.status === 'live'
+                              ? 'LIVE NOW'
+                              : !gate.isOpen
+                                ? 'OPENS 9:00 PM EAT'
+                                : 'SCHEDULED'}
                           </span>
                           {m.recordingActive && (
                             <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-red-100 dark:bg-red-950 text-red-700 dark:text-red-300">
@@ -749,6 +775,11 @@ export function ConnectWorkspace({
                           </span>
                           <span>Host: {m.createdByName}</span>
                         </div>
+                        {!gate.isOpen && (
+                          <p className="text-[11px] font-semibold text-[#A56D0A] dark:text-[#FBBF24]">
+                            Link locked until 9:00 PM EAT on {m.scheduledDate} (opens in {gate.formattedUntilOpen}).
+                          </p>
+                        )}
                         {m.description && (
                           <p className="text-xs text-[#4B5E52] dark:text-[#9DB0A2] line-clamp-2">
                             {m.description}
@@ -759,11 +790,13 @@ export function ConnectWorkspace({
                       <div className="flex flex-wrap items-center gap-2 shrink-0">
                         <button
                           type="button"
+                          disabled={!gate.isOpen}
                           onClick={() => handleOpenMeetingRoom(m.meetingId)}
-                          className="inline-flex items-center gap-1.5 px-4 py-2.5 min-h-[42px] rounded-xl bg-[#0E6B38] hover:bg-[#0B572D] text-white text-xs font-bold cursor-pointer"
+                          title={!gate.isOpen ? gate.reason : 'Enter live meeting room'}
+                          className="inline-flex items-center gap-1.5 px-4 py-2.5 min-h-[42px] rounded-xl bg-[#0E6B38] hover:bg-[#0B572D] disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-bold cursor-pointer"
                         >
                           <Video className="w-4 h-4" />
-                          Join Room
+                          {gate.isOpen ? 'Join Room' : 'Opens 9:00 PM EAT'}
                         </button>
                         <button
                           type="button"

@@ -84,6 +84,8 @@ import {
 import { archiveMinuteKbIfExists, syncApprovedMinuteToKb } from '../lib/kbService';
 import { MondayAttendanceMarker } from './MondayAttendanceMarker';
 import { MoneyFlowCommandCenter } from './MoneyFlowCommandCenter';
+import { ChairpersonAnalyticsDeck } from './ChairpersonAnalyticsDeck';
+import { MemberAvatar } from './MemberAvatar';
 
 interface ChairpersonWorkspaceProps {
   currentUser: UserAccount;
@@ -111,6 +113,7 @@ interface ChairpersonWorkspaceProps {
   focusSubTab?: {
     tab:
       | 'approvals'
+      | 'analytics'
       | 'attendance'
       | 'minutes'
       | 'loans'
@@ -156,6 +159,7 @@ export function ChairpersonWorkspace({
 }: ChairpersonWorkspaceProps) {
   const [subTab, setSubTab] = useState<
     | 'approvals'
+    | 'analytics'
     | 'attendance'
     | 'minutes'
     | 'loans'
@@ -421,6 +425,14 @@ export function ChairpersonWorkspace({
     () => allUsers.filter((u) => u.status === 'approved'),
     [allUsers]
   );
+
+  const directoryAvatarByUid = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const d of directory) {
+      if (d.uid && d.profilePictureUrl) map.set(d.uid, d.profilePictureUrl);
+    }
+    return map;
+  }, [directory]);
 
   const uncheckedSelectedWeekMembers = useMemo(() => {
     const checked = new Set(weekAttendanceRecords.map((r) => r.memberUid));
@@ -928,6 +940,7 @@ export function ChairpersonWorkspace({
         {(
           [
             ['approvals', `Members & Screening (${pendingUsers.length + pendingApplicationsCount})`],
+            ['analytics', 'Executive Analytics'],
             ['attendance', `Attendance & Penalties (${pendingAttendanceAll.length})`],
             ['minutes', `Minutes Review (${submittedMinutesCount})`],
             ['loans', `Loan Approvals (${stage2ReadyLoansCount}/${pendingLoans.length})`],
@@ -1016,17 +1029,20 @@ export function ChairpersonWorkspace({
                       key={u.uid}
                       className="py-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3"
                     >
-                      <div className="space-y-0.5 text-xs">
-                        <div className="font-semibold text-sm text-[#14231B] dark:text-[#EAF2EC]">
-                          {u.displayName}{' '}
-                          <span className="font-mono-num text-[11px] text-[#A56D0A] dark:text-[#FBBF24]">
-                            ({u.memberCode || 'PENDING'})
-                          </span>
-                        </div>
-                        <div className="text-[#4B5E52] dark:text-[#9DB0A2]">
-                          Joined: {u.joinedDate || getTodayNairobiIso()} · Role Requested:{' '}
-                          <strong className="text-[#14231B] dark:text-[#EAF2EC]">{u.role}</strong> · Status:{' '}
-                          <strong className="text-[#A56D0A] dark:text-[#FBBF24]">pending</strong>
+                      <div className="flex items-center gap-3 min-w-0">
+                        <MemberAvatar src={u.profilePictureUrl} name={u.displayName} size="sm" />
+                        <div className="space-y-0.5 text-xs min-w-0">
+                          <div className="font-semibold text-sm text-[#14231B] dark:text-[#EAF2EC]">
+                            {u.displayName}{' '}
+                            <span className="font-mono-num text-[11px] text-[#A56D0A] dark:text-[#FBBF24]">
+                              ({u.memberCode || 'PENDING'})
+                            </span>
+                          </div>
+                          <div className="text-[#4B5E52] dark:text-[#9DB0A2]">
+                            Joined: {u.joinedDate || getTodayNairobiIso()} · Role Requested:{' '}
+                            <strong className="text-[#14231B] dark:text-[#EAF2EC]">{u.role}</strong> · Status:{' '}
+                            <strong className="text-[#A56D0A] dark:text-[#FBBF24]">pending</strong>
+                          </div>
                         </div>
                       </div>
                       <div className="flex flex-wrap items-center gap-2">
@@ -2096,15 +2112,25 @@ export function ChairpersonWorkspace({
                   return (
                     <div key={id} className="py-4 space-y-3 text-xs">
                       <div className="flex flex-wrap items-start justify-between gap-2">
-                        <div>
-                          <div className="font-semibold text-sm text-[#14231B] dark:text-[#EAF2EC]">
-                            {l.memberName}{' '}
-                            <span className="font-mono-num text-xs text-[#4B5E52] dark:text-[#9DB0A2]">
-                              ({applicantUser?.memberCode || 'Member'})
-                            </span>
-                          </div>
-                          <div className="font-mono-num text-[#0E6B38] dark:text-[#6EE7A0] font-bold">
-                            Requested: {formatKes(l.principalKes)} · {l.repaymentSourceCategory || 'Declared plan'} ({formatKes(l.declaredMonthlyCapacityKes || 0)}/mo)
+                        <div className="flex items-center gap-3 min-w-0">
+                          <MemberAvatar
+                            src={
+                              applicantUser?.profilePictureUrl ||
+                              directory.find((d) => d.uid === l.memberUid)?.profilePictureUrl
+                            }
+                            name={l.memberName}
+                            size="sm"
+                          />
+                          <div>
+                            <div className="font-semibold text-sm text-[#14231B] dark:text-[#EAF2EC]">
+                              {l.memberName}{' '}
+                              <span className="font-mono-num text-xs text-[#4B5E52] dark:text-[#9DB0A2]">
+                                ({applicantUser?.memberCode || 'Member'})
+                              </span>
+                            </div>
+                            <div className="font-mono-num text-[#0E6B38] dark:text-[#6EE7A0] font-bold">
+                              Requested: {formatKes(l.principalKes)} · {l.repaymentSourceCategory || 'Declared plan'} ({formatKes(l.declaredMonthlyCapacityKes || 0)}/mo)
+                            </div>
                           </div>
                         </div>
                         <span
@@ -3115,6 +3141,27 @@ export function ChairpersonWorkspace({
         </div>
       )}
 
+      {subTab === 'analytics' && (
+        <ChairpersonAnalyticsDeck
+          members={approvedMembersList.map((m) => ({
+            uid: m.uid,
+            displayName: m.displayName,
+            memberCode: m.memberCode,
+            profilePictureUrl: m.profilePictureUrl || directoryAvatarByUid.get(m.uid),
+          }))}
+          contributions={contributions}
+          transactions={transactions}
+          attendanceRecords={attendanceRecords}
+          loans={loans}
+          repayments={repayments}
+          paymentRequests={paymentRequests}
+          treasurerSubmissions={treasurerSubmissions}
+          groupConfig={groupConfig}
+          onOpenTreasurerOversight={() => setSubTab('treasurer_oversight')}
+          onOpenAttendanceReview={() => setSubTab('attendance')}
+        />
+      )}
+
       {subTab === 'treasurer_oversight' && (
         <div className="space-y-6">
           <div className="bg-white dark:bg-[#18271D] border border-[#DCE5DC] dark:border-[#2A3D30] rounded-xl p-5 space-y-4">
@@ -3127,9 +3174,18 @@ export function ChairpersonWorkspace({
                   Live visibility into group funds, incoming M-Pesa detection queues, member payment requests, and posted ledger lines. Only the Treasurer can verify or post entries.
                 </p>
               </div>
-              <span className="px-2.5 py-1 rounded bg-[#F3F6F3] dark:bg-[#132018] border border-[#DCE5DC] dark:border-[#2A3D30] text-[11px] font-semibold text-[#0E6B38] dark:text-[#6EE7A0]">
-                Read-Only Oversight
-              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setSubTab('analytics')}
+                  className="px-3 py-1.5 min-h-[34px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] text-[11px] font-semibold text-[#14231B] dark:text-[#EAF2EC] hover:bg-[#F3F6F3] dark:hover:bg-[#132018] cursor-pointer"
+                >
+                  Open Executive Analytics Charts →
+                </button>
+                <span className="px-2.5 py-1 rounded bg-[#F3F6F3] dark:bg-[#132018] border border-[#DCE5DC] dark:border-[#2A3D30] text-[11px] font-semibold text-[#0E6B38] dark:text-[#6EE7A0]">
+                  Read-Only Oversight
+                </span>
+              </div>
             </div>
 
             <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 text-xs">

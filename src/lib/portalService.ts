@@ -24,6 +24,7 @@ import {
   type AuditLogRecord,
   type ConnectMeetingRecord,
   type ContributionRecord,
+  type DigitalReceipt,
   type DirectoryMember,
   type FraudAlertRecord,
   type FraudAlertStatus,
@@ -103,7 +104,12 @@ import {
   parseAndNormalizeGoogleMeetInput,
 } from './attendanceSchedule';
 import { generateNextMeetingCode } from './minutesGenerator';
-import { stampReceiptSecurityFields } from './receiptSecurity';
+import {
+  normalizeMpesaRefForLock,
+  notifyServerReceiptRevocation,
+  requestServerIssuedReceipt,
+  stampReceiptSecurityFields,
+} from './receiptSecurity';
 import {
   APPROVED_2027_MEETINGS,
   getApproved2027MeetingByDate,
@@ -140,8 +146,24 @@ export function markExternalAppLaunchWindow(durationMs = 180_000): void {
   externalAppLaunchUntilMs = Math.max(externalAppLaunchUntilMs, Date.now() + durationMs);
 }
 
+export function shortenExternalAppLaunchGrace(graceMs = 2_000): void {
+  externalAppLaunchUntilMs = Math.min(externalAppLaunchUntilMs, Date.now() + graceMs);
+}
+
 export function isWithinExternalAppLaunchWindow(nowMs = Date.now()): boolean {
   return nowMs < externalAppLaunchUntilMs;
+}
+
+export function sanitizeProfilePictureUrl(raw?: string): string {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return '';
+  if (/^https:\/\/.+/i.test(trimmed)) {
+    return trimmed.slice(0, 1000);
+  }
+  if (/^data:image\/(?:jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/i.test(trimmed)) {
+    return trimmed.length <= 60_000 ? trimmed : '';
+  }
+  return '';
 }
 
 function makeAuditRef(): DocumentReference {
@@ -732,7 +754,7 @@ export async function updateOwnProfile(params: {
     throw new Error('Display name must be at least 2 characters.');
   }
   const safeMpesaName = clamp(params.mpesaName || '', SCHEMA_LIMITS.DISPLAY_NAME_MAX);
-  const safePictureUrl = clamp(params.profilePictureUrl || '', 500);
+  const safePictureUrl = sanitizeProfilePictureUrl(params.profilePictureUrl);
   try {
     const privateSnap = await getDoc(privateRef);
     const batch = writeBatch(db);
@@ -762,6 +784,11 @@ export async function updateOwnProfile(params: {
       });
     }
     await batch.commit();
+    // Best-effort avatar sync to public member directory so meetings & directory show the photo
+    void updateDoc(doc(db, 'directory', params.uid), {
+      profilePictureUrl: safePictureUrl,
+      updatedAt: serverTimestamp(),
+    }).catch(() => undefined);
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, `users/${params.uid}`);
   }
@@ -1394,23 +1421,121 @@ export async function reviewMinutes(params: {
   }
 }
 
+async function resolveMemberCodeForReceipt(
+  memberUid: string,
+  explicitCode?: string,
+  directory?: DirectoryMember[]
+): Promise<string> {
+  if (explicitCode && explicitCode.trim()) {
+    return clamp(explicitCode.trim().toUpperCase(), 40);
+  }
+  const fromDir = directory?.find((m) => m.uid === memberUid)?.memberCode;
+  if (fromDir && fromDir.trim()) {
+    return clamp(fromDir.trim().toUpperCase(), 40);
+  }
+  if (memberUid && memberUid !== 'GROUP') {
+    try {
+      const snap = await getDoc(doc(db, 'users', memberUid));
+      if (snap.exists()) {
+        const code = (snap.data() as { memberCode?: string })?.memberCode;
+        if (code && code.trim()) return clamp(code.trim().toUpperCase(), 40);
+      }
+    } catch {
+      // Fallback safely below
+    }
+  }
+  return 'SA-MEM-001';
+}
+
+function formatLocalEatTimestampLabel(): string {
+  try {
+    const formatted = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Africa/Nairobi',
+      day: 'numeric',
+      month: 'short',
+      year: 'numeric',
+      hour: 'numeric',
+      minute: '2-digit',
+      hour12: true,
+    }).format(new Date());
+    return `${formatted} EAT`.replace(/,/g, ' •');
+  } catch {
+    return `${getTodayNairobiIso()} • EAT`;
+  }
+}
+
+async function resolveAuthoritativeReceiptDetails(params: {
+  transactionId: string;
+  memberUid: string;
+  memberName: string;
+  memberCode?: string;
+  category: string;
+  amountKes: number;
+  paymentMethod?: string;
+  mpesaReference?: string;
+  receiptDate: string;
+  directory?: DirectoryMember[];
+}): Promise<{
+  receiptNumber: string;
+  memberCode: string;
+  signature?: string;
+  qrPayload?: string;
+  issuedAtEat: string;
+}> {
+  const memberCode = await resolveMemberCodeForReceipt(
+    params.memberUid,
+    params.memberCode,
+    params.directory
+  );
+  const serverIssued = await requestServerIssuedReceipt({
+    transactionId: params.transactionId,
+    memberUid: params.memberUid,
+    memberName: params.memberName,
+    memberCode,
+    category: params.category,
+    amountKes: params.amountKes,
+    paymentMethod: params.paymentMethod || 'M-Pesa',
+    mpesaReference: params.mpesaReference || '',
+    receiptDate: params.receiptDate,
+    paymentConfirmed: true,
+  });
+
+  if (serverIssued) {
+    return {
+      receiptNumber: serverIssued.receiptNumber,
+      memberCode,
+      signature: serverIssued.signature,
+      qrPayload: serverIssued.qrPayload,
+      issuedAtEat: serverIssued.issuedAtEat || formatLocalEatTimestampLabel(),
+    };
+  }
+
+  return {
+    receiptNumber: generateReceiptNumber(),
+    memberCode,
+    issuedAtEat: formatLocalEatTimestampLabel(),
+  };
+}
+
 export async function postContributionWithLedger(params: {
   memberUid: string;
   memberName: string;
+  memberCode?: string;
   weekDate: string;
   totalAmountKes: number;
   config: GroupConfig;
   storageAccountLabel: string;
   referenceCode: string;
+  paymentMethod?: string;
   notes: string;
   actor: UserAccount;
+  directory?: DirectoryMember[];
 }): Promise<string> {
   const { growthAllocationKes, savingsAllocationKes } = calculateContributionSplit(
     params.totalAmountKes,
     params.config.growthPercentage,
     params.config.savingsPercentage
   );
-  const receiptNumber = generateReceiptNumber();
   const contribRef = doc(collection(db, 'contributions'));
   const savingsTxRef = doc(collection(db, 'transactions'));
   const growthTxRef = doc(collection(db, 'transactions'));
@@ -1420,113 +1545,152 @@ export async function postContributionWithLedger(params: {
   const manualNotice = 'Manually recorded by Treasurer; external wallet/bank sync is not enabled.';
   const safeMemberName = ensureSafeMemberName(params.memberName);
   const safeActorName = ensureSafeActorName(params.actor.displayName);
+  const cleanMpesaLockKey = normalizeMpesaRefForLock(params.referenceCode);
+  const receiptDateStr = clamp(params.weekDate, SCHEMA_LIMITS.DATE_MAX);
+  const paymentMethodStr = clamp(params.paymentMethod || 'M-Pesa', 40);
+
+  const authReceipt = await resolveAuthoritativeReceiptDetails({
+    transactionId: contribRef.id,
+    memberUid: params.memberUid,
+    memberName: safeMemberName,
+    memberCode: params.memberCode,
+    category: 'Weekly Contribution',
+    amountKes: params.totalAmountKes,
+    paymentMethod: paymentMethodStr,
+    mpesaReference: clamp(params.referenceCode, SCHEMA_LIMITS.REF_MAX),
+    receiptDate: receiptDateStr,
+    directory: params.directory,
+  });
+  const receiptNumber = authReceipt.receiptNumber;
 
   try {
-    const batch = writeBatch(db);
+    await runTransaction(db, async (tx) => {
+      if (cleanMpesaLockKey) {
+        const lockRef = doc(db, 'mpesaReceiptLocks', cleanMpesaLockKey);
+        const lockSnap = await tx.get(lockRef);
+        if (lockSnap.exists()) {
+          const existing = lockSnap.data() as { receiptNumber?: string };
+          throw new Error(
+            `DUPLICATE_MPESA_TRANSACTION: M-Pesa code ${cleanMpesaLockKey} was already used for receipt ${
+              existing.receiptNumber || 'EXISTING'
+            }. One transaction cannot generate multiple receipts.`
+          );
+        }
+        tx.set(lockRef, {
+          mpesaReference: cleanMpesaLockKey,
+          receiptNumber,
+          memberUid: params.memberUid,
+          amountKes: params.totalAmountKes,
+          issuedByUid: params.actor.uid,
+          createdAt: serverTimestamp(),
+        });
+      }
 
-    batch.set(contribRef, {
-      memberUid: params.memberUid,
-      memberName: safeMemberName,
-      weekDate: clamp(params.weekDate, SCHEMA_LIMITS.DATE_MAX),
-      totalAmountKes: params.totalAmountKes,
-      growthAllocationKes,
-      savingsAllocationKes,
-      storageAccountLabel: clamp(params.storageAccountLabel || 'M-Shwari (Temporary Storage)', 80),
-      referenceCode: clamp(params.referenceCode, SCHEMA_LIMITS.REF_MAX),
-      receiptNumber,
-      status: 'posted',
-      reversalOfId: '',
-      recordedByUid: params.actor.uid,
-      recordedByName: safeActorName,
-      notes: clamp(params.notes, SCHEMA_LIMITS.NOTE_MAX),
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-
-    if (savingsAllocationKes > 0) {
-      batch.set(savingsTxRef, {
+      tx.set(contribRef, {
         memberUid: params.memberUid,
         memberName: safeMemberName,
-        transactionDate: clamp(params.weekDate, SCHEMA_LIMITS.DATE_MAX),
-        type: 'contribution_savings',
-        direction: 'credit',
-        fundCategory: 'individual_savings',
-        amountKes: savingsAllocationKes,
-        referenceNumber: clamp(params.referenceCode, SCHEMA_LIMITS.REF_MAX),
-        receiptNumber,
-        description: clamp(`Weekly contribution (${params.config.savingsPercentage}% Individual Savings)`, 300),
-        manualEntryNotice: manualNotice,
-        status: 'posted',
-        reversalOfId: '',
-        actorUid: params.actor.uid,
-        actorName: safeActorName,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    }
-
-    if (growthAllocationKes > 0) {
-      batch.set(growthTxRef, {
-        memberUid: params.memberUid,
-        memberName: safeMemberName,
-        transactionDate: clamp(params.weekDate, SCHEMA_LIMITS.DATE_MAX),
-        type: 'contribution_growth',
-        direction: 'credit',
-        fundCategory: 'group_growth',
-        amountKes: growthAllocationKes,
-        referenceNumber: clamp(params.referenceCode, SCHEMA_LIMITS.REF_MAX),
-        receiptNumber,
-        description: clamp(`Weekly contribution (${params.config.growthPercentage}% Group Growth Fund)`, 300),
-        manualEntryNotice: manualNotice,
-        status: 'posted',
-        reversalOfId: '',
-        actorUid: params.actor.uid,
-        actorName: safeActorName,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    }
-
-    batch.set(
-      receiptRef,
-      stampReceiptSecurityFields({
-        receiptNumber,
-        transactionId: contribRef.id,
-        memberUid: params.memberUid,
-        memberName: safeMemberName,
-        memberCode: (params as { memberCode?: string }).memberCode || '',
-        category: 'Weekly Contribution',
-        amountKes: params.totalAmountKes,
-        growthSplitKes: growthAllocationKes,
-        savingsSplitKes: savingsAllocationKes,
+        weekDate: receiptDateStr,
+        totalAmountKes: params.totalAmountKes,
+        growthAllocationKes,
+        savingsAllocationKes,
         storageAccountLabel: clamp(params.storageAccountLabel || 'M-Shwari (Temporary Storage)', 80),
-        paymentMethod: 'M-Pesa',
-        mpesaReference: clamp(params.referenceCode, SCHEMA_LIMITS.REF_MAX),
-        manualEntryNotice: manualNotice,
-        issuedByUid: params.actor.uid,
-        issuedByName: safeActorName,
-        receiptDate: clamp(params.weekDate, SCHEMA_LIMITS.DATE_MAX),
-        status: 'valid' as const,
+        referenceCode: clamp(params.referenceCode, SCHEMA_LIMITS.REF_MAX),
+        receiptNumber,
+        status: 'posted',
+        reversalOfId: '',
+        recordedByUid: params.actor.uid,
+        recordedByName: safeActorName,
+        notes: clamp(params.notes, SCHEMA_LIMITS.NOTE_MAX),
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
-      })
-    );
+      });
 
-    batch.set(auditRef, {
-      action: 'CONTRIBUTION_POSTED',
-      entityType: 'contribution',
-      entityId: contribRef.id,
-      summary: clamp(
-        `Posted KSh ${params.totalAmountKes} contribution for ${safeMemberName} (Growth KSh ${growthAllocationKes}, Savings KSh ${savingsAllocationKes}) · Receipt ${receiptNumber}.`,
-        SCHEMA_LIMITS.AUDIT_SUMMARY_MAX
-      ),
-      actorUid: params.actor.uid,
-      actorName: safeActorName,
-      actorRole: params.actor.role,
-      createdAt: serverTimestamp(),
+      if (savingsAllocationKes > 0) {
+        tx.set(savingsTxRef, {
+          memberUid: params.memberUid,
+          memberName: safeMemberName,
+          transactionDate: receiptDateStr,
+          type: 'contribution_savings',
+          direction: 'credit',
+          fundCategory: 'individual_savings',
+          amountKes: savingsAllocationKes,
+          referenceNumber: clamp(params.referenceCode, SCHEMA_LIMITS.REF_MAX),
+          receiptNumber,
+          description: clamp(`Weekly contribution (${params.config.savingsPercentage}% Individual Savings)`, 300),
+          manualEntryNotice: manualNotice,
+          status: 'posted',
+          reversalOfId: '',
+          actorUid: params.actor.uid,
+          actorName: safeActorName,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      if (growthAllocationKes > 0) {
+        tx.set(growthTxRef, {
+          memberUid: params.memberUid,
+          memberName: safeMemberName,
+          transactionDate: receiptDateStr,
+          type: 'contribution_growth',
+          direction: 'credit',
+          fundCategory: 'group_growth',
+          amountKes: growthAllocationKes,
+          referenceNumber: clamp(params.referenceCode, SCHEMA_LIMITS.REF_MAX),
+          receiptNumber,
+          description: clamp(`Weekly contribution (${params.config.growthPercentage}% Group Growth Fund)`, 300),
+          manualEntryNotice: manualNotice,
+          status: 'posted',
+          reversalOfId: '',
+          actorUid: params.actor.uid,
+          actorName: safeActorName,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      tx.set(
+        receiptRef,
+        stampReceiptSecurityFields({
+          receiptNumber,
+          transactionId: contribRef.id,
+          memberUid: params.memberUid,
+          memberName: safeMemberName,
+          memberCode: authReceipt.memberCode,
+          category: 'Weekly Contribution',
+          amountKes: params.totalAmountKes,
+          growthSplitKes: growthAllocationKes,
+          savingsSplitKes: savingsAllocationKes,
+          storageAccountLabel: clamp(params.storageAccountLabel || 'M-Shwari (Temporary Storage)', 80),
+          paymentMethod: paymentMethodStr,
+          mpesaReference: clamp(params.referenceCode, SCHEMA_LIMITS.REF_MAX),
+          manualEntryNotice: manualNotice,
+          issuedByUid: params.actor.uid,
+          issuedByName: safeActorName,
+          receiptDate: receiptDateStr,
+          issuedAtEat: authReceipt.issuedAtEat,
+          signature: authReceipt.signature || '',
+          qrPayload: authReceipt.qrPayload || '',
+          status: 'valid' as const,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
+
+      tx.set(auditRef, {
+        action: 'CONTRIBUTION_POSTED',
+        entityType: 'contribution',
+        entityId: contribRef.id,
+        summary: clamp(
+          `Posted KSh ${params.totalAmountKes} contribution for ${safeMemberName} (Growth KSh ${growthAllocationKes}, Savings KSh ${savingsAllocationKes}) · Receipt ${receiptNumber}.`,
+          SCHEMA_LIMITS.AUDIT_SUMMARY_MAX
+        ),
+        actorUid: params.actor.uid,
+        actorName: safeActorName,
+        actorRole: params.actor.role,
+        createdAt: serverTimestamp(),
+      });
     });
-
-    await batch.commit();
 
     if (params.memberUid !== 'GROUP') {
       await createInAppNotification({
@@ -1553,6 +1717,9 @@ export async function postContributionWithLedger(params: {
 
     return receiptNumber;
   } catch (err) {
+    if (err instanceof Error && err.message.includes('DUPLICATE_MPESA_TRANSACTION')) {
+      throw err;
+    }
     handleFirestoreError(err, OperationType.WRITE, 'contributions');
   }
 }
@@ -1560,79 +1727,194 @@ export async function postContributionWithLedger(params: {
 export async function postStandaloneTransaction(params: {
   memberUid: string;
   memberName: string;
+  memberCode?: string;
   transactionDate: string;
   type: LedgerTransaction['type'];
   direction: LedgerTransaction['direction'];
   fundCategory: LedgerTransaction['fundCategory'];
   amountKes: number;
   referenceNumber: string;
+  paymentMethod?: string;
   description: string;
   issueReceipt: boolean;
   actor: UserAccount;
+  directory?: DirectoryMember[];
 }): Promise<string> {
   const txRef = doc(collection(db, 'transactions'));
-  const receiptNumber = params.issueReceipt ? generateReceiptNumber() : '';
   const auditRef = makeAuditRef();
   const manualNotice = 'Manually recorded by Treasurer; external wallet/bank sync is not enabled.';
   const safeMemberName = ensureSafeMemberName(params.memberName || 'Success Allies Group');
   const safeActorName = ensureSafeActorName(params.actor.displayName);
+  const txDateStr = clamp(params.transactionDate, SCHEMA_LIMITS.DATE_MAX);
+  const cleanMpesaLockKey = normalizeMpesaRefForLock(params.referenceNumber);
+  const categoryLabel =
+    params.type === 'penalty_late'
+      ? 'Late Arrival Penalty'
+      : params.type === 'penalty_absence'
+        ? 'Meeting Absence Penalty'
+        : params.type === 'contribution_savings'
+          ? 'Individual Savings Deposit'
+          : params.type === 'contribution_growth'
+            ? 'Group Growth Deposit'
+            : params.type.replace(/_/g, ' ');
+
+  const shouldCreateReceipt = Boolean(params.issueReceipt && params.memberUid !== 'GROUP');
+  const authReceipt = shouldCreateReceipt
+    ? await resolveAuthoritativeReceiptDetails({
+        transactionId: txRef.id,
+        memberUid: params.memberUid,
+        memberName: safeMemberName,
+        memberCode: params.memberCode,
+        category: categoryLabel,
+        amountKes: params.amountKes,
+        paymentMethod: params.paymentMethod || 'M-Pesa',
+        mpesaReference: clamp(params.referenceNumber, SCHEMA_LIMITS.REF_MAX),
+        receiptDate: txDateStr,
+        directory: params.directory,
+      })
+    : null;
+  const receiptNumber = authReceipt?.receiptNumber || '';
+
+  try {
+    await runTransaction(db, async (tx) => {
+      if (shouldCreateReceipt && cleanMpesaLockKey) {
+        const lockRef = doc(db, 'mpesaReceiptLocks', cleanMpesaLockKey);
+        const lockSnap = await tx.get(lockRef);
+        if (lockSnap.exists()) {
+          const existing = lockSnap.data() as { receiptNumber?: string };
+          throw new Error(
+            `DUPLICATE_MPESA_TRANSACTION: M-Pesa code ${cleanMpesaLockKey} was already assigned to receipt ${
+              existing.receiptNumber || 'EXISTING'
+            }. Duplicate receipt blocked.`
+          );
+        }
+        tx.set(lockRef, {
+          mpesaReference: cleanMpesaLockKey,
+          receiptNumber,
+          memberUid: params.memberUid,
+          amountKes: params.amountKes,
+          issuedByUid: params.actor.uid,
+          createdAt: serverTimestamp(),
+        });
+      }
+
+      tx.set(txRef, {
+        memberUid: params.memberUid || 'GROUP',
+        memberName: safeMemberName,
+        transactionDate: txDateStr,
+        type: params.type,
+        direction: params.direction,
+        fundCategory: params.fundCategory,
+        amountKes: params.amountKes,
+        referenceNumber: clamp(params.referenceNumber || 'REF', SCHEMA_LIMITS.REF_MAX) || 'REF',
+        receiptNumber,
+        description: clamp(params.description || 'Verified transaction', 300),
+        manualEntryNotice: manualNotice,
+        status: 'posted',
+        reversalOfId: '',
+        actorUid: params.actor.uid,
+        actorName: safeActorName,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+
+      if (shouldCreateReceipt && authReceipt) {
+        const receiptRef = doc(collection(db, 'receipts'));
+        tx.set(
+          receiptRef,
+          stampReceiptSecurityFields({
+            receiptNumber,
+            transactionId: txRef.id,
+            memberUid: params.memberUid,
+            memberName: safeMemberName,
+            memberCode: authReceipt.memberCode,
+            category: categoryLabel,
+            amountKes: params.amountKes,
+            growthSplitKes: params.fundCategory === 'group_growth' ? params.amountKes : 0,
+            savingsSplitKes: params.fundCategory === 'individual_savings' ? params.amountKes : 0,
+            storageAccountLabel:
+              params.fundCategory === 'mshwari_holding' ? 'M-Shwari Holding Account' : 'Internal Group Ledger',
+            paymentMethod: clamp(params.paymentMethod || 'M-Pesa', 40),
+            mpesaReference: clamp(params.referenceNumber, SCHEMA_LIMITS.REF_MAX),
+            manualEntryNotice: manualNotice,
+            issuedByUid: params.actor.uid,
+            issuedByName: safeActorName,
+            receiptDate: txDateStr,
+            issuedAtEat: authReceipt.issuedAtEat,
+            signature: authReceipt.signature || '',
+            qrPayload: authReceipt.qrPayload || '',
+            status: 'valid' as const,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          })
+        );
+      }
+
+      tx.set(auditRef, {
+        action: 'LEDGER_TX_POSTED',
+        entityType: 'transaction',
+        entityId: txRef.id,
+        summary: clamp(
+          `Posted ${params.type} (${params.direction}) KSh ${params.amountKes} for ${safeMemberName}${
+            receiptNumber ? ` · Receipt ${receiptNumber}` : ''
+          }.`,
+          SCHEMA_LIMITS.AUDIT_SUMMARY_MAX
+        ),
+        actorUid: params.actor.uid,
+        actorName: safeActorName,
+        actorRole: params.actor.role,
+        createdAt: serverTimestamp(),
+      });
+    });
+
+    return receiptNumber || txRef.id;
+  } catch (err) {
+    if (err instanceof Error && err.message.includes('DUPLICATE_MPESA_TRANSACTION')) {
+      throw err;
+    }
+    handleFirestoreError(err, OperationType.WRITE, 'transactions');
+  }
+}
+
+export async function revokeDigitalReceipt(params: {
+  receipt: DigitalReceipt;
+  reason: string;
+  actor: UserAccount;
+  status?: 'revoked' | 'voided';
+}): Promise<void> {
+  if (!params.receipt.id) {
+    throw new Error('Receipt document ID is required to revoke this receipt.');
+  }
+  const cleanReason = clamp(params.reason, 280);
+  if (cleanReason.length < 3) {
+    throw new Error('Enter a clear audit reason (at least 3 characters) before revoking a receipt.');
+  }
+  if (params.receipt.status !== 'valid') {
+    throw new Error(`Receipt ${params.receipt.receiptNumber} is already ${params.receipt.status.toUpperCase()}.`);
+  }
+
+  const nextStatus: 'revoked' | 'voided' = params.status === 'voided' ? 'voided' : 'revoked';
+  const safeActorName = ensureSafeActorName(params.actor.displayName);
+  const nowIso = new Date().toISOString();
+  const receiptRef = doc(db, 'receipts', params.receipt.id);
+  const auditRef = makeAuditRef();
 
   try {
     const batch = writeBatch(db);
-    batch.set(txRef, {
-      memberUid: params.memberUid || 'GROUP',
-      memberName: safeMemberName,
-      transactionDate: clamp(params.transactionDate, SCHEMA_LIMITS.DATE_MAX),
-      type: params.type,
-      direction: params.direction,
-      fundCategory: params.fundCategory,
-      amountKes: params.amountKes,
-      referenceNumber: clamp(params.referenceNumber || 'REF', SCHEMA_LIMITS.REF_MAX) || 'REF',
-      receiptNumber,
-      description: clamp(params.description || 'Verified transaction', 300),
-      manualEntryNotice: manualNotice,
-      status: 'posted',
-      reversalOfId: '',
-      actorUid: params.actor.uid,
-      actorName: safeActorName,
-      createdAt: serverTimestamp(),
+    batch.update(receiptRef, {
+      status: nextStatus,
+      revocationReason: cleanReason,
+      revokedByUid: params.actor.uid,
+      revokedByName: safeActorName,
+      revokedAtIso: nowIso,
       updatedAt: serverTimestamp(),
     });
-
-    if (params.issueReceipt && params.memberUid !== 'GROUP') {
-      const receiptRef = doc(collection(db, 'receipts'));
-      batch.set(
-        receiptRef,
-        stampReceiptSecurityFields({
-          receiptNumber,
-          transactionId: txRef.id,
-          memberUid: params.memberUid,
-          memberName: safeMemberName,
-          category: params.type.replace(/_/g, ' '),
-          amountKes: params.amountKes,
-          growthSplitKes: params.fundCategory === 'group_growth' ? params.amountKes : 0,
-          savingsSplitKes: params.fundCategory === 'individual_savings' ? params.amountKes : 0,
-          storageAccountLabel:
-            params.fundCategory === 'mshwari_holding' ? 'M-Shwari Holding Account' : 'Internal Group Ledger',
-          paymentMethod: 'M-Pesa',
-          mpesaReference: clamp(params.referenceNumber, SCHEMA_LIMITS.REF_MAX),
-          manualEntryNotice: manualNotice,
-          issuedByUid: params.actor.uid,
-          issuedByName: safeActorName,
-          receiptDate: clamp(params.transactionDate, SCHEMA_LIMITS.DATE_MAX),
-          status: 'valid' as const,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        })
-      );
-    }
-
     batch.set(auditRef, {
-      action: 'LEDGER_TX_POSTED',
-      entityType: 'transaction',
-      entityId: txRef.id,
+      action: 'RECEIPT_REVOKED',
+      entityType: 'receipt',
+      entityId: params.receipt.id,
       summary: clamp(
-        `Posted ${params.type} (${params.direction}) KSh ${params.amountKes} for ${safeMemberName}.`,
+        `${nextStatus.toUpperCase()} digital receipt ${params.receipt.receiptNumber} (Member: ${params.receipt.memberName}, KSh ${params.receipt.amountKes}) — Reason: ${cleanReason}`,
         SCHEMA_LIMITS.AUDIT_SUMMARY_MAX
       ),
       actorUid: params.actor.uid,
@@ -1640,11 +1922,15 @@ export async function postStandaloneTransaction(params: {
       actorRole: params.actor.role,
       createdAt: serverTimestamp(),
     });
-
     await batch.commit();
-    return txRef.id;
+
+    await notifyServerReceiptRevocation({
+      receiptNumber: params.receipt.receiptNumber,
+      status: nextStatus,
+      reason: cleanReason,
+    });
   } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, 'transactions');
+    handleFirestoreError(err, OperationType.UPDATE, `receipts/${params.receipt.id}`);
   }
 }
 
@@ -1664,6 +1950,8 @@ export async function reverseTransaction(params: {
 
   const auditRef = makeAuditRef();
   const today = new Date().toISOString().slice(0, 10);
+  const safeActorName = ensureSafeActorName(params.actor.displayName);
+  const nowIso = new Date().toISOString();
 
   try {
     const batch = writeBatch(db);
@@ -1691,7 +1979,7 @@ export async function reverseTransaction(params: {
         status: 'posted',
         reversalOfId: target.id,
         actorUid: params.actor.uid,
-        actorName: clamp(params.actor.displayName, SCHEMA_LIMITS.DISPLAY_NAME_MAX),
+        actorName: safeActorName,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
@@ -1708,6 +1996,10 @@ export async function reverseTransaction(params: {
     if (params.linkedReceiptId) {
       batch.update(doc(db, 'receipts', params.linkedReceiptId), {
         status: 'voided',
+        revocationReason: clamp(`Payment reversed: ${params.reason}`, 280),
+        revokedByUid: params.actor.uid,
+        revokedByName: safeActorName,
+        revokedAtIso: nowIso,
         updatedAt: serverTimestamp(),
       });
     }
@@ -1717,13 +2009,26 @@ export async function reverseTransaction(params: {
       action: 'LEDGER_TX_REVERSED',
       entityType: 'transaction',
       entityId: params.tx.id,
-      summary: `Reversed ${targets.length} transaction(s) totaling KSh ${totalReversedKes}: ${params.reason}`,
+      summary: clamp(
+        `Reversed ${targets.length} transaction(s) totaling KSh ${totalReversedKes}${
+          params.tx.receiptNumber ? ` (Voided receipt ${params.tx.receiptNumber})` : ''
+        }: ${params.reason}`,
+        SCHEMA_LIMITS.AUDIT_SUMMARY_MAX
+      ),
       actorUid: params.actor.uid,
-      actorName: clamp(params.actor.displayName, SCHEMA_LIMITS.DISPLAY_NAME_MAX),
+      actorName: safeActorName,
       actorRole: params.actor.role,
       createdAt: serverTimestamp(),
     });
     await batch.commit();
+
+    if (params.tx.receiptNumber) {
+      await notifyServerReceiptRevocation({
+        receiptNumber: params.tx.receiptNumber,
+        status: 'voided',
+        reason: params.reason,
+      });
+    }
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, `transactions/${params.tx.id}`);
   }
@@ -2188,8 +2493,22 @@ export async function disburseApprovedLoan(params: {
   const txRef = doc(collection(db, 'transactions'));
   const receiptRef = doc(collection(db, 'receipts'));
   const auditRef = makeAuditRef();
-  const receiptNumber = generateReceiptNumber();
   const disbursedAmount = params.loan.principalKes;
+  const disburseDateStr = clamp(params.disburseDate, SCHEMA_LIMITS.DATE_MAX);
+  const cleanMpesaLockKey = normalizeMpesaRefForLock(params.referenceCode);
+
+  const authReceipt = await resolveAuthoritativeReceiptDetails({
+    transactionId: txRef.id,
+    memberUid: params.loan.memberUid,
+    memberName: params.loan.memberName,
+    category: 'Loan Disbursement',
+    amountKes: disbursedAmount,
+    paymentMethod: 'M-Pesa',
+    mpesaReference: clamp(params.referenceCode, SCHEMA_LIMITS.REF_MAX),
+    receiptDate: disburseDateStr,
+    directory: params.directory,
+  });
+  const receiptNumber = authReceipt.receiptNumber;
 
   try {
     await runTransaction(db, async (tx) => {
@@ -2203,6 +2522,27 @@ export async function disburseApprovedLoan(params: {
         );
       }
 
+      if (cleanMpesaLockKey) {
+        const lockRef = doc(db, 'mpesaReceiptLocks', cleanMpesaLockKey);
+        const lockSnap = await tx.get(lockRef);
+        if (lockSnap.exists()) {
+          const existing = lockSnap.data() as { receiptNumber?: string };
+          throw new Error(
+            `DUPLICATE_MPESA_TRANSACTION: M-Pesa code ${cleanMpesaLockKey} was already assigned to receipt ${
+              existing.receiptNumber || 'EXISTING'
+            }.`
+          );
+        }
+        tx.set(lockRef, {
+          mpesaReference: cleanMpesaLockKey,
+          receiptNumber,
+          memberUid: cur.memberUid,
+          amountKes: cur.principalKes,
+          issuedByUid: params.actor.uid,
+          createdAt: serverTimestamp(),
+        });
+      }
+
       const defaultFirstDue =
         params.nextDueDate ||
         cur.nextDueDate ||
@@ -2212,7 +2552,7 @@ export async function disburseApprovedLoan(params: {
       tx.update(loanRef, {
         status: 'disbursed',
         dueDate: cur.dueDate || defaultFirstDue,
-        disbursedDate: clamp(params.disburseDate, SCHEMA_LIMITS.DATE_MAX),
+        disbursedDate: disburseDateStr,
         disbursedAmountKes: cur.principalKes,
         disbursementRef: clamp(params.referenceCode, SCHEMA_LIMITS.REF_MAX),
         disbursementReceiptNumber: receiptNumber,
@@ -2229,7 +2569,7 @@ export async function disburseApprovedLoan(params: {
       tx.set(txRef, {
         memberUid: cur.memberUid,
         memberName: cur.memberName,
-        transactionDate: clamp(params.disburseDate, SCHEMA_LIMITS.DATE_MAX),
+        transactionDate: disburseDateStr,
         type: 'loan_disbursement',
         direction: 'debit',
         fundCategory: 'loan_receivable',
@@ -2253,15 +2593,21 @@ export async function disburseApprovedLoan(params: {
           transactionId: txRef.id,
           memberUid: cur.memberUid,
           memberName: cur.memberName,
+          memberCode: authReceipt.memberCode,
           category: 'Loan Disbursement',
           amountKes: cur.principalKes,
           growthSplitKes: 0,
           savingsSplitKes: 0,
           storageAccountLabel: clamp(`Payout Ref: ${params.referenceCode}`, 80),
+          paymentMethod: 'M-Pesa',
+          mpesaReference: clamp(params.referenceCode, SCHEMA_LIMITS.REF_MAX),
           manualEntryNotice: 'Official Loan Disbursement Receipt recorded by Treasurer.',
           issuedByUid: params.actor.uid,
           issuedByName: clamp(params.actor.displayName, SCHEMA_LIMITS.DISPLAY_NAME_MAX),
-          receiptDate: clamp(params.disburseDate, SCHEMA_LIMITS.DATE_MAX),
+          receiptDate: disburseDateStr,
+          issuedAtEat: authReceipt.issuedAtEat,
+          signature: authReceipt.signature || '',
+          qrPayload: authReceipt.qrPayload || '',
           status: 'valid' as const,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
@@ -2362,11 +2708,25 @@ export async function recordLoanRepayment(params: {
     );
   }
 
-  const receiptNumber = generateReceiptNumber();
   const repayRef = doc(collection(db, 'repayments'));
   const loanRef = doc(db, 'loans', params.loan.id);
   const receiptRef = doc(collection(db, 'receipts'));
   const auditRef = makeAuditRef();
+  const repayDateStr = clamp(params.repaymentDate, SCHEMA_LIMITS.DATE_MAX);
+  const cleanMpesaLockKey = normalizeMpesaRefForLock(params.referenceCode);
+
+  const authReceipt = await resolveAuthoritativeReceiptDetails({
+    transactionId: repayRef.id,
+    memberUid: params.loan.memberUid,
+    memberName: params.loan.memberName,
+    category: 'Loan Repayment',
+    amountKes: total,
+    paymentMethod: 'M-Pesa',
+    mpesaReference: clamp(params.referenceCode, SCHEMA_LIMITS.REF_MAX),
+    receiptDate: repayDateStr,
+    directory: params.directory,
+  });
+  const receiptNumber = authReceipt.receiptNumber;
 
   const remainingPrincipalAfter = Math.max(
     0,
@@ -2388,6 +2748,27 @@ export async function recordLoanRepayment(params: {
         throw new Error(`Cannot post repayment against loan with status "${cur.status}".`);
       }
 
+      if (cleanMpesaLockKey) {
+        const lockRef = doc(db, 'mpesaReceiptLocks', cleanMpesaLockKey);
+        const lockSnap = await tx.get(lockRef);
+        if (lockSnap.exists()) {
+          const existing = lockSnap.data() as { receiptNumber?: string };
+          throw new Error(
+            `DUPLICATE_MPESA_TRANSACTION: M-Pesa code ${cleanMpesaLockKey} was already assigned to receipt ${
+              existing.receiptNumber || 'EXISTING'
+            }. Duplicate receipt blocked.`
+          );
+        }
+        tx.set(lockRef, {
+          mpesaReference: cleanMpesaLockKey,
+          receiptNumber,
+          memberUid: cur.memberUid,
+          amountKes: total,
+          issuedByUid: params.actor.uid,
+          createdAt: serverTimestamp(),
+        });
+      }
+
       tx.set(repayRef, {
         loanId: params.loan.id!,
         memberUid: cur.memberUid,
@@ -2396,7 +2777,7 @@ export async function recordLoanRepayment(params: {
         principalPortionKes: params.principalPortionKes,
         interestPortionKes: params.interestPortionKes,
         receiptNumber,
-        repaymentDate: clamp(params.repaymentDate, SCHEMA_LIMITS.DATE_MAX),
+        repaymentDate: repayDateStr,
         recordedByUid: params.actor.uid,
         recordedByName: clamp(params.actor.displayName, SCHEMA_LIMITS.DISPLAY_NAME_MAX),
         notes: clamp(params.notes, SCHEMA_LIMITS.NOTE_MAX),
@@ -2408,7 +2789,7 @@ export async function recordLoanRepayment(params: {
         tx.set(pTxRef, {
           memberUid: cur.memberUid,
           memberName: cur.memberName,
-          transactionDate: clamp(params.repaymentDate, SCHEMA_LIMITS.DATE_MAX),
+          transactionDate: repayDateStr,
           type: 'loan_repayment',
           direction: 'credit',
           fundCategory: 'loan_receivable',
@@ -2431,7 +2812,7 @@ export async function recordLoanRepayment(params: {
         tx.set(iTxRef, {
           memberUid: cur.memberUid,
           memberName: cur.memberName,
-          transactionDate: clamp(params.repaymentDate, SCHEMA_LIMITS.DATE_MAX),
+          transactionDate: repayDateStr,
           type: 'loan_interest',
           direction: 'credit',
           fundCategory: 'interest_income',
@@ -2456,15 +2837,21 @@ export async function recordLoanRepayment(params: {
           transactionId: repayRef.id,
           memberUid: cur.memberUid,
           memberName: cur.memberName,
+          memberCode: authReceipt.memberCode,
           category: 'Loan Repayment',
           amountKes: total,
           growthSplitKes: params.interestPortionKes,
           savingsSplitKes: 0,
           storageAccountLabel: 'Internal Group Ledger',
+          paymentMethod: 'M-Pesa',
+          mpesaReference: clamp(params.referenceCode, SCHEMA_LIMITS.REF_MAX),
           manualEntryNotice: 'Manually recorded loan repayment by Treasurer.',
           issuedByUid: params.actor.uid,
           issuedByName: clamp(params.actor.displayName, SCHEMA_LIMITS.DISPLAY_NAME_MAX),
-          receiptDate: clamp(params.repaymentDate, SCHEMA_LIMITS.DATE_MAX),
+          receiptDate: repayDateStr,
+          issuedAtEat: authReceipt.issuedAtEat,
+          signature: authReceipt.signature || '',
+          qrPayload: authReceipt.qrPayload || '',
           status: 'valid' as const,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
@@ -2829,11 +3216,21 @@ export async function executeDualOfficerSavingsRecovery(params: {
 
   const total = Math.round((params.principalPortionKes + params.interestPortionKes) * 100) / 100;
   const today = getTodayNairobiIso();
-  const receiptNumber = generateReceiptNumber();
   const loanRef = doc(db, 'loans', params.loan.id);
   const withdrawTxRef = doc(collection(db, 'transactions'));
   const repayRef = doc(collection(db, 'repayments'));
   const auditRef = makeAuditRef();
+  const authReceipt = await resolveAuthoritativeReceiptDetails({
+    transactionId: repayRef.id,
+    memberUid: params.loan.memberUid,
+    memberName: params.loan.memberName,
+    category: 'Loan Savings Recovery',
+    amountKes: total,
+    paymentMethod: 'Savings Offset',
+    mpesaReference: 'CASH',
+    receiptDate: today,
+  });
+  const receiptNumber = authReceipt.receiptNumber;
 
   try {
     await runTransaction(db, async (tx) => {
@@ -4711,6 +5108,7 @@ export async function verifyAndPostPaymentRequest(params: {
     const receiptNumber = await postContributionWithLedger({
       memberUid: req.memberUid,
       memberName: req.memberName,
+      memberCode: req.memberCode,
       weekDate: payDate,
       totalAmountKes: req.amountKes,
       storageAccountLabel: 'M-Shwari (Temporary Storage)',
@@ -4718,6 +5116,7 @@ export async function verifyAndPostPaymentRequest(params: {
       notes: extraNote || `Verified member payment request ${req.id}`,
       config: params.groupConfig,
       actor: params.actor,
+      directory: params.directory,
     });
     postedEntityType = 'contribution';
     postedEntityId = receiptNumber;
@@ -4761,6 +5160,7 @@ export async function verifyAndPostPaymentRequest(params: {
     const txId = await postStandaloneTransaction({
       memberUid: req.memberUid,
       memberName: req.memberName,
+      memberCode: req.memberCode,
       transactionDate: payDate,
       type: 'penalty_absence',
       direction: 'credit',
@@ -4770,6 +5170,7 @@ export async function verifyAndPostPaymentRequest(params: {
       description: extraNote || `Verified fine/penalty payment (${cleanCode})`,
       issueReceipt: true,
       actor: params.actor,
+      directory: params.directory,
     });
     postedEntityType = 'transaction';
     postedEntityId = txId;
@@ -4784,6 +5185,7 @@ export async function verifyAndPostPaymentRequest(params: {
     const txId = await postStandaloneTransaction({
       memberUid: req.memberUid,
       memberName: req.memberName,
+      memberCode: req.memberCode,
       transactionDate: payDate,
       type: 'adjustment',
       direction: 'credit',
@@ -4793,6 +5195,7 @@ export async function verifyAndPostPaymentRequest(params: {
       description: extraNote || `Verified approved member payment (${cleanCode})`,
       issueReceipt: true,
       actor: params.actor,
+      directory: params.directory,
     });
     postedEntityType = 'transaction';
     postedEntityId = txId;
@@ -5179,6 +5582,7 @@ export async function verifyAndPostTreasurerSubmissionDirect(params: {
       notes: extraNote,
       config: params.groupConfig,
       actor: params.actor,
+      directory: params.directory,
     });
     postedEntityType = 'contribution';
   } else if (params.allocationAccount === 'penalty_late' || params.allocationAccount === 'penalty_absence') {
@@ -5197,6 +5601,7 @@ export async function verifyAndPostTreasurerSubmissionDirect(params: {
           : `Meeting absence penalty payment verified (${cleanCode})`,
       issueReceipt: true,
       actor: params.actor,
+      directory: params.directory,
     });
     postedEntityType = 'transaction';
   } else if (params.allocationAccount === 'loan_repayment') {
@@ -5238,6 +5643,7 @@ export async function verifyAndPostTreasurerSubmissionDirect(params: {
       description: extraNote || `Allocated to Individual Savings (${cleanCode})`,
       issueReceipt: true,
       actor: params.actor,
+      directory: params.directory,
     });
     postedEntityType = 'transaction';
   } else {
@@ -5253,6 +5659,7 @@ export async function verifyAndPostTreasurerSubmissionDirect(params: {
       description: extraNote || `Allocated to Group Growth Fund (${cleanCode})`,
       issueReceipt: true,
       actor: params.actor,
+      directory: params.directory,
     });
     postedEntityType = 'transaction';
   }
@@ -6166,7 +6573,7 @@ export async function seedApproved2027FortnightlyMeetings(params: {
  * 4) Automatically queues Allies Dispatch SMS to all approved members cleanly without duplicating already-logged keys.
  */
 export async function ensureAndBroadcastFortnightlyMeetingNotice(params: {
-  wave: '08:10_EAT' | '21:00_EAT';
+  wave: '08:10_EAT' | '20:30_EAT' | '21:00_EAT';
   mondayIso: string;
   approvedMembers: DirectoryMember[];
   meetings: MeetingRecord[];
@@ -6219,7 +6626,7 @@ export async function ensureAndBroadcastFortnightlyMeetingNotice(params: {
     SCHEMA_LIMITS.AGENDA_MAX
   );
 
-  // Resolve or auto-generate unique live Connect meeting link
+  // Resolve or auto-generate unique live Connect meeting link (reused identically across 8:10 AM, 8:30 PM & 9:00 PM EAT)
   let connectMeeting = (params.connectMeetings || []).find(
     (cm) =>
       cm.scheduledDate === params.mondayIso &&
@@ -6236,7 +6643,7 @@ export async function ensureAndBroadcastFortnightlyMeetingNotice(params: {
     try {
       const created = await params.ensureConnectMeeting({
         title: meetingTitle,
-        description: `Automated ${params.wave.replace('_', ' ')} fortnightly schedule (${params.mondayIso} at 9:10 PM EAT).`,
+        description: `[AUTO_SCHEDULED_MONDAY] Automated ${params.wave.replace('_', ' ')} fortnightly schedule (${params.mondayIso}; link activates at 9:00 PM EAT for 9:10 PM EAT start).`,
         agenda: resolvedAgenda,
         scheduledDate: params.mondayIso,
         startTime: '21:10',
@@ -6259,7 +6666,8 @@ export async function ensureAndBroadcastFortnightlyMeetingNotice(params: {
   );
 
   const targets = params.approvedMembers.filter((m) => m.status === 'approved' && m.uid);
-  const waveSlug = params.wave === '08:10_EAT' ? '0810' : '2100';
+  const waveSlug =
+    params.wave === '08:10_EAT' ? '0810' : params.wave === '20:30_EAT' ? '2030' : '2100';
   const dateSlug = params.mondayIso.replace(/[^a-zA-Z0-9_-]/g, '_');
   const isOfficerActor = [
     'chairperson',
@@ -6272,7 +6680,14 @@ export async function ensureAndBroadcastFortnightlyMeetingNotice(params: {
   const waveHeader =
     params.wave === '08:10_EAT'
       ? `8:10 AM EAT Meeting Notice, Agenda & Link — Tonight 9:10 PM EAT (${params.mondayIso})`
-      : `9:00 PM EAT Final Agenda & Link Drop — Meeting Starts 9:10 PM EAT (${params.mondayIso})`;
+      : params.wave === '20:30_EAT'
+        ? `8:30 PM EAT Agenda & Link Reminder — Link Activates 9:00 PM EAT (${params.mondayIso})`
+        : `9:00 PM EAT Final Agenda & Active Link — Meeting Starts 9:10 PM EAT (${params.mondayIso})`;
+
+  const activationLine =
+    params.wave === '21:00_EAT'
+      ? 'Meeting Link Status: ACTIVE NOW (early entry open; official start 9:10 PM EAT)'
+      : 'Meeting Link Status: Locked until 9:00 PM EAT (early entry from 9:00 PM EAT; official start 9:10 PM EAT)';
 
   let noticePublished = false;
   if (isOfficerActor) {
@@ -6296,11 +6711,12 @@ export async function ensureAndBroadcastFortnightlyMeetingNotice(params: {
         const noticeBody = clamp(
           `Official Success Allies Fortnightly Meeting Notice (${params.mondayIso}).\n` +
             `Meeting Start Time: 9:10 PM EAT\n` +
+            `${activationLine}\n` +
             `Topic: ${meetingTitle}\n` +
             `Unique Meeting Link: ${primaryLink}${fallbackLine}\n\n` +
             `Scheduled Agenda (Prepare Ahead):\n${resolvedAgenda}\n\n` +
             `Note: Weekly KSh 200 contributions remain weekly every Monday.\n` +
-            `[ALLYMEMBER_MEETING_NOTICE | WAVE=${params.wave} | START=21:10_EAT | LINK=${primaryLink} | CADENCE=FORTNIGHTLY_14D]`,
+            `[ALLYMEMBER_MEETING_NOTICE | WAVE=${params.wave} | OPENS=21:00_EAT | START=21:10_EAT | LINK=${primaryLink} | CADENCE=FORTNIGHTLY_14D]`,
           SCHEMA_LIMITS.BODY_MAX
         );
         const batch = writeBatch(db);
@@ -6346,7 +6762,7 @@ export async function ensureAndBroadcastFortnightlyMeetingNotice(params: {
   // 2. Per-member AllyMember notification dispatch
   const agendaCompact = resolvedAgenda.replace(/\s+/g, ' ').slice(0, 220);
   const notifMessage = clamp(
-    `${meetingTitle} (${params.mondayIso}) starts at 9:10 PM EAT. Link: ${primaryLink} · Agenda: ${agendaCompact} [ALLYMEMBER_MEETING_NOTICE | WAVE=${params.wave} | START=21:10_EAT | SOUND_ALERT=21:10_EAT | LINK=${primaryLink} | CADENCE=FORTNIGHTLY_14D]`,
+    `${meetingTitle} (${params.mondayIso}) starts at 9:10 PM EAT (${params.wave === '21:00_EAT' ? 'link active now' : 'link activates 9:00 PM EAT'}). Link: ${primaryLink} · Agenda: ${agendaCompact} [ALLYMEMBER_MEETING_NOTICE | WAVE=${params.wave} | OPENS=21:00_EAT | START=21:10_EAT | SOUND_ALERT=21:10_EAT | LINK=${primaryLink} | CADENCE=FORTNIGHTLY_14D]`,
     600
   );
 
@@ -6389,8 +6805,10 @@ export async function ensureAndBroadcastFortnightlyMeetingNotice(params: {
           .slice(0, 128);
         const smsText =
           params.wave === '08:10_EAT'
-            ? `Success Allies (${params.mondayIso}): Hi ${firstName}, our fortnightly meeting holds tonight at 9:10 PM EAT. Topic: ${shortAgendaTopic}. View agenda & join link on AllyMember or ${primaryLink}`
-            : `Success Allies 9:00 PM EAT Alert: Hi ${firstName}, meeting "${shortAgendaTopic}" starts in 10 mins (9:10 PM EAT). Join now: ${primaryLink}`;
+            ? `Success Allies (${params.mondayIso}): Hi ${firstName}, our fortnightly meeting holds tonight at 9:10 PM EAT (link activates 9:00 PM EAT). Topic: ${shortAgendaTopic}. Agenda & link: ${primaryLink}`
+            : params.wave === '20:30_EAT'
+              ? `Success Allies 8:30 PM Reminder: Hi ${firstName}, tonight's meeting "${shortAgendaTopic}" starts at 9:10 PM EAT. Link activates at 9:00 PM EAT: ${primaryLink}`
+              : `Success Allies 9:00 PM EAT Alert: Hi ${firstName}, meeting link is now ACTIVE for "${shortAgendaTopic}" (starts 9:10 PM EAT). Join now: ${primaryLink}`;
         return {
           eventKey,
           memberUid: m.uid,

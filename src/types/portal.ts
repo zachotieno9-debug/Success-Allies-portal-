@@ -225,11 +225,16 @@ export interface DigitalReceipt {
   issuedByUid: string;
   issuedByName: string;
   receiptDate: string;
-  status: 'valid' | 'voided';
+  issuedAtEat?: string;
+  status: 'valid' | 'voided' | 'revoked';
   securityVersion?: string;
   verificationHash?: string;
   signature?: string;
   qrPayload?: string;
+  revocationReason?: string;
+  revokedByUid?: string;
+  revokedByName?: string;
+  revokedAtIso?: string;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
 }
@@ -1136,5 +1141,9 @@ export interface ConnectSavaMinutesDraft {
   resolvedAgenda?: string;
   absentWithApologyCount?: number;
   absentWithoutApologyCount?: number;
+  openingPrayerBy?: string;
+  closingPrayerBy?: string;
+  memberActivities?: string[];
+  meetingCode?: string;
 }
 

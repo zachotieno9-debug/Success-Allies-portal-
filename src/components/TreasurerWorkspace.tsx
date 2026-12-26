@@ -3,13 +3,16 @@ import {
   AlertTriangle,
   Award,
   BadgeCheck,
+  Ban,
   Bell,
+  Camera,
   CheckCircle2,
   Clock,
   Copy,
   Download,
   FileCheck2,
   FileSpreadsheet,
+  FileText,
   Landmark,
   QrCode,
   RotateCcw,
@@ -18,7 +21,9 @@ import {
   ShieldAlert,
   ShieldCheck,
   Smartphone,
+  Upload,
   Users,
+  WifiOff,
   X,
   XCircle,
   Zap,
@@ -70,6 +75,7 @@ import {
   executeDualOfficerSavingsRecovery,
   generateLoanClearanceCertificate,
   initiateSavingsRecovery,
+  markExternalAppLaunchWindow,
   markPaymentRequestUnderReview,
   pairTreasurerSubmissionToRequest,
   recordOverdueFollowUp,
@@ -77,7 +83,9 @@ import {
   rejectTreasurerSubmission,
   resolveFraudAlert,
   reverseTransaction,
+  revokeDigitalReceipt,
   sendComplianceAlertNotification,
+  shortenExternalAppLaunchGrace,
   submitTreasurerLoanReview,
   submitTreasurerSubmission,
   updateDirectoryMpesaAliases,
@@ -91,7 +99,16 @@ import {
 } from '../lib/integrationMatching';
 import { OFFICIAL_WHATSAPP_GROUP_URL, resolveOfficialTreasurerPhone } from '../lib/savaDirectory';
 import { scanLivePortfolioAnomalies } from '../lib/fraudMonitor';
-import { verifyDigitalReceiptAuthenticity } from '../lib/receiptSecurity';
+import {
+  extractReceiptPayloadFromFile,
+  type ExtractedReceiptFileData,
+} from '../lib/receiptFileParser';
+import {
+  parseReceiptVerificationInput,
+  verifyDigitalReceiptAuthenticity,
+  type ParsedReceiptVerificationQuery,
+  type ReceiptVerificationResult,
+} from '../lib/receiptSecurity';
 import {
   exportContributionStandingsPdf,
   exportLoanClearanceCertificatePdf,
@@ -101,7 +118,9 @@ import {
 } from '../lib/pdfExport';
 import { LedgerTrendsChart } from './LedgerTrendsChart';
 import { MoneyFlowCommandCenter } from './MoneyFlowCommandCenter';
+import { QrCodeScannerModal } from './QrCodeScannerModal';
 import { ReceiptPreviewCard } from './ReceiptPreviewCard';
+import { MemberAvatar } from './MemberAvatar';
 
 interface TreasurerWorkspaceProps {
   currentUser: UserAccount;
@@ -302,22 +321,115 @@ export function TreasurerWorkspace({
   );
   const [shareCopyConfirm, setShareCopyConfirm] = useState('');
 
-  // Receipt Fraud Verifier & QR Preview Modal
+  // Receipt Fraud Verifier, File Upload, QR Scanner, Revocation & Preview Modal
   const [receiptVerifyInput, setReceiptVerifyInput] = useState<string>(
     initialVerifyReceiptQuery || ''
   );
   const [activeVerifiedInput, setActiveVerifiedInput] = useState<string>(
     initialVerifyReceiptQuery || ''
   );
+  const [uploadedReceiptFile, setUploadedReceiptFile] =
+    useState<ExtractedReceiptFileData | null>(null);
+  const [uploadParseBusy, setUploadParseBusy] = useState<boolean>(false);
+  const [activeClaimedOverrides, setActiveClaimedOverrides] = useState<
+    Partial<ParsedReceiptVerificationQuery> | undefined
+  >(undefined);
+  const [activeUploadInvalidMessage, setActiveUploadInvalidMessage] = useState<string>('');
+  const [receiptScannerOpen, setReceiptScannerOpen] = useState<boolean>(false);
+  const [serverVerifyStatus, setServerVerifyStatus] = useState<{
+    checked: boolean;
+    verdict?: ReceiptVerificationResult['verdict'];
+    seal?: string;
+    detail?: string;
+  }>({ checked: false });
+  const [revokeReason, setRevokeReason] = useState<string>('');
+  const [revokeBusy, setRevokeBusy] = useState<boolean>(false);
+  const [revokeFeedback, setRevokeFeedback] = useState<{ ok?: string; err?: string }>({});
   const [previewReceiptModal, setPreviewReceiptModal] = useState<DigitalReceipt | null>(null);
 
   useEffect(() => {
     if (initialVerifyReceiptQuery) {
       setReceiptVerifyInput(initialVerifyReceiptQuery);
       setActiveVerifiedInput(initialVerifyReceiptQuery);
+      setActiveClaimedOverrides(undefined);
+      setActiveUploadInvalidMessage('');
       setSubTab('contribute');
     }
   }, [initialVerifyReceiptQuery]);
+
+  useEffect(() => {
+    const raw = activeVerifiedInput.trim();
+    if (!raw || !isOnline) {
+      setServerVerifyStatus({ checked: false });
+      return;
+    }
+
+    let cancelled = false;
+    const runBackendCheck = async () => {
+      try {
+        const parsed = parseReceiptVerificationInput(raw);
+        const receiptNo = (
+          parsed.receiptNumber ||
+          activeClaimedOverrides?.receiptNumber ||
+          ''
+        )
+          .trim()
+          .toUpperCase();
+        if (!receiptNo) return;
+        const search = new URLSearchParams({ receipt: receiptNo });
+        if (parsed.claimedSeal) search.set('seal', parsed.claimedSeal);
+        const amt = activeClaimedOverrides?.claimedAmountKes ?? parsed.claimedAmountKes;
+        const tx = activeClaimedOverrides?.claimedTxId ?? parsed.claimedTxId;
+        const member = activeClaimedOverrides?.claimedMemberName ?? parsed.claimedMemberName;
+        const mid = activeClaimedOverrides?.claimedMemberCode ?? parsed.claimedMemberCode;
+        const cat = activeClaimedOverrides?.claimedCategory ?? parsed.claimedCategory;
+        if (amt !== undefined) search.set('amt', String(amt));
+        if (tx) search.set('tx', tx);
+        if (member) search.set('member', member);
+        if (mid) search.set('mid', mid);
+        if (cat) search.set('cat', cat);
+
+        const headers: Record<string, string> = {};
+        try {
+          const { auth } = await import('../lib/firebaseAuth');
+          const tok = await auth.currentUser?.getIdToken();
+          if (tok) headers.Authorization = `Bearer ${tok}`;
+        } catch {
+          // Safe fallback
+        }
+
+        const resp = await fetch(`/api/receipts/verify?${search.toString()}`, {
+          headers,
+          signal: AbortSignal.timeout(4500),
+        });
+        if (cancelled) return;
+        const data = await resp.json().catch(() => null);
+        if (resp.ok && data?.verdict) {
+          setServerVerifyStatus({
+            checked: true,
+            verdict: data.verdict,
+            seal: data.expectedSeal,
+            detail: data.summary,
+          });
+        } else if (resp.status === 404) {
+          setServerVerifyStatus({
+            checked: true,
+            verdict: 'not_found',
+            detail: data?.summary || 'Not present in backend server registry.',
+          });
+        } else {
+          setServerVerifyStatus({ checked: false });
+        }
+      } catch {
+        if (!cancelled) setServerVerifyStatus({ checked: false });
+      }
+    };
+    void runBackendCheck();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeVerifiedInput, activeClaimedOverrides, isOnline]);
 
   // Member M-Pesa Names & Aliases Manager State
   const [aliasSearchQuery, setAliasSearchQuery] = useState('');
@@ -660,8 +772,10 @@ export function TreasurerWorkspace({
       receipts,
       transactions,
       contributions,
+      claimedOverrides: activeClaimedOverrides,
+      isOnline,
     });
-  }, [activeVerifiedInput, contributions, receipts, transactions]);
+  }, [activeVerifiedInput, activeClaimedOverrides, contributions, isOnline, receipts, transactions]);
 
   const handleSaveMemberAliases = async (member: DirectoryMember) => {
     setAliasMsg('');
@@ -3170,15 +3284,93 @@ export function TreasurerWorkspace({
                   Digital Receipt Fraud Verification Desk
                 </h2>
                 <p className="text-xs text-[#4B5E52] dark:text-[#9DB0A2] mt-0.5">
-                  Verify any receipt number (e.g. RCP-20270104-1234) or paste a scanned QR verification URL to detect altered amounts, voided receipts, or AI-forged documents.
+                  Upload a member&apos;s receipt (PDF, photo, or screenshot), scan its QR code, or enter a receipt number (e.g. SA-2026-000185), then tap <strong>Verify</strong> to check against your official dashboard ledger.
                 </p>
               </div>
+              <button
+                type="button"
+                onClick={() => setReceiptScannerOpen(true)}
+                className="px-3.5 py-2 min-h-[40px] rounded-lg border border-[#0E6B38] bg-[#F4F9F5] dark:bg-[#0E2819] text-xs font-bold text-[#0E6B38] dark:text-[#6EE7A0] hover:bg-[#E7F4EC] inline-flex items-center gap-1.5 cursor-pointer shrink-0"
+              >
+                <Camera className="w-4 h-4" />
+                Scan QR Camera
+              </button>
+            </div>
+
+            {/* Tap-to-Upload Receipt Dropzone / Button (Supports Photo, Screenshot, or Receipt PDF) */}
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
+              <label
+                data-allow-background-picker="true"
+                onPointerDown={() => markExternalAppLaunchWindow(300_000)}
+                onClick={() => markExternalAppLaunchWindow(300_000)}
+                className="flex-1 px-4 py-3 rounded-xl border-2 border-dashed border-[#0E6B38]/45 dark:border-[#6EE7A0]/40 bg-[#F4F9F5] dark:bg-[#0F2417] hover:bg-[#EAF5EE] dark:hover:bg-[#132E1E] transition-colors flex items-center gap-3 cursor-pointer"
+              >
+                <div className="w-9 h-9 rounded-lg bg-[#0E6B38] text-white flex items-center justify-center shrink-0">
+                  <Upload className="w-4 h-4" />
+                </div>
+                <div className="min-w-0 flex-1">
+                  <div className="text-xs font-bold text-[#0E6B38] dark:text-[#6EE7A0]">
+                    {uploadParseBusy
+                      ? 'Reading uploaded receipt...'
+                      : 'Tap here to Upload Receipt (Screenshot, Photo, or PDF)'}
+                  </div>
+                  <div className="text-[11px] text-[#4B5E52] dark:text-[#9DB0A2] truncate">
+                    {uploadedReceiptFile
+                      ? `${uploadedReceiptFile.fileName} — ${uploadedReceiptFile.detectedSummary}`
+                      : 'Select any claimed receipt file from your phone or computer, then tap Verify.'}
+                  </div>
+                </div>
+                {uploadedReceiptFile && (
+                  <span className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-white dark:bg-[#18271D] border border-[#DCE5DC] dark:border-[#2A3D30] text-[10px] font-bold text-[#14231B] dark:text-[#EAF2EC] shrink-0">
+                    <FileText className="w-3 h-3 text-[#0E6B38] dark:text-[#6EE7A0]" />
+                    Ready
+                  </span>
+                )}
+                <input
+                  type="file"
+                  accept="image/*,application/pdf,.pdf"
+                  data-allow-background-picker="true"
+                  className="hidden"
+                  onChange={async (e) => {
+                    shortenExternalAppLaunchGrace(2_000);
+                    const file = e.target.files?.[0];
+                    e.target.value = '';
+                    if (!file) return;
+                    setUploadParseBusy(true);
+                    setRevokeFeedback({});
+                    setActiveVerifiedInput('');
+                    setActiveUploadInvalidMessage('');
+                    setActiveClaimedOverrides(undefined);
+                    try {
+                      const extracted = await extractReceiptPayloadFromFile(file);
+                      setUploadedReceiptFile(extracted);
+                      if (extracted.queryInput) {
+                        setReceiptVerifyInput(extracted.queryInput);
+                      } else {
+                        setReceiptVerifyInput('');
+                      }
+                    } finally {
+                      setUploadParseBusy(false);
+                    }
+                  }}
+                />
+              </label>
             </div>
 
             <form
               onSubmit={(e) => {
                 e.preventDefault();
-                setActiveVerifiedInput(receiptVerifyInput);
+                setRevokeFeedback({});
+                const trimmed = receiptVerifyInput.trim();
+                if (!trimmed && uploadedReceiptFile?.parseFailure) {
+                  setActiveVerifiedInput('');
+                  setActiveClaimedOverrides(undefined);
+                  setActiveUploadInvalidMessage(uploadedReceiptFile.parseFailure);
+                  return;
+                }
+                setActiveUploadInvalidMessage('');
+                setActiveClaimedOverrides(uploadedReceiptFile?.claimedOverrides);
+                setActiveVerifiedInput(trimmed);
               }}
               className="flex flex-col sm:flex-row gap-2.5"
             >
@@ -3187,24 +3379,32 @@ export function TreasurerWorkspace({
                 <input
                   type="text"
                   value={receiptVerifyInput}
-                  onChange={(e) => setReceiptVerifyInput(e.target.value)}
-                  placeholder="Enter Receipt Number (RCP-...) or paste scanned QR link..."
+                  onChange={(e) => {
+                    setReceiptVerifyInput(e.target.value);
+                    setActiveUploadInvalidMessage('');
+                  }}
+                  placeholder="Enter Receipt Number (SA-2026-...) or upload/scan a receipt..."
                   className="w-full pl-9 pr-3 py-2.5 min-h-[42px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-[#FAFAF8] dark:bg-[#132018] text-xs font-mono-num text-[#14231B] dark:text-[#EAF2EC]"
                 />
               </div>
               <button
                 type="submit"
-                className="px-4 py-2.5 min-h-[42px] rounded-lg bg-[#0E6B38] hover:bg-[#0B572D] text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer shrink-0"
+                disabled={uploadParseBusy}
+                className="px-5 py-2.5 min-h-[42px] rounded-lg bg-[#0E6B38] hover:bg-[#0B572D] disabled:opacity-50 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer shrink-0 shadow-xs"
               >
                 <ShieldCheck className="w-4 h-4" />
-                Verify Receipt Authenticity
+                Verify
               </button>
-              {activeVerifiedInput && (
+              {(activeVerifiedInput || uploadedReceiptFile || activeUploadInvalidMessage || receiptVerifyInput) && (
                 <button
                   type="button"
                   onClick={() => {
                     setReceiptVerifyInput('');
                     setActiveVerifiedInput('');
+                    setUploadedReceiptFile(null);
+                    setActiveClaimedOverrides(undefined);
+                    setActiveUploadInvalidMessage('');
+                    setRevokeFeedback({});
                   }}
                   className="px-3.5 py-2.5 min-h-[42px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] text-xs font-semibold text-[#4B5E52] dark:text-[#9DB0A2] cursor-pointer"
                 >
@@ -3213,12 +3413,25 @@ export function TreasurerWorkspace({
               )}
             </form>
 
+            {activeUploadInvalidMessage && (
+              <div className="rounded-xl border border-red-400 dark:border-red-700 bg-red-50 dark:bg-red-950/30 p-4 space-y-1.5">
+                <div className="text-sm font-bold text-red-700 dark:text-red-400 flex items-center gap-1.5">
+                  <XCircle className="w-4 h-4 shrink-0" />
+                  INVALID RECEIPT — RECEIPT IS NOT VALID
+                </div>
+                <p className="text-xs text-[#14231B] dark:text-[#EAF2EC]">
+                  {activeUploadInvalidMessage}
+                </p>
+              </div>
+            )}
+
             {receiptVerificationResult && (
               <div
                 className={`rounded-xl border p-4 space-y-3 ${
                   receiptVerificationResult.verdict === 'authentic'
                     ? 'bg-emerald-50/70 dark:bg-emerald-950/30 border-[#0E6B38]/50 dark:border-emerald-700'
-                    : receiptVerificationResult.verdict === 'voided'
+                    : receiptVerificationResult.verdict === 'voided' ||
+                        receiptVerificationResult.verdict === 'offline_unverified'
                       ? 'bg-amber-50 dark:bg-amber-950/30 border-amber-400 dark:border-amber-700'
                       : 'bg-red-50 dark:bg-red-950/30 border-red-400 dark:border-red-700'
                 }`}
@@ -3229,13 +3442,16 @@ export function TreasurerWorkspace({
                       className={`text-sm font-bold flex items-center gap-1.5 ${
                         receiptVerificationResult.verdict === 'authentic'
                           ? 'text-[#0E6B38] dark:text-[#6EE7A0]'
-                          : receiptVerificationResult.verdict === 'voided'
+                          : receiptVerificationResult.verdict === 'voided' ||
+                              receiptVerificationResult.verdict === 'offline_unverified'
                             ? 'text-[#A56D0A] dark:text-[#FBBF24]'
                             : 'text-red-700 dark:text-red-400'
                       }`}
                     >
                       {receiptVerificationResult.verdict === 'authentic' ? (
                         <CheckCircle2 className="w-4 h-4" />
+                      ) : receiptVerificationResult.verdict === 'offline_unverified' ? (
+                        <WifiOff className="w-4 h-4" />
                       ) : receiptVerificationResult.verdict === 'voided' ? (
                         <AlertTriangle className="w-4 h-4" />
                       ) : (
@@ -3247,12 +3463,58 @@ export function TreasurerWorkspace({
                       {receiptVerificationResult.summary}
                     </p>
                   </div>
-                  {receiptVerificationResult.expectedShortSeal && (
-                    <span className="px-2.5 py-1 rounded bg-white dark:bg-[#18271D] border border-[#DCE5DC] dark:border-[#2A3D30] font-mono-num text-[11px] font-bold text-[#14231B] dark:text-[#EAF2EC]">
-                      Official Seal: {receiptVerificationResult.expectedShortSeal}
-                    </span>
-                  )}
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {receiptVerificationResult.expectedShortSeal && (
+                      <span className="px-2.5 py-1 rounded bg-white dark:bg-[#18271D] border border-[#DCE5DC] dark:border-[#2A3D30] font-mono-num text-[11px] font-bold text-[#14231B] dark:text-[#EAF2EC]">
+                        Official Seal: {receiptVerificationResult.expectedShortSeal}
+                      </span>
+                    )}
+                    {serverVerifyStatus.checked && serverVerifyStatus.verdict && (
+                      <span
+                        className={`px-2.5 py-1 rounded border font-mono-num text-[11px] font-bold ${
+                          serverVerifyStatus.verdict === 'authentic'
+                            ? 'bg-emerald-100/80 dark:bg-emerald-950/60 border-[#0E6B38] text-[#0E6B38] dark:text-[#6EE7A0]'
+                            : 'bg-red-100 dark:bg-red-950/60 border-red-400 text-red-700 dark:text-red-300'
+                        }`}
+                      >
+                        Server HMAC: {serverVerifyStatus.verdict.toUpperCase()}
+                      </span>
+                    )}
+                  </div>
                 </div>
+
+                {receiptVerificationResult.fieldMismatches &&
+                  receiptVerificationResult.fieldMismatches.length > 0 && (
+                    <div className="p-3 rounded-lg bg-white dark:bg-[#142018] border border-red-300 dark:border-red-800 space-y-1.5">
+                      <div className="text-xs font-bold text-red-700 dark:text-red-400">
+                        Field Mismatch Alert (Presented QR vs Official Database Record):
+                      </div>
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-left border-collapse text-[11px]">
+                          <thead>
+                            <tr className="border-b border-red-200 dark:border-red-900 text-[#4B5E52] dark:text-[#9DB0A2]">
+                              <th className="py-1 pr-3">Field</th>
+                              <th className="py-1 pr-3">Presented / Scanned</th>
+                              <th className="py-1">Official Database Value</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-red-100 dark:divide-red-950">
+                            {receiptVerificationResult.fieldMismatches.map((m) => (
+                              <tr key={m.field}>
+                                <td className="py-1.5 pr-3 font-semibold">{m.field}</td>
+                                <td className="py-1.5 pr-3 text-red-700 dark:text-red-400 font-mono-num">
+                                  {m.presented || '—'}
+                                </td>
+                                <td className="py-1.5 text-[#0E6B38] dark:text-[#6EE7A0] font-mono-num font-bold">
+                                  {m.official}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )}
 
                 {receiptVerificationResult.checks.length > 0 && (
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
@@ -3280,16 +3542,128 @@ export function TreasurerWorkspace({
                 )}
 
                 {receiptVerificationResult.matchedReceipt && (
-                  <div className="max-w-lg pt-1">
-                    <ReceiptPreviewCard
-                      receipt={receiptVerificationResult.matchedReceipt}
-                      groupConfig={groupConfig}
-                      compact={true}
-                    />
+                  <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 pt-1 items-start">
+                    <div className="lg:col-span-7">
+                      <ReceiptPreviewCard
+                        receipt={receiptVerificationResult.matchedReceipt}
+                        groupConfig={groupConfig}
+                        compact={true}
+                      />
+                    </div>
+                    <div className="lg:col-span-5 bg-white dark:bg-[#18271D] border border-[#DCE5DC] dark:border-[#2A3D30] rounded-xl p-4 space-y-3 text-xs">
+                      <div className="font-bold text-[#14231B] dark:text-[#EAF2EC] uppercase tracking-wider text-[11px]">
+                        Authoritative Database Snapshot
+                      </div>
+                      <dl className="space-y-1.5 text-[11px]">
+                        <div className="flex justify-between gap-2">
+                          <dt className="text-[#5C7265]">Receipt No:</dt>
+                          <dd className="font-mono-num font-bold">{receiptVerificationResult.matchedReceipt.receiptNumber}</dd>
+                        </div>
+                        <div className="flex justify-between gap-2">
+                          <dt className="text-[#5C7265]">Member:</dt>
+                          <dd className="font-semibold text-right">{receiptVerificationResult.matchedReceipt.memberName}</dd>
+                        </div>
+                        <div className="flex justify-between gap-2">
+                          <dt className="text-[#5C7265]">Member ID:</dt>
+                          <dd className="font-mono-num">{receiptVerificationResult.matchedReceipt.memberCode || 'SA-MEM-001'}</dd>
+                        </div>
+                        <div className="flex justify-between gap-2">
+                          <dt className="text-[#5C7265]">Category:</dt>
+                          <dd className="font-semibold">{receiptVerificationResult.matchedReceipt.category}</dd>
+                        </div>
+                        <div className="flex justify-between gap-2">
+                          <dt className="text-[#5C7265]">Official Amount:</dt>
+                          <dd className="font-mono-num font-bold text-[#0E6B38] dark:text-[#6EE7A0]">
+                            {formatKes(receiptVerificationResult.matchedReceipt.amountKes)}
+                          </dd>
+                        </div>
+                        <div className="flex justify-between gap-2">
+                          <dt className="text-[#5C7265]">M-Pesa Ref:</dt>
+                          <dd className="font-mono-num font-bold">
+                            {receiptVerificationResult.matchedReceipt.mpesaReference ||
+                              receiptVerificationResult.matchedReceipt.transactionId}
+                          </dd>
+                        </div>
+                        <div className="flex justify-between gap-2">
+                          <dt className="text-[#5C7265]">Status:</dt>
+                          <dd className="font-bold uppercase">{receiptVerificationResult.matchedReceipt.status}</dd>
+                        </div>
+                      </dl>
+
+                      {receiptVerificationResult.matchedReceipt.status === 'valid' &&
+                        receiptVerificationResult.matchedReceipt.id && (
+                          <div className="pt-2 border-t border-[#DCE5DC] dark:border-[#2A3D30] space-y-2">
+                            <div className="text-[11px] font-bold text-red-700 dark:text-red-400 flex items-center gap-1">
+                              <Ban className="w-3.5 h-3.5" />
+                              Audit-Logged Receipt Revocation
+                            </div>
+                            <input
+                              type="text"
+                              value={revokeReason}
+                              onChange={(e) => setRevokeReason(e.target.value)}
+                              placeholder="Mandatory reason to revoke (preserves immutable record)..."
+                              className="w-full px-2.5 py-2 rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-[#FAFAF8] dark:bg-[#132018] text-[11px]"
+                            />
+                            <button
+                              type="button"
+                              disabled={revokeBusy || revokeReason.trim().length < 3 || !isOnline}
+                              onClick={async () => {
+                                if (!receiptVerificationResult.matchedReceipt) return;
+                                setRevokeBusy(true);
+                                setRevokeFeedback({});
+                                try {
+                                  await revokeDigitalReceipt({
+                                    receipt: receiptVerificationResult.matchedReceipt,
+                                    reason: revokeReason.trim(),
+                                    actor: currentUser,
+                                    status: 'revoked',
+                                  });
+                                  setRevokeReason('');
+                                  setRevokeFeedback({
+                                    ok: `Receipt ${receiptVerificationResult.matchedReceipt.receiptNumber} marked REVOKED with audit log preserved.`,
+                                  });
+                                } catch (err) {
+                                  setRevokeFeedback({
+                                    err: err instanceof Error ? err.message : 'Unable to revoke receipt.',
+                                  });
+                                } finally {
+                                  setRevokeBusy(false);
+                                }
+                              }}
+                              className="w-full min-h-[36px] px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white text-[11px] font-bold cursor-pointer"
+                            >
+                              {revokeBusy ? 'Revoking...' : 'Revoke Receipt (Audit-Logged)'}
+                            </button>
+                            {revokeFeedback.ok && (
+                              <p className="text-[11px] text-[#0E6B38] dark:text-[#6EE7A0] font-semibold">
+                                {revokeFeedback.ok}
+                              </p>
+                            )}
+                            {revokeFeedback.err && (
+                              <p className="text-[11px] text-red-700 dark:text-red-400 font-semibold">
+                                {revokeFeedback.err}
+                              </p>
+                            )}
+                          </div>
+                        )}
+                    </div>
                   </div>
                 )}
               </div>
             )}
+
+            <QrCodeScannerModal
+              open={receiptScannerOpen}
+              onClose={() => setReceiptScannerOpen(false)}
+              onDetected={(payload, overrides) => {
+                setUploadedReceiptFile(null);
+                setActiveUploadInvalidMessage('');
+                setActiveClaimedOverrides(overrides);
+                setReceiptVerifyInput(payload);
+                setActiveVerifiedInput(payload);
+                setRevokeFeedback({});
+              }}
+            />
           </div>
 
           {/* Multi-SMS M-Pesa Screening & Queueing Table */}
@@ -4471,24 +4845,34 @@ export function TreasurerWorkspace({
                   return (
                     <div key={id} className="py-4 space-y-3 text-xs">
                       <div className="flex flex-wrap items-start justify-between gap-2">
-                        <div>
-                          <div className="font-semibold text-sm text-[#14231B] dark:text-[#EAF2EC]">
-                            {l.memberName}{' '}
-                            <span className="font-mono-num text-xs text-[#4B5E52] dark:text-[#9DB0A2]">
-                              ({applicant?.memberCode || 'Member'})
-                            </span>
-                          </div>
-                          <div className="text-[#4B5E52] dark:text-[#9DB0A2] mt-0.5">
-                            Requested:{' '}
-                            <strong className="font-mono-num text-[#0E6B38] dark:text-[#6EE7A0]">
-                              {formatKes(l.principalKes)}
-                            </strong>{' '}
-                            · Income source: {l.repaymentSourceCategory || 'Declared plan'} ·
-                            Capacity: {formatKes(l.declaredMonthlyCapacityKes || 0)}/mo · Frequency:{' '}
-                            {l.repaymentFrequency || 'monthly'}
-                          </div>
-                          <div className="text-[#4B5E52] dark:text-[#9DB0A2] mt-0.5">
-                            Purpose: {l.purpose}
+                        <div className="flex items-center gap-3 min-w-0">
+                          <MemberAvatar
+                            src={
+                              applicant?.profilePictureUrl ||
+                              allUsers.find((u) => u.uid === l.memberUid)?.profilePictureUrl
+                            }
+                            name={l.memberName}
+                            size="sm"
+                          />
+                          <div>
+                            <div className="font-semibold text-sm text-[#14231B] dark:text-[#EAF2EC]">
+                              {l.memberName}{' '}
+                              <span className="font-mono-num text-xs text-[#4B5E52] dark:text-[#9DB0A2]">
+                                ({applicant?.memberCode || 'Member'})
+                              </span>
+                            </div>
+                            <div className="text-[#4B5E52] dark:text-[#9DB0A2] mt-0.5">
+                              Requested:{' '}
+                              <strong className="font-mono-num text-[#0E6B38] dark:text-[#6EE7A0]">
+                                {formatKes(l.principalKes)}
+                              </strong>{' '}
+                              · Income source: {l.repaymentSourceCategory || 'Declared plan'} ·
+                              Capacity: {formatKes(l.declaredMonthlyCapacityKes || 0)}/mo · Frequency:{' '}
+                              {l.repaymentFrequency || 'monthly'}
+                            </div>
+                            <div className="text-[#4B5E52] dark:text-[#9DB0A2] mt-0.5">
+                              Purpose: {l.purpose}
+                            </div>
                           </div>
                         </div>
                         <span className="px-2.5 py-1 rounded bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 font-semibold">
@@ -5461,7 +5845,7 @@ export function TreasurerWorkspace({
           aria-label={`Tamper-evident receipt ${previewReceiptModal.receiptNumber}`}
           className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4"
         >
-          <div className="w-full max-w-lg bg-white dark:bg-[#18271D] border border-[#DCE5DC] dark:border-[#2A3D30] rounded-2xl p-5 space-y-4 shadow-2xl">
+          <div className="w-full max-w-lg max-h-[92vh] overflow-y-auto bg-white dark:bg-[#18271D] border border-[#DCE5DC] dark:border-[#2A3D30] rounded-2xl p-5 space-y-4 shadow-2xl">
             <div className="flex items-center justify-between gap-2">
               <h3 className="font-display font-bold text-sm text-[#14231B] dark:text-[#EAF2EC]">
                 Tamper-Evident Receipt Preview
@@ -5480,6 +5864,9 @@ export function TreasurerWorkspace({
               groupConfig={groupConfig}
               onInspectSeal={(r) => {
                 const payload = r.qrPayload || r.receiptNumber;
+                setUploadedReceiptFile(null);
+                setActiveClaimedOverrides(undefined);
+                setActiveUploadInvalidMessage('');
                 setReceiptVerifyInput(payload);
                 setActiveVerifiedInput(payload);
                 setPreviewReceiptModal(null);

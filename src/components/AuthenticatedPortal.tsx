@@ -72,6 +72,7 @@ import {
 } from '../lib/portalService';
 import { createConnectMeetingApi } from '../lib/connectService';
 import { isConnectMeetingKeepAliveActive } from '../lib/connectHelpers';
+import { MemberAvatar } from './MemberAvatar';
 import {
   getApproved2027MeetingByDate,
   isScheduledMeetingMonday,
@@ -323,6 +324,7 @@ export function AuthenticatedPortal({
   const meetBellBroadcastKeyRef = useRef<string>('');
   const weeklyScheduleKeyRef = useRef<string>('');
   const notice810KeyRef = useRef<string>('');
+  const notice2030KeyRef = useRef<string>('');
   const notice2100KeyRef = useRef<string>('');
   const connectAutoCreateRef = useRef<
     Map<string, Promise<{ meeting: ConnectMeetingRecord; joinUrl: string } | null>>
@@ -403,9 +405,26 @@ export function AuthenticatedPortal({
       );
     };
 
-    const handleExternalLinkCapture = (evt: MouseEvent) => {
+    const handleExternalLinkCapture = (evt: Event) => {
       const target = evt.target as HTMLElement | null;
-      const anchor = target?.closest?.('a[href]') as HTMLAnchorElement | null;
+      if (!target) return;
+      // Do not lock session when Android/iOS temporarily backgrounds Chrome for native file/gallery/camera pickers
+      const fileInput = target.closest?.('input[type="file"]') as HTMLInputElement | null;
+      const labelEl = target.closest?.('label') as HTMLLabelElement | null;
+      const labelFileInput =
+        labelEl?.querySelector?.('input[type="file"]') ||
+        (labelEl?.htmlFor ? document.getElementById(labelEl.htmlFor) : null);
+      const pickerMarker = target.closest?.('[data-allow-background-picker="true"]');
+      if (
+        fileInput ||
+        pickerMarker ||
+        (labelFileInput instanceof HTMLInputElement && labelFileInput.type === 'file')
+      ) {
+        markExternalAppLaunchWindow(300_000);
+        return;
+      }
+
+      const anchor = target.closest?.('a[href]') as HTMLAnchorElement | null;
       if (!anchor) return;
       const href = (anchor.getAttribute('href') || '').trim().toLowerCase();
       if (
@@ -416,7 +435,7 @@ export function AuthenticatedPortal({
         href.includes('wa.me/') ||
         anchor.target === '_blank'
       ) {
-        markExternalAppLaunchWindow(180_000);
+        markExternalAppLaunchWindow(300_000);
       }
     };
 
@@ -430,10 +449,12 @@ export function AuthenticatedPortal({
       triggerLock();
     };
 
+    document.addEventListener('pointerdown', handleExternalLinkCapture, true);
     document.addEventListener('click', handleExternalLinkCapture, true);
     document.addEventListener('visibilitychange', handleVisibilityChange);
     window.addEventListener('pagehide', handlePageHide);
     return () => {
+      document.removeEventListener('pointerdown', handleExternalLinkCapture, true);
       document.removeEventListener('click', handleExternalLinkCapture, true);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('pagehide', handlePageHide);
@@ -1934,6 +1955,61 @@ export function AuthenticatedPortal({
     userAccount,
   ]);
 
+  // Automated 8:30 PM EAT Fortnightly Evening Reminder (reuses exact same meeting link & agenda)
+  useEffect(() => {
+    if (
+      userAccount.status !== 'approved' ||
+      !isActiveMeetingMonday ||
+      !clockState.isEightThirtyPmWindow ||
+      !meetingsLoaded ||
+      !directoryLoaded ||
+      !connectMeetingsLoaded
+    ) {
+      return;
+    }
+
+    const waveKey = `2030:${clockState.mondayIso}:${userAccount.uid}`;
+    if (notice2030KeyRef.current === waveKey) return;
+    notice2030KeyRef.current = waveKey;
+
+    const portalOrigin =
+      typeof window !== 'undefined'
+        ? window.location.origin
+        : 'https://success-allies-2026-za.web.app';
+
+    void ensureAndBroadcastFortnightlyMeetingNotice({
+      wave: '20:30_EAT',
+      mondayIso: clockState.mondayIso,
+      approvedMembers: directory.filter((m) => m.status === 'approved'),
+      meetings,
+      connectMeetings,
+      existingDispatchLogs: smsDispatchLogs,
+      groupConfig: effectiveGroupConfig,
+      actor: userAccount,
+      portalUrl: portalOrigin,
+      ensureConnectMeeting: ['chairperson', 'secretary', 'admin'].includes(userAccount.role)
+        ? ensureConnectMeetingForDate
+        : undefined,
+    }).catch(() => {
+      // Non-fatal
+    });
+  }, [
+    clockState.isEightThirtyPmWindow,
+    clockState.mondayIso,
+    connectMeetings,
+    connectMeetingsLoaded,
+    directory,
+    directoryLoaded,
+    effectiveGroupConfig,
+    ensureConnectMeetingForDate,
+    isActiveMeetingMonday,
+    meetings,
+    meetingsLoaded,
+    smsDispatchLogs,
+    userAccount,
+  ]);
+
+
   // Monday 9:00 PM EAT Second-Wave Agenda + Link + AllyMember + Allies Dispatch SMS + Prep Chime
   useEffect(() => {
     if (
@@ -2443,10 +2519,26 @@ export function AuthenticatedPortal({
         </nav>
 
         <div className="p-4 border-t border-[#DCE5DC] dark:border-[#2A3D30] space-y-2.5">
-          <div className="text-xs">
-            <div className="font-semibold text-[#14231B] dark:text-[#EAF2EC] truncate">{userAccount.displayName}</div>
-            <div className="text-[11px] text-[#4B5E52] dark:text-[#9DB0A2] truncate">{firebaseUser.email}</div>
-          </div>
+          <button
+            type="button"
+            onClick={() => setActiveNav('profile')}
+            className="w-full flex items-center gap-2.5 text-left p-1.5 -m-1.5 rounded-lg hover:bg-[#F3F6F3] dark:hover:bg-[#223528] transition-colors cursor-pointer"
+            title="Open Profile & Security"
+          >
+            <MemberAvatar
+              src={userAccount.profilePictureUrl}
+              name={userAccount.displayName}
+              size="sm"
+            />
+            <div className="text-xs min-w-0">
+              <div className="font-semibold text-[#14231B] dark:text-[#EAF2EC] truncate">
+                {userAccount.displayName}
+              </div>
+              <div className="text-[11px] text-[#4B5E52] dark:text-[#9DB0A2] truncate">
+                {firebaseUser.email}
+              </div>
+            </div>
+          </button>
           <button
             type="button"
             onClick={() => {
@@ -2503,6 +2595,23 @@ export function AuthenticatedPortal({
               {userAccount.role} View · Africa/Nairobi
             </span>
             <PWAInstallButton compact />
+            <button
+              type="button"
+              onClick={() => setActiveNav('profile')}
+              aria-label="Open Profile & Security"
+              title="Profile & Security"
+              className="inline-flex items-center gap-2 pl-1 pr-2 sm:pr-2.5 py-1 min-h-[38px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] hover:bg-[#F3F6F3] dark:hover:bg-[#223528] transition-colors cursor-pointer"
+            >
+              <MemberAvatar
+                src={userAccount.profilePictureUrl}
+                name={userAccount.displayName}
+                size="sm"
+                className="!w-7 !h-7 !text-[11px]"
+              />
+              <span className="hidden md:inline font-semibold text-[#14231B] dark:text-[#EAF2EC] max-w-[120px] truncate">
+                {userAccount.displayName.split(/\s+/)[0] || userAccount.displayName}
+              </span>
+            </button>
             <button
               type="button"
               onClick={() => setNotifOpen((prev) => !prev)}

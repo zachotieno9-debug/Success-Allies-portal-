@@ -1,7 +1,8 @@
 import crypto from 'node:crypto';
 import express, { type NextFunction, type Request, type Response } from 'express';
-import { getApps, initializeApp } from 'firebase-admin/app';
+import { cert, getApps, initializeApp } from 'firebase-admin/app';
 import { getAuth, type DecodedIdToken } from 'firebase-admin/auth';
+import { FieldValue, getFirestore } from 'firebase-admin/firestore';
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import {
   AccessToken,
@@ -11,10 +12,20 @@ import {
   GCPUpload,
   RoomServiceClient,
   S3Upload,
+  TrackSource,
   WebhookReceiver,
 } from 'livekit-server-sdk';
 import { getApproved2027MeetingByDate } from '../src/lib/fortnightly2027Calendar';
-import { deriveAttendanceRosterForDate } from '../src/lib/minutesGenerator';
+import {
+  AUTO_SCHEDULED_MEETING_MARKER,
+  evaluateConnectMeetingActivationGate,
+} from '../src/lib/connectHelpers';
+import {
+  buildDeterministicSavaMinutesDraft,
+  deriveAttendanceRosterForDate,
+  extractMeetingInsightsFromTranscript,
+  generateNextMeetingCode,
+} from '../src/lib/minutesGenerator';
 import type {
   AttendanceCheckInRecord,
   DirectoryMember,
@@ -45,6 +56,171 @@ function getFirebaseAdminAuth() {
       'connect-verifier'
     );
   return getAuth(app);
+}
+
+function getOptionalAdminFirestore() {
+  const rawJson = cleanEnv(process.env.FIREBASE_SERVICE_ACCOUNT_JSON);
+  if (!rawJson) return null;
+  try {
+    const parsed = JSON.parse(rawJson) as {
+      project_id?: string;
+      client_email?: string;
+      private_key?: string;
+    };
+    if (!parsed.client_email || !parsed.private_key) return null;
+    const existing = getApps().find((a) => a.name === 'connect-scheduler');
+    const app =
+      existing ||
+      initializeApp(
+        {
+          credential: cert({
+            projectId: parsed.project_id || FIREBASE_PROJECT_ID,
+            clientEmail: parsed.client_email,
+            privateKey: parsed.private_key.replace(/\\n/g, '\n'),
+          }),
+          projectId: parsed.project_id || FIREBASE_PROJECT_ID,
+        },
+        'connect-scheduler'
+      );
+    return getFirestore(app);
+  } catch {
+    return null;
+  }
+}
+
+export type ScheduledMondayWave = '08:10_EAT' | '20:30_EAT' | '21:00_EAT';
+
+export interface ScheduledDispatchPlan {
+  mondayIso: string;
+  wave: ScheduledMondayWave;
+  waveSlug: '0810' | '2030' | '2100';
+  meetingTitle: string;
+  agenda: string;
+  noticeDocId: string;
+  announcementTitle: string;
+  announcementBody: string;
+  opensAtIso: string;
+  opensAtEatLabel: string;
+  smsEventPrefix: string;
+  scheduledStartTimeEat: string;
+}
+
+export function resolveScheduledMondayWave(
+  nowMs: number,
+  explicitWave?: string
+): {
+  isMeetingMonday: boolean;
+  mondayIso: string;
+  eatTimeLabel: string;
+  wave: ScheduledMondayWave | null;
+  reason: string;
+} {
+  // Africa/Nairobi is fixed UTC+3 year-round (no DST)
+  const eatDate = new Date(nowMs + 3 * 3600 * 1000);
+  const year = eatDate.getUTCFullYear();
+  const month = String(eatDate.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(eatDate.getUTCDate()).padStart(2, '0');
+  const mondayIso = `${year}-${month}-${day}`;
+  const hours = eatDate.getUTCHours();
+  const minutes = eatDate.getUTCMinutes();
+  const secondsOfDay = hours * 3600 + minutes * 60 + eatDate.getUTCSeconds();
+  const eatTimeLabel = `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')} EAT`;
+  const dayOfWeek = eatDate.getUTCDay(); // 1 = Monday
+
+  if (dayOfWeek !== 1) {
+    return {
+      isMeetingMonday: false,
+      mondayIso,
+      eatTimeLabel,
+      wave: null,
+      reason: `${mondayIso} (${eatTimeLabel}) is not a Monday meeting day.`,
+    };
+  }
+
+  const slot = getApproved2027MeetingByDate(mondayIso);
+  if (!slot) {
+    return {
+      isMeetingMonday: false,
+      mondayIso,
+      eatTimeLabel,
+      wave: null,
+      reason: `${mondayIso} is an off-week Monday with no scheduled fortnightly sitting.`,
+    };
+  }
+
+  const allowedWaves = new Set<ScheduledMondayWave>(['08:10_EAT', '20:30_EAT', '21:00_EAT']);
+  if (explicitWave && allowedWaves.has(explicitWave as ScheduledMondayWave)) {
+    return {
+      isMeetingMonday: true,
+      mondayIso,
+      eatTimeLabel,
+      wave: explicitWave as ScheduledMondayWave,
+      reason: '',
+    };
+  }
+
+  if (secondsOfDay >= 21 * 3600) {
+    return { isMeetingMonday: true, mondayIso, eatTimeLabel, wave: '21:00_EAT', reason: '' };
+  }
+  if (secondsOfDay >= 20 * 3600 + 30 * 60) {
+    return { isMeetingMonday: true, mondayIso, eatTimeLabel, wave: '20:30_EAT', reason: '' };
+  }
+  if (secondsOfDay >= 8 * 3600 + 10 * 60) {
+    return { isMeetingMonday: true, mondayIso, eatTimeLabel, wave: '08:10_EAT', reason: '' };
+  }
+
+  return {
+    isMeetingMonday: true,
+    mondayIso,
+    eatTimeLabel,
+    wave: null,
+    reason: `Before the first scheduled dispatch window (08:10 AM EAT; current time ${eatTimeLabel}).`,
+  };
+}
+
+export function buildScheduledDispatchPlan(
+  mondayIso: string,
+  wave: ScheduledMondayWave,
+  joinUrl = `${CONNECT_CANONICAL_ORIGIN}/connect`
+): ScheduledDispatchPlan | null {
+  const slot = getApproved2027MeetingByDate(mondayIso);
+  if (!slot) return null;
+  const waveSlug = wave === '08:10_EAT' ? '0810' : wave === '20:30_EAT' ? '2030' : '2100';
+  const [y, m, d] = mondayIso.split('-').map(Number);
+  const opensAtIso = new Date(Date.UTC(y, m - 1, d, 18, 0, 0, 0)).toISOString();
+  const opensAtEatLabel = `${mondayIso} · 9:00 PM EAT`;
+  const heading =
+    wave === '08:10_EAT'
+      ? `Morning Agenda & Meeting Link — ${mondayIso}`
+      : wave === '20:30_EAT'
+        ? `8:30 PM Reminder — Same Agenda & Link (${mondayIso})`
+        : `Meeting Link Now Active (Starts 9:10 PM EAT) — ${mondayIso}`;
+  const statusLine =
+    wave === '21:00_EAT'
+      ? 'The meeting room link is NOW ACTIVE (early entry open from 9:00 PM EAT; official start 9:10 PM EAT).'
+      : 'This scheduled link will NOT be active until 9:00 PM EAT today (official start 9:10 PM EAT).';
+
+  return {
+    mondayIso,
+    wave,
+    waveSlug,
+    meetingTitle: slot.title,
+    agenda: slot.defaultAgenda,
+    noticeDocId: `auto_meet_${mondayIso}_${waveSlug}`,
+    announcementTitle: heading,
+    announcementBody: `${heading}\n\n${statusLine}\n\nJoin Link: ${joinUrl}\n\nAgenda:\n${slot.defaultAgenda}`,
+    opensAtIso,
+    opensAtEatLabel,
+    smsEventPrefix: `auto_meet_${mondayIso}_${waveSlug}`,
+    scheduledStartTimeEat: '21:10',
+  };
+}
+
+function timingSafeSecretEquals(provided: string, expected: string): boolean {
+  const a = Buffer.from(provided);
+  const b = Buffer.from(expected);
+  if (a.length !== b.length || a.length === 0) return false;
+  return crypto.timingSafeEqual(a, b);
 }
 
 interface VerifiedCaller {
@@ -687,6 +863,184 @@ export function createConnectRouter(): express.Router {
 
   router.use(express.json({ limit: '10mb' }));
 
+  // 0. Free External Scheduler / GitHub Actions Endpoint (Secret-Protected, Zero Paid Cron)
+  router.post('/run-scheduled-dispatch', async (req, res) => {
+    const expectedSecret = cleanEnv(process.env.CONNECT_DISPATCH_SECRET);
+    if (!expectedSecret) {
+      res.status(503).json({
+        error: 'CONNECT_DISPATCH_SECRET is not configured on the server.',
+      });
+      return;
+    }
+
+    const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : '';
+    const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+    const provided =
+      (bearerMatch ? bearerMatch[1].trim() : '') ||
+      String(req.headers['x-dispatch-secret'] || '').trim();
+    if (!timingSafeSecretEquals(provided, expectedSecret)) {
+      res.status(401).json({ error: 'Invalid or missing dispatch secret.' });
+      return;
+    }
+
+    const body = (req.body || {}) as {
+      nowIso?: string;
+      wave?: string;
+      dryRun?: boolean;
+    };
+    const parsedNow = body.nowIso ? Date.parse(String(body.nowIso)) : Date.now();
+    const nowMs = Number.isFinite(parsedNow) ? parsedNow : Date.now();
+    const dryRun = Boolean(body.dryRun);
+
+    const resolved = resolveScheduledMondayWave(nowMs, body.wave ? String(body.wave) : undefined);
+    if (!resolved.isMeetingMonday || !resolved.wave) {
+      res.json({
+        ok: true,
+        skipped: true,
+        mondayIso: resolved.mondayIso,
+        eatTimeLabel: resolved.eatTimeLabel,
+        reason: resolved.reason,
+      });
+      return;
+    }
+
+    const previewPlan = buildScheduledDispatchPlan(resolved.mondayIso, resolved.wave);
+    if (!previewPlan) {
+      res.json({
+        ok: true,
+        skipped: true,
+        mondayIso: resolved.mondayIso,
+        reason: 'No approved fortnightly agenda found for this date.',
+      });
+      return;
+    }
+
+    if (dryRun) {
+      res.json({
+        ok: true,
+        dryRun: true,
+        skipped: false,
+        wakeUpOk: true,
+        plan: previewPlan,
+        activationGate: evaluateConnectMeetingActivationGate(
+          {
+            description: `${AUTO_SCHEDULED_MEETING_MARKER} Automated fortnightly meeting.`,
+            scheduledDate: resolved.mondayIso,
+            startTime: '21:10',
+            status: 'scheduled',
+          },
+          nowMs
+        ),
+      });
+      return;
+    }
+
+    const adminDb = getOptionalAdminFirestore();
+    if (!adminDb) {
+      res.status(202).json({
+        ok: true,
+        wakeUpOk: true,
+        persistenceReady: false,
+        dryRun: false,
+        plan: previewPlan,
+        message:
+          'Server is awake, but FIREBASE_SERVICE_ACCOUNT_JSON is not set yet. Notices will still dispatch automatically when an approved member opens the portal, or immediately once a free Firebase Service Account JSON is added.',
+      });
+      return;
+    }
+
+    try {
+      const sameDateSnap = await adminDb
+        .collection('connectMeetings')
+        .where('scheduledDate', '==', resolved.mondayIso)
+        .limit(10)
+        .get();
+      let meetingDoc = sameDateSnap.docs.find((d) => {
+        const data = d.data();
+        return data.status !== 'ended' && data.status !== 'cancelled' && Boolean(data.joinUrl);
+      });
+
+      let meetingId: string;
+      let joinUrl: string;
+      let reusedExisting = false;
+      const nowIso = new Date(nowMs).toISOString();
+
+      if (meetingDoc) {
+        const data = meetingDoc.data();
+        meetingId = String(data.meetingId || meetingDoc.id);
+        joinUrl = String(data.joinUrl);
+        reusedExisting = true;
+      } else {
+        meetingId = generateCryptographicMeetingId();
+        joinUrl = buildMeetingJoinUrl(meetingId);
+        await adminDb.collection('connectMeetings').doc(meetingId).set({
+          meetingId,
+          roomName: meetingId,
+          joinUrl,
+          title: previewPlan.meetingTitle.slice(0, 140),
+          description: `${AUTO_SCHEDULED_MEETING_MARKER} Automated fortnightly sitting scheduled for ${resolved.mondayIso}. Link activates at 9:00 PM EAT (meeting starts 9:10 PM EAT).`,
+          agenda: previewPlan.agenda.slice(0, 2000),
+          scheduledDate: resolved.mondayIso,
+          startTime: '21:10',
+          expectedDurationMinutes: 60,
+          status: 'scheduled',
+          admissionMode: 'approved_members',
+          allowMemberScreenShare: false,
+          secretaryCanRecord: true,
+          allowedPresenterUids: [],
+          admittedUids: [],
+          activeRecordingId: '',
+          recordingActive: false,
+          recordingCount: 0,
+          minutesGenerated: false,
+          linkedMinutesId: '',
+          createdByUid: 'system_scheduler',
+          createdByName: 'Success Allies Scheduler',
+          createdByRole: 'admin',
+          createdAtIso: nowIso,
+          startedAtIso: '',
+          endedAtIso: '',
+          endedByUid: '',
+          endedByName: '',
+          createdAt: FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+      }
+
+      const finalPlan = buildScheduledDispatchPlan(resolved.mondayIso, resolved.wave, joinUrl)!;
+      const noticeRef = adminDb.collection('announcements').doc(finalPlan.noticeDocId);
+      const existingNotice = await noticeRef.get();
+      let announcementCreated = false;
+      if (!existingNotice.exists) {
+        await noticeRef.set({
+          title: finalPlan.announcementTitle.slice(0, 140),
+          body: finalPlan.announcementBody.slice(0, 3900),
+          category: 'meeting',
+          authorUid: 'system_scheduler',
+          authorName: 'Success Allies Scheduler',
+          pinned: true,
+          createdAt: FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+        announcementCreated = true;
+      }
+
+      res.json({
+        ok: true,
+        wakeUpOk: true,
+        persistenceReady: true,
+        reusedExisting,
+        announcementCreated,
+        meetingId,
+        joinUrl,
+        plan: finalPlan,
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Scheduled dispatch failed.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
   // 1. Readiness & Storage Configuration Status (Authenticated Approved Member)
   router.get('/status', requireApprovedMember, async (req: AuthenticatedRequest, res) => {
     const cfg = getLiveKitConfig();
@@ -783,6 +1137,34 @@ export function createConnectRouter(): express.Router {
       return;
     }
 
+    // Idempotent guard: if this is an auto-scheduled Monday meeting, reuse any existing
+    // scheduled/live meeting on that same date so 8:10 AM / 8:30 PM / 9:00 PM EAT share ONE link.
+    const isAutoScheduledReq =
+      description.includes(AUTO_SCHEDULED_MEETING_MARKER) || /^Automated\s+/i.test(description);
+    if (isAutoScheduledReq) {
+      try {
+        const sameDateDocs = await firestoreQueryCollection(
+          'connectMeetings',
+          [{ field: 'scheduledDate', op: 'EQUAL', value: scheduledDate }],
+          caller.idToken,
+          25
+        );
+        const existingActive = sameDateDocs.find(
+          (d) => d.status !== 'ended' && d.status !== 'cancelled' && Boolean(d.joinUrl)
+        );
+        if (existingActive) {
+          res.status(200).json({
+            meeting: existingActive,
+            joinUrl: String(existingActive.joinUrl),
+            reusedExisting: true,
+          });
+          return;
+        }
+      } catch {
+        // Non-fatal: proceed to create normally
+      }
+    }
+
     const meetingId = generateCryptographicMeetingId();
     const roomName = meetingId;
     const joinUrl = buildMeetingJoinUrl(meetingId);
@@ -877,6 +1259,28 @@ export function createConnectRouter(): express.Router {
         return;
       }
 
+      // Authoritative server-side 9:00 PM EAT activation time-gate for auto-scheduled Monday links.
+      // Manual ad-hoc meetings are unaffected.
+      const activationGate = evaluateConnectMeetingActivationGate(
+        {
+          description: String(meeting.description || ''),
+          scheduledDate: String(meeting.scheduledDate || ''),
+          startTime: String(meeting.startTime || ''),
+          status: meetingStatus,
+        },
+        Date.now()
+      );
+      if (!activationGate.isOpen) {
+        res.status(403).json({
+          lockedUntilOpensAt: true,
+          opensAtIso: activationGate.opensAtIso,
+          opensAtEatLabel: activationGate.opensAtEatLabel,
+          secondsUntilOpen: activationGate.secondsUntilOpen,
+          error: activationGate.reason,
+        });
+        return;
+      }
+
       const admissionMode = String(meeting.admissionMode || 'approved_members');
       const admittedUids = Array.isArray(meeting.admittedUids)
         ? meeting.admittedUids.map(String)
@@ -910,26 +1314,47 @@ export function createConnectRouter(): express.Router {
         uid: caller.uid,
       });
 
+      const companionRoleRaw = String((req.body || {}).companionRole || '').trim();
+      const companionRole =
+        companionRoleRaw === 'ally_member_screenshare' || companionRoleRaw === 'ally_member_native'
+          ? companionRoleRaw
+          : undefined;
+      const isCompanionScreenshare = companionRole === 'ally_member_screenshare';
+      const participantIdentity = companionRole ? `${caller.uid}__allymember` : caller.uid;
+
       const at = new AccessToken(cfg.apiKey, cfg.apiSecret, {
-        identity: caller.uid,
-        name: caller.displayName,
+        identity: participantIdentity,
+        name: companionRole
+          ? `${caller.displayName} (AllyMember)`
+          : caller.displayName,
         ttl: '15m',
         metadata: JSON.stringify({
           uid: caller.uid,
+          parentUid: caller.uid,
           memberCode: caller.memberCode,
           role: caller.role,
           canScreenShare: perms.canScreenShare,
+          ...(companionRole
+            ? { companionApp: 'ally_member', companionRole }
+            : {}),
         }),
       });
 
       at.addGrant({
         roomJoin: true,
         room: String(meeting.roomName || meetingId),
-        canPublish: perms.canPublish,
-        canSubscribe: perms.canSubscribe,
+        canPublish: isCompanionScreenshare ? perms.canScreenShare : perms.canPublish,
+        ...(isCompanionScreenshare
+          ? {
+              canPublishSources: perms.canScreenShare
+                ? [TrackSource.SCREEN_SHARE, TrackSource.SCREEN_SHARE_AUDIO]
+                : [],
+            }
+          : {}),
+        canSubscribe: isCompanionScreenshare ? false : perms.canSubscribe,
         canPublishData: perms.canPublishData,
-        roomAdmin: perms.roomAdmin,
-        roomRecord: perms.roomRecord,
+        roomAdmin: companionRole ? false : perms.roomAdmin,
+        roomRecord: companionRole ? false : perms.roomRecord,
       });
 
       const token = await at.toJwt();
@@ -1875,12 +2300,6 @@ export function createConnectRouter(): express.Router {
       }
 
       const apiKey = cleanEnv(process.env.GEMINI_API_KEY) || cleanEnv(process.env.API_KEY);
-      if (!apiKey) {
-        res.status(503).json({
-          error: 'GEMINI_API_KEY is not configured on the server.',
-        });
-        return;
-      }
 
       const body = (req.body || {}) as {
         meetingId?: string;
@@ -1936,6 +2355,8 @@ export function createConnectRouter(): express.Router {
           chairAttendanceDocs,
           meetingResponseDocs,
           scheduledMeetingDocs,
+          chatDocs,
+          existingMinutesDocs,
         ] = await Promise.all([
           firestoreQueryCollection(
             'directory',
@@ -1959,18 +2380,25 @@ export function createConnectRouter(): express.Router {
                 200
               ).catch(() => [])
             : Promise.resolve([]),
-          scheduledDate
-            ? firestoreQueryCollection(
-                'meetings',
-                [{ field: 'date', op: 'EQUAL', value: scheduledDate }],
-                caller.idToken,
-                20
-              ).catch(() => [])
-            : Promise.resolve([]),
+          firestoreQueryCollection('meetings', [], caller.idToken, 100).catch(() => []),
+          firestoreQueryCollection(
+            'connectChat',
+            [{ field: 'meetingId', op: 'EQUAL', value: meetingId }],
+            caller.idToken,
+            200
+          ).catch(() => []),
+          firestoreQueryCollection('minutes', [], caller.idToken, 100).catch(() => []),
         ]);
 
         const rawConnectAgenda = String(meeting.agenda || '').trim();
-        const rawGovernanceAgenda = String(scheduledMeetingDocs[0]?.agenda || '').trim();
+        const matchingGovMeeting = scheduledMeetingDocs.find(
+          (m) => String(m.date || '') === scheduledDate
+        );
+        const rawGovernanceAgenda = String(matchingGovMeeting?.agenda || '').trim();
+        const nextMeetingCode = generateNextMeetingCode(
+          scheduledMeetingDocs.map((m) => ({ meetingNumber: String(m.meetingNumber || '') })),
+          existingMinutesDocs.map((m) => ({ meetingNumber: String(m.meetingNumber || '') }))
+        );
         const calendarAgenda = getApproved2027MeetingByDate(scheduledDate)?.defaultAgenda || '';
         const isGenericEmpty = (txt: string) =>
           !txt || /^none(\s+specified)?$/i.test(txt);
@@ -1988,6 +2416,24 @@ export function createConnectRouter(): express.Router {
           memberCode: String(d.memberCode || 'SA'),
           joinedDate: String(d.joinedDate || ''),
         }));
+        const chatMessagesForInsights = chatDocs
+          .sort((a, b) => String(a.sentAtIso || '').localeCompare(String(b.sentAtIso || '')))
+          .map((c) => ({
+            senderName: String(c.senderName || ''),
+            message: String(c.message || ''),
+          }));
+        const extractedInsights = extractMeetingInsightsFromTranscript(
+          transcriptText,
+          approvedMembers,
+          chatMessagesForInsights
+        );
+        const chatLogSummary =
+          chatMessagesForInsights.length > 0
+            ? chatMessagesForInsights
+                .slice(-60)
+                .map((c) => `${c.senderName || 'Member'}: ${c.message}`)
+                .join('\n')
+            : 'No chat messages recorded.';
         const chairAttendance = chairAttendanceDocs.map((a) => ({
           weekDate: String(a.weekDate || scheduledDate),
           memberUid: String(a.memberUid || ''),
@@ -2078,11 +2524,13 @@ export function createConnectRouter(): express.Router {
         const prompt = [
           'You are SAVA (Success Allies Visual Assistant) assisting the Group Secretary of Success Allies Group.',
           'CRITICAL INTEGRITY RULES:',
-          '1. NEVER invent attendance names, financial figures, contributions, loan approvals, penalties, or decisions that are NOT explicitly stated in the verified transcript, scheduled agenda, or attendance/apology records below.',
+          '1. NEVER invent attendance names, prayer leaders, financial figures, contributions, loan approvals, penalties, or decisions that are NOT explicitly stated in the verified transcript, chat messages, scheduled agenda, or attendance/apology records below.',
           '2. Use the SCHEDULED DAY AGENDA verbatim as Section 3 (Agenda) in formattedMinutesText and note which agenda items were covered or deferred in the transcript.',
           '3. For Attendance in formattedMinutesText, use MEMBERS PRESENT automatically from room/check-in attendance, and cross-check any non-attending members against the Chairperson dashboard attendance & apologies lists below (distinguishing "Absent with Apology" vs "Absent Without Apology").',
-          '4. Clearly separate CONFIRMED DECISIONS (explicitly agreed in the transcript) from SUGGESTED ACTION ITEMS / SECRETARY NOTES.',
-          '5. Output strictly valid JSON with keys: "meetingSummary" (string), "agendaItemsCovered" (string), "confirmedDecisions" (string), "suggestedActions" (string), "aobAndClosing" (string), "formattedMinutesText" (string).',
+          '4. Identify who led the OPENING PRAYER and who led the CLOSING PRAYER strictly from the transcript/chat. Leave empty string "" if not mentioned.',
+          '5. Summarize notable member activities (who presented, proposed, seconded, asked questions, or led prayers) strictly from the transcript/chat.',
+          '6. Clearly separate CONFIRMED DECISIONS (explicitly agreed in the transcript) from SUGGESTED ACTION ITEMS / SECRETARY NOTES.',
+          '7. Output strictly valid JSON with keys: "meetingSummary" (string), "agendaItemsCovered" (string), "confirmedDecisions" (string), "suggestedActions" (string), "aobAndClosing" (string), "openingPrayerBy" (string), "closingPrayerBy" (string), "memberActivities" (string[]), "formattedMinutesText" (string).',
           '',
           `MEETING TITLE: ${String(meeting.title || '')}`,
           `DATE: ${scheduledDate} at ${String(meeting.startTime || '')} EAT`,
@@ -2095,8 +2543,39 @@ export function createConnectRouter(): express.Router {
           '',
           `ABSENT WITHOUT APOLOGY (PER CHAIRPERSON DASHBOARD / NO CHECK-IN OR APOLOGY) (${effectiveAbsentWithoutApology.length}):\n${absentWithoutApologyBlock}`,
           '',
+          `PRE-DETECTED PRAYER LEADERS (verify against transcript):\nOpening: ${extractedInsights.openingPrayerBy || 'Not detected'}\nClosing: ${extractedInsights.closingPrayerBy || 'Not detected'}`,
+          '',
+          `MEETING CHAT LOG:\n${chatLogSummary.slice(0, 4000)}`,
+          '',
           `MEETING TRANSCRIPT:\n${transcriptText.slice(0, 24000)}`,
         ].join('\n');
+
+        const deterministicDraft = () =>
+          buildDeterministicSavaMinutesDraft({
+            meetingTitle: String(meeting.title || 'Success Allies Meeting'),
+            scheduledDate,
+            startTimeEat: String(meeting.startTime || '21:10'),
+            description: String(meeting.description || ''),
+            resolvedAgenda,
+            meetingCode: nextMeetingCode,
+            transcriptText,
+            chatMessages: chatMessagesForInsights,
+            presentNames: mergedPresentNames,
+            absentWithApology: effectiveAbsentWithApology,
+            absentWithoutApology: effectiveAbsentWithoutApology,
+            approvedMembers,
+            authoredByName: caller.displayName,
+          });
+
+        if (!apiKey) {
+          res.json({
+            model: 'sava_deterministic_fallback',
+            fallbackUsed: true,
+            fallbackReason: 'GEMINI_API_KEY is not configured on the server.',
+            draft: deterministicDraft(),
+          });
+          return;
+        }
 
         const ai = new GoogleGenAI({
           apiKey,
@@ -2131,7 +2610,17 @@ export function createConnectRouter(): express.Router {
         }
 
         if (!rawText) {
-          throw lastError instanceof Error ? lastError : new Error('SAVA model did not respond.');
+          const reason =
+            lastError instanceof Error
+              ? `Gemini AI unavailable (${lastError.message.slice(0, 120)}).`
+              : 'Gemini AI did not return a response.';
+          res.json({
+            model: 'sava_deterministic_fallback',
+            fallbackUsed: true,
+            fallbackReason: reason,
+            draft: deterministicDraft(),
+          });
+          return;
         }
 
         const parsed = JSON.parse(rawText) as {
@@ -2140,17 +2629,36 @@ export function createConnectRouter(): express.Router {
           confirmedDecisions?: string;
           suggestedActions?: string;
           aobAndClosing?: string;
+          openingPrayerBy?: string;
+          closingPrayerBy?: string;
+          memberActivities?: string[];
           formattedMinutesText?: string;
         };
 
+        const resolvedOpeningPrayer = String(
+          parsed.openingPrayerBy || extractedInsights.openingPrayerBy || ''
+        ).trim().slice(0, 80);
+        const resolvedClosingPrayer = String(
+          parsed.closingPrayerBy || extractedInsights.closingPrayerBy || ''
+        ).trim().slice(0, 80);
+        const resolvedActivities =
+          Array.isArray(parsed.memberActivities) && parsed.memberActivities.length > 0
+            ? parsed.memberActivities.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 20)
+            : extractedInsights.memberActivities;
+
         res.json({
           model: activeModel,
+          fallbackUsed: false,
           draft: {
+            meetingCode: nextMeetingCode,
             meetingSummary: String(parsed.meetingSummary || ''),
             agendaItemsCovered: String(parsed.agendaItemsCovered || resolvedAgenda),
             confirmedDecisions: String(parsed.confirmedDecisions || ''),
             suggestedActions: String(parsed.suggestedActions || ''),
             aobAndClosing: String(parsed.aobAndClosing || ''),
+            openingPrayerBy: resolvedOpeningPrayer,
+            closingPrayerBy: resolvedClosingPrayer,
+            memberActivities: resolvedActivities,
             formattedMinutesText: String(parsed.formattedMinutesText || rawText),
             verifiedAttendeesCount: mergedPresentNames.length,
             resolvedAgenda,

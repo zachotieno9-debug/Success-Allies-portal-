@@ -14,7 +14,10 @@ import {
   getReceiptVerificationSeal,
 } from './receiptSecurity';
 
-async function loadTranslucentLogoDataUrl(alpha: number = 0.09): Promise<string | null> {
+async function loadCircularReceiptLogoDataUrl(options: {
+  opacity: number;
+  goldRing?: boolean;
+}): Promise<string | null> {
   if (typeof window === 'undefined' || typeof document === 'undefined') return null;
   return new Promise((resolve) => {
     try {
@@ -24,7 +27,7 @@ async function loadTranslucentLogoDataUrl(alpha: number = 0.09): Promise<string 
       img.onload = () => {
         window.clearTimeout(timer);
         try {
-          const size = 320;
+          const size = 360;
           const canvas = document.createElement('canvas');
           canvas.width = size;
           canvas.height = size;
@@ -34,8 +37,33 @@ async function loadTranslucentLogoDataUrl(alpha: number = 0.09): Promise<string 
             return;
           }
           ctx.clearRect(0, 0, size, size);
-          ctx.globalAlpha = Math.max(0.04, Math.min(0.25, alpha));
-          ctx.drawImage(img, 0, 0, size, size);
+          const alpha = Math.max(0.04, Math.min(1.0, options.opacity));
+          const cx = size / 2;
+          const cy = size / 2;
+          const outerRadius = size / 2 - (options.goldRing ? 8 : 2);
+
+          ctx.save();
+          ctx.globalAlpha = alpha;
+          ctx.beginPath();
+          ctx.arc(cx, cy, outerRadius, 0, Math.PI * 2);
+          ctx.closePath();
+          ctx.clip();
+          // Zoom 6% inside circular clip so outer white edges of the source asset never show
+          const zoom = 1.06;
+          const drawSize = size * zoom;
+          const offset = (size - drawSize) / 2;
+          ctx.drawImage(img, offset, offset, drawSize, drawSize);
+          ctx.restore();
+
+          if (options.goldRing) {
+            ctx.save();
+            ctx.strokeStyle = '#E5B842';
+            ctx.lineWidth = 10;
+            ctx.beginPath();
+            ctx.arc(cx, cy, outerRadius, 0, Math.PI * 2);
+            ctx.stroke();
+            ctx.restore();
+          }
           resolve(canvas.toDataURL('image/png'));
         } catch {
           resolve(null);
@@ -52,35 +80,99 @@ async function loadTranslucentLogoDataUrl(alpha: number = 0.09): Promise<string 
   });
 }
 
-function addBrandHeader(doc: JsPdfType, title: string, subtitle: string): number {
+async function loadBrandAssetsForPdf(): Promise<{
+  headerLogoUrl: string | null;
+  watermarkUrl: string | null;
+}> {
+  const [headerLogoUrl, watermarkUrl] = await Promise.all([
+    loadCircularReceiptLogoDataUrl({ opacity: 1.0, goldRing: true }),
+    loadCircularReceiptLogoDataUrl({ opacity: 0.075, goldRing: false }),
+  ]);
+  return { headerLogoUrl, watermarkUrl };
+}
+
+function addBrandedPageHeaderAndWatermark(params: {
+  doc: JsPdfType;
+  pageWidth?: number;
+  pageHeight?: number;
+  title: string;
+  subtitle?: string;
+  headerLogoUrl: string | null;
+  watermarkUrl: string | null;
+}): number {
+  const pageWidth = params.pageWidth ?? 210;
+  const pageHeight = params.pageHeight ?? 297;
+  const { doc, title, subtitle, headerLogoUrl, watermarkUrl } = params;
+
   doc.setFillColor(14, 107, 56);
-  doc.rect(0, 0, 210, 26, 'F');
+  doc.rect(0, 0, pageWidth, 26, 'F');
   doc.setFillColor(200, 138, 20);
-  doc.rect(0, 26, 210, 2, 'F');
+  doc.rect(0, 26, pageWidth, 1.8, 'F');
+
+  if (headerLogoUrl) {
+    doc.addImage(headerLogoUrl, 'PNG', 12, 3.8, 18.4, 18.4);
+  }
+  const textX = headerLogoUrl ? 34 : 14;
 
   doc.setTextColor(255, 255, 255);
   doc.setFont('helvetica', 'bold');
-  doc.setFontSize(15);
-  doc.text('SUCCESS ALLIES', 14, 12);
+  doc.setFontSize(15.5);
+  doc.text('SUCCESS ALLIES', textX, 12.2);
 
   doc.setFont('helvetica', 'normal');
-  doc.setFontSize(9.5);
-  doc.text(title, 14, 19);
+  doc.setFontSize(9.2);
+  doc.setTextColor(235, 248, 240);
+  doc.text(title, textX, 18.8);
 
-  doc.setTextColor(20, 35, 27);
-  doc.setFontSize(9);
-  doc.text(subtitle, 14, 35);
-  return 42;
+  if (watermarkUrl) {
+    const wmSize = Math.min(pageWidth, pageHeight) * 0.45;
+    doc.addImage(
+      watermarkUrl,
+      'PNG',
+      (pageWidth - wmSize) / 2,
+      (pageHeight - wmSize) / 2 + 6,
+      wmSize,
+      wmSize
+    );
+  }
+
+  if (subtitle) {
+    doc.setTextColor(20, 35, 27);
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(9);
+    doc.text(subtitle, 14, 34.5);
+    return 41.5;
+  }
+  return 34;
+}
+
+function addBrandedPageFooter(doc: JsPdfType, footerNote: string, pageWidth = 210, pageHeight = 297): void {
+  const totalPages = doc.getNumberOfPages();
+  const marginX = 14;
+  for (let p = 1; p <= totalPages; p += 1) {
+    doc.setPage(p);
+    doc.setDrawColor(200, 138, 20);
+    doc.setLineWidth(0.35);
+    doc.line(marginX, pageHeight - 13, pageWidth - marginX, pageHeight - 13);
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7.6);
+    doc.setTextColor(75, 94, 82);
+    doc.text(footerNote, marginX, pageHeight - 8);
+    doc.text(`Page ${p} of ${totalPages}`, pageWidth - marginX, pageHeight - 8, { align: 'right' });
+  }
 }
 
 export async function exportMinutesPdf(minute: MinutesRecord): Promise<void> {
   const { jsPDF } = await import('jspdf');
   const doc = new jsPDF({ unit: 'mm', format: 'a4' });
-  let y = addBrandHeader(
+  const { headerLogoUrl, watermarkUrl } = await loadBrandAssetsForPdf();
+  let y = addBrandedPageHeaderAndWatermark({
     doc,
-    'OFFICIAL GROUP MEETING MINUTES',
-    `Ref: ${minute.meetingNumber}  |  Date: ${minute.meetingDate} (${minute.meetingTime})  |  Status: ${minute.status.toUpperCase()}`
-  );
+    title: 'OFFICIAL GROUP MEETING MINUTES',
+    subtitle: `Ref: ${minute.meetingNumber}  |  Date: ${minute.meetingDate} (${minute.meetingTime})  |  Status: ${minute.status.toUpperCase()}`,
+    headerLogoUrl,
+    watermarkUrl,
+  });
 
   const addSection = (heading: string, content: string) => {
     if (y > 268) {
@@ -123,177 +215,271 @@ export async function exportMinutesPdf(minute: MinutesRecord): Promise<void> {
     `${minute.closingNote || 'Adjourned.'}\nClosing Prayer: ${minute.closingPrayerBy || 'Not recorded'}\nPrepared by Secretary: ${minute.authoredByName}\nApproved by Chairperson: ${minute.approvedByName || 'Pending approval'}`
   );
 
+  addBrandedPageFooter(doc, `Success Allies Official Meeting Minutes • ${minute.meetingNumber}`);
   doc.save(`Success-Allies-Minutes-${minute.meetingNumber}-${minute.meetingDate}.pdf`);
 }
 
-export async function exportReceiptPdf(receipt: DigitalReceipt): Promise<void> {
+export async function exportReceiptPdf(
+  receipt: DigitalReceipt,
+  options?: { isSampleDemo?: boolean }
+): Promise<void> {
   const { jsPDF } = await import('jspdf');
   const doc = new jsPDF({ unit: 'mm', format: 'a5' }); // 148 x 210 mm
-  const { shortSeal } = getReceiptVerificationSeal(receipt);
+  const { shortSeal, hasBackendHmac } = getReceiptVerificationSeal(receipt);
   const qrPayload = receipt.qrPayload || buildReceiptQrPayload(receipt);
+  const isSampleDemo = Boolean(
+    options?.isSampleDemo || receipt.receiptNumber.startsWith('SA-DEMO-')
+  );
 
   const [watermarkUrl, headerLogoUrl, qrDataUrl] = await Promise.all([
-    loadTranslucentLogoDataUrl(0.08),
-    loadTranslucentLogoDataUrl(1.0),
+    loadCircularReceiptLogoDataUrl({ opacity: 0.08, goldRing: false }),
+    loadCircularReceiptLogoDataUrl({ opacity: 1.0, goldRing: true }),
     generateReceiptQrDataUrl(qrPayload).catch(() => null),
   ]);
 
-  // 1. Forest Green Header Banner (Width: 148mm, Height: 26mm)
+  // 1. Forest Green Header Banner (Width: 148mm, Height: 24mm) + Gold Accent Line
   doc.setFillColor(14, 107, 56);
-  doc.rect(0, 0, 148, 25, 'F');
+  doc.rect(0, 0, 148, 24, 'F');
+  doc.setFillColor(200, 138, 20);
+  doc.rect(0, 24, 148, 1.3, 'F');
 
   if (headerLogoUrl) {
-    doc.addImage(headerLogoUrl, 'PNG', 10, 4, 17, 17);
+    doc.addImage(headerLogoUrl, 'PNG', 9, 3.2, 17.6, 17.6);
   }
 
   doc.setFont('helvetica', 'bold');
-  doc.setFontSize(15);
+  doc.setFontSize(15.5);
   doc.setTextColor(255, 255, 255);
-  doc.text('SUCCESS ALLIES', 31, 12);
+  doc.text('SUCCESS ALLIES', 30, 11.8);
 
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(8.5);
-  doc.setTextColor(230, 245, 235);
-  doc.text('OFFICIAL PAYMENT RECEIPT', 31, 18);
+  doc.setTextColor(235, 248, 240);
+  doc.text('OFFICIAL PAYMENT RECEIPT', 30, 17.6);
 
-  // 2. Status Banner
-  const isVoided = receipt.status === 'voided';
-  if (isVoided) {
+  // 2. Payment Status Banner
+  const isRevoked = receipt.status === 'revoked';
+  const isVoided = receipt.status === 'voided' || isRevoked;
+  const statusLabel = isSampleDemo
+    ? 'SAMPLE DESIGN ONLY'
+    : isRevoked
+      ? 'REVOKED'
+      : receipt.status === 'voided'
+        ? 'VOIDED / REVERSED'
+        : 'CONFIRMED & VALID';
+
+  if (isSampleDemo) {
+    doc.setFillColor(254, 249, 237);
+    doc.setDrawColor(200, 138, 20);
+    doc.roundedRect(10, 28, 128, 6.8, 1.5, 1.5, 'FD');
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(7.4);
+    doc.setTextColor(138, 90, 0);
+    doc.text('SAMPLE DESIGN ONLY • NOT A VALID PAYMENT RECEIPT', 74, 32.5, { align: 'center' });
+  } else if (isVoided) {
     doc.setFillColor(254, 242, 242);
     doc.setDrawColor(239, 68, 68);
-    doc.roundedRect(10, 29, 128, 7.5, 1.5, 1.5, 'FD');
+    doc.roundedRect(10, 28, 128, 6.8, 1.5, 1.5, 'FD');
     doc.setFont('helvetica', 'bold');
-    doc.setFontSize(7.8);
+    doc.setFontSize(7.4);
     doc.setTextColor(185, 28, 28);
-    doc.text('VOIDED / REVERSED • NOT VALID PROOF OF PAYMENT', 74, 34, { align: 'center' });
+    doc.text(`${statusLabel} • NOT VALID PROOF OF PAYMENT`, 74, 32.5, { align: 'center' });
   } else {
     doc.setFillColor(244, 249, 245);
     doc.setDrawColor(14, 107, 56);
-    doc.roundedRect(10, 29, 128, 7.5, 1.5, 1.5, 'FD');
+    doc.roundedRect(10, 28, 128, 6.8, 1.5, 1.5, 'FD');
     doc.setFont('helvetica', 'bold');
-    doc.setFontSize(7.8);
+    doc.setFontSize(7.5);
     doc.setTextColor(14, 107, 56);
-    doc.text('CONFIRMED & SEALED • OFFICIAL DIGITAL RECEIPT', 74, 34, { align: 'center' });
+    doc.text('CONFIRMED & VALID • OFFICIAL DIGITAL RECEIPT', 74, 32.5, { align: 'center' });
   }
 
   // 3. Receipt Details Header & Gold Line
   doc.setFont('helvetica', 'bold');
-  doc.setFontSize(10);
+  doc.setFontSize(9.5);
   doc.setTextColor(14, 107, 56);
-  doc.text('RECEIPT DETAILS', 10, 43);
+  doc.text('RECEIPT DETAILS', 10, 41);
 
   doc.setDrawColor(200, 138, 20);
-  doc.setLineWidth(0.4);
-  doc.line(10, 44.5, 138, 44.5);
+  doc.setLineWidth(0.45);
+  doc.line(10, 42.5, 138, 42.5);
 
-  // Centered Translucent Watermark behind fields
+  // Centered Translucent Watermark behind fields & upper Amount box
   if (watermarkUrl) {
-    doc.addImage(watermarkUrl, 'PNG', 44, 60, 60, 60);
+    doc.addImage(watermarkUrl, 'PNG', 41, 66, 66, 66);
   }
 
-  // 4. Form Fields Stack (Labels above values)
+  // Compute accurate Nairobi EAT Timestamp
+  let eatDateTime = receipt.issuedAtEat || '';
+  if (!eatDateTime) {
+    try {
+      const tsDate = receipt.createdAt?.toDate?.();
+      const rawDate =
+        tsDate ||
+        (receipt.receiptDate
+          ? new Date(
+              /^\d{4}-\d{2}-\d{2}$/.test(receipt.receiptDate.trim())
+                ? `${receipt.receiptDate.trim()}T12:00:00Z`
+                : receipt.receiptDate
+            )
+          : new Date());
+      eatDateTime = `${new Intl.DateTimeFormat('en-GB', {
+        timeZone: 'Africa/Nairobi',
+        day: 'numeric',
+        month: 'short',
+        year: 'numeric',
+        hour: 'numeric',
+        minute: '2-digit',
+        hour12: true,
+      }).format(rawDate)} EAT`.replace(/,/g, ' •');
+    } catch {
+      eatDateTime = `${receipt.receiptDate} • EAT`;
+    }
+  }
+
+  // 4. All Official Receipt Fields Stacked Vertically (Exact Sample Layout)
   const memberCode = receipt.memberCode || 'SA-MEM-001';
   const paymentMethod = receipt.paymentMethod || 'M-Pesa';
-  const mpesaRef = receipt.mpesaReference || receipt.transactionId || 'DEMO123456';
-  const eatDateTime = `${receipt.receiptDate} • 7:15 PM EAT`;
+  const mpesaRef = receipt.mpesaReference || receipt.transactionId || 'N/A';
 
-  const fields: Array<[string, string, boolean]> = [
-    ['RECEIPT NUMBER', receipt.receiptNumber, true],
-    ['DATE & TIME', eatDateTime, false],
-    ['MEMBER NAME', receipt.memberName.toUpperCase(), true],
-    ['MEMBER ID', memberCode, true],
-    ['PAYMENT CATEGORY', receipt.category, false],
-    ['PAYMENT METHOD', paymentMethod, false],
-    ['M-PESA TRANSACTION CODE', mpesaRef, true],
+  const fields: Array<{ label: string; val: string; bold: boolean; color?: [number, number, number] }> = [
+    { label: 'RECEIPT NUMBER', val: receipt.receiptNumber, bold: true },
+    { label: 'DATE & TIME (EAST AFRICA TIME)', val: eatDateTime, bold: true },
+    { label: 'MEMBER NAME', val: receipt.memberName.toUpperCase(), bold: true },
+    { label: 'MEMBER ID', val: memberCode, bold: true },
+    { label: 'PAYMENT CATEGORY', val: receipt.category, bold: true },
+    { label: 'PAYMENT METHOD', val: paymentMethod, bold: true },
+    { label: 'M-PESA TRANSACTION REFERENCE', val: mpesaRef, bold: true },
+    {
+      label: 'PAYMENT STATUS',
+      val: statusLabel,
+      bold: true,
+      color: isVoided ? [185, 28, 28] : [14, 107, 56],
+    },
   ];
 
-  let fy = 50;
-  for (const [label, val, isMono] of fields) {
+  let fy = 47.4;
+  for (const field of fields) {
     doc.setFont('helvetica', 'bold');
-    doc.setFontSize(6.8);
+    doc.setFontSize(6.4);
     doc.setTextColor(92, 114, 101);
-    doc.text(label, 10, fy);
+    doc.text(field.label, 10, fy);
 
-    doc.setFont('helvetica', isMono ? 'bold' : 'normal');
-    doc.setFontSize(label === 'RECEIPT NUMBER' ? 9.5 : 8.5);
-    doc.setTextColor(20, 35, 27);
-    doc.text(String(val).slice(0, 50), 10, fy + 4.2);
-    fy += 10.5;
+    doc.setFont('helvetica', field.bold ? 'bold' : 'normal');
+    doc.setFontSize(field.label === 'RECEIPT NUMBER' ? 9.5 : 8.3);
+    if (field.color) {
+      doc.setTextColor(field.color[0], field.color[1], field.color[2]);
+    } else {
+      doc.setTextColor(20, 35, 27);
+    }
+    doc.text(String(field.val).slice(0, 58), 10, fy + 3.7);
+    fy += 8.8;
   }
 
-  // 5. Amount Received Box (Mint container with large KSh amount)
-  const amountBoxY = fy + 1;
+  // 5. Prominent Amount Received Mint Box
+  const amountBoxY = fy + 0.4;
+  const hasSplitNote = receipt.savingsSplitKes > 0 || receipt.growthSplitKes > 0;
+  const amountBoxHeight = hasSplitNote ? 20.5 : 17.2;
   doc.setFillColor(242, 248, 244);
   doc.setDrawColor(193, 224, 205);
-  doc.setLineWidth(0.35);
-  doc.roundedRect(10, amountBoxY, 128, 17, 2, 2, 'FD');
+  doc.setLineWidth(0.4);
+  doc.roundedRect(10, amountBoxY, 128, amountBoxHeight, 2, 2, 'FD');
 
   doc.setFont('helvetica', 'bold');
-  doc.setFontSize(7.2);
+  doc.setFontSize(7.0);
   doc.setTextColor(14, 107, 56);
-  doc.text('AMOUNT RECEIVED', 14, amountBoxY + 4.8);
+  doc.text('AMOUNT RECEIVED', 14, amountBoxY + 4.7);
 
   doc.setFont('helvetica', 'bold');
-  doc.setFontSize(16);
+  doc.setFontSize(16.5);
   doc.setTextColor(20, 35, 27);
   doc.text(
     `KSh ${receipt.amountKes.toLocaleString('en-KE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`,
     14,
-    amountBoxY + 12.5
+    amountBoxY + 12.4
   );
 
   doc.setFont('helvetica', 'bold');
-  doc.setFontSize(9);
+  doc.setFontSize(8.8);
   doc.setTextColor(75, 94, 82);
-  doc.text('KES', 128, amountBoxY + 12.5);
+  doc.text('KES', 127, amountBoxY + 12.4);
 
-  // 6. QR Code & Verification Block
-  const qrY = amountBoxY + 21;
+  if (hasSplitNote) {
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(6.5);
+    doc.setTextColor(75, 94, 82);
+    doc.text(
+      `Savings Allocation: ${formatKes(receipt.savingsSplitKes)}   •   Group Growth Allocation: ${formatKes(
+        receipt.growthSplitKes
+      )}`,
+      14,
+      amountBoxY + 17.7
+    );
+  }
+
+  // 6. Unboxed Crisp QR Code & Digital Signature Verification Block
+  const qrY = amountBoxY + amountBoxHeight + 4.5;
   if (qrDataUrl) {
-    doc.setDrawColor(220, 229, 220);
-    doc.rect(9.5, qrY - 0.5, 23, 23);
-    doc.addImage(qrDataUrl, 'PNG', 10, qrY, 22, 22);
+    doc.addImage(qrDataUrl, 'PNG', 10, qrY, 23, 23);
   }
 
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(7.8);
   doc.setTextColor(14, 107, 56);
-  doc.text('SCAN TO VERIFY LIVE DATA', 36, qrY + 4);
+  doc.text(isSampleDemo ? 'SCAN TO VIEW DEMO DATA' : 'SCAN TO VERIFY LIVE DATA', 36.5, qrY + 4.2);
 
   doc.setFont('helvetica', 'normal');
-  doc.setFontSize(6.8);
+  doc.setFontSize(6.6);
   doc.setTextColor(75, 94, 82);
   doc.text(
-    'This QR code is cryptographically linked directly to the official Success Allies ledger.',
-    36,
-    qrY + 8.5
+    isSampleDemo
+      ? 'This sample QR is NOT connected to the live Success Allies ledger.'
+      : 'This QR code links directly to the official Success Allies verification portal.',
+    36.5,
+    qrY + 8.6
   );
   doc.text(
     'Live receipts must verify online against a server-signed, immutable ledger record.',
-    36,
-    qrY + 12.5
+    36.5,
+    qrY + 12.4
   );
 
   doc.setFont('helvetica', 'bold');
-  doc.setFontSize(6.8);
-  doc.setTextColor(14, 107, 56);
-  doc.text(`HMAC Seal: ${shortSeal}`, 36, qrY + 17.5);
+  doc.setFontSize(6.6);
+  if (isSampleDemo) {
+    doc.setTextColor(138, 90, 0);
+    doc.text('Signature Status: UNVERIFIED SAMPLE • NOT SIGNED', 36.5, qrY + 17.5);
+  } else if (isVoided) {
+    doc.setTextColor(185, 28, 28);
+    doc.text(`Signature Status: ${statusLabel} (${shortSeal})`, 36.5, qrY + 17.5);
+  } else {
+    doc.setTextColor(14, 107, 56);
+    doc.text(
+      `Signature Status: ${hasBackendHmac ? 'VERIFIED HMAC-SHA256 SEAL' : 'IMMUTABLE LEDGER SEAL'} (${shortSeal})`,
+      36.5,
+      qrY + 17.5
+    );
+  }
 
   // 7. Gold Bottom Divider & Footer Disclaimers
-  const footY = 196;
+  const footY = Math.max(193, qrY + 28.5);
   doc.setDrawColor(200, 138, 20);
   doc.setLineWidth(0.4);
-  doc.line(10, footY - 3, 138, footY - 3);
+  doc.line(10, footY - 3.2, 138, footY - 3.2);
 
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(6.6);
   doc.setTextColor(92, 114, 101);
-  doc.text('Issued by Success Allies • Keep this receipt for your records', 10, footY + 1);
+  doc.text(
+    `Issued by Success Allies (${receipt.issuedByName || 'Treasurer'}) • Keep this receipt for your records`,
+    10,
+    footY + 0.8
+  );
 
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(6.6);
   doc.setTextColor(14, 107, 56);
-  doc.text('A QR scan alone is not proof of payment. Verify status in the official portal.', 10, footY + 5);
+  doc.text('A QR scan alone is not proof of payment. Verify status in the official portal.', 10, footY + 4.8);
 
   doc.save(`Success-Allies-Receipt-${receipt.receiptNumber}.pdf`);
 }
@@ -308,49 +494,171 @@ export async function exportLoanDisbursementReceiptPdf(params: {
   treasurerName: string;
 }): Promise<void> {
   const { jsPDF } = await import('jspdf');
-  const doc = new jsPDF({ unit: 'mm', format: 'a5' });
-  let y = addBrandHeader(
-    doc,
-    'OFFICIAL LOAN DISBURSEMENT RECEIPT',
-    `Receipt No: ${params.receiptNumber}  |  Disbursed: ${params.disbursedDate}`
-  );
+  const doc = new jsPDF({ unit: 'mm', format: 'a5' }); // 148 x 210 mm
 
-  doc.setDrawColor(14, 107, 56);
-  doc.rect(14, y, 120, 92);
+  const verifyPayload =
+    typeof window !== 'undefined' && window.location?.origin
+      ? `${window.location.origin}/verify?receipt=${encodeURIComponent(params.receiptNumber)}&tx=${encodeURIComponent(
+          params.disbursementRef
+        )}&amt=${Math.round(params.disbursedAmountKes)}`
+      : `https://success-allies-2026-za.web.app/verify?receipt=${encodeURIComponent(params.receiptNumber)}`;
 
-  const rows: Array<[string, string]> = [
-    ['Borrower Name', params.loan.memberName],
-    ['Member Code', params.memberCode || 'Verified Member'],
-    ['Loan Reference ID', params.loan.id || 'N/A'],
-    ['Disbursed Principal', formatKes(params.disbursedAmountKes)],
-    ['Interest Policy', `${params.loan.interestRatePercent || 3}% / mo reducing balance`],
-    ['Repayment Plan', `${params.loan.repaymentFrequency || 'monthly'} (${formatKes(params.loan.nextInstallmentKes || params.loan.proposedInstallmentKes || params.disbursedAmountKes)})`],
-    ['First / Next Due Date', params.loan.nextDueDate || params.loan.dueDate || 'As agreed'],
-    ['Payout Reference', params.disbursementRef],
-    ['Issued By (Treasurer)', params.treasurerName],
-  ];
+  const [watermarkUrl, headerLogoUrl, qrDataUrl] = await Promise.all([
+    loadCircularReceiptLogoDataUrl({ opacity: 0.08, goldRing: false }),
+    loadCircularReceiptLogoDataUrl({ opacity: 1.0, goldRing: true }),
+    generateReceiptQrDataUrl(verifyPayload).catch(() => null),
+  ]);
 
-  let ry = y + 8;
-  for (const [label, val] of rows) {
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(8.3);
-    doc.setTextColor(75, 94, 82);
-    doc.text(label, 18, ry);
-    doc.setFont('helvetica', 'normal');
-    doc.setTextColor(20, 35, 27);
-    doc.text(String(val).slice(0, 44), 66, ry);
-    ry += 9;
+  // 1. Forest Green Header + Circular Gold-Ringed Logo + Gold Accent Bar
+  doc.setFillColor(14, 107, 56);
+  doc.rect(0, 0, 148, 24, 'F');
+  doc.setFillColor(200, 138, 20);
+  doc.rect(0, 24, 148, 1.3, 'F');
+
+  if (headerLogoUrl) {
+    doc.addImage(headerLogoUrl, 'PNG', 9, 3.2, 17.6, 17.6);
   }
 
-  y += 100;
-  doc.setFont('helvetica', 'italic');
-  doc.setFontSize(7.8);
-  doc.setTextColor(95, 108, 100);
-  const notice = doc.splitTextToSize(
-    'This official receipt confirms loan payout recorded in the Success Allies portal ledger. Simple reducing-balance interest accrues only on remaining principal.',
-    120
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(15.5);
+  doc.setTextColor(255, 255, 255);
+  doc.text('SUCCESS ALLIES', 30, 11.8);
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8.2);
+  doc.setTextColor(235, 248, 240);
+  doc.text('OFFICIAL LOAN DISBURSEMENT RECEIPT', 30, 17.6);
+
+  // 2. Confirmed Status Banner
+  doc.setFillColor(244, 249, 245);
+  doc.setDrawColor(14, 107, 56);
+  doc.roundedRect(10, 28, 128, 6.8, 1.5, 1.5, 'FD');
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(7.4);
+  doc.setTextColor(14, 107, 56);
+  doc.text('CONFIRMED & VALID • OFFICIAL LOAN DISBURSEMENT RECEIPT', 74, 32.5, { align: 'center' });
+
+  // 3. Details Heading & Gold Rule
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(9.5);
+  doc.setTextColor(14, 107, 56);
+  doc.text('DISBURSEMENT DETAILS', 10, 41);
+
+  doc.setDrawColor(200, 138, 20);
+  doc.setLineWidth(0.45);
+  doc.line(10, 42.5, 138, 42.5);
+
+  // Centered Translucent Success Allies Watermark
+  if (watermarkUrl) {
+    doc.addImage(watermarkUrl, 'PNG', 41, 66, 66, 66);
+  }
+
+  const fields: Array<{ label: string; val: string; color?: [number, number, number] }> = [
+    { label: 'DISBURSEMENT RECEIPT NUMBER', val: params.receiptNumber },
+    { label: 'DISBURSED DATE (EAST AFRICA TIME)', val: `${params.disbursedDate} • EAT` },
+    { label: 'BORROWER FULL NAME', val: params.loan.memberName.toUpperCase() },
+    { label: 'MEMBER ID', val: params.memberCode || 'Verified Member' },
+    { label: 'LOAN REFERENCE & POLICY', val: `${params.loan.id || 'N/A'} • ${params.loan.interestRatePercent || 3}% / mo reducing balance` },
+    {
+      label: 'REPAYMENT PLAN & FIRST / NEXT DUE DATE',
+      val: `${params.loan.repaymentFrequency || 'monthly'} (${formatKes(
+        params.loan.nextInstallmentKes || params.loan.proposedInstallmentKes || params.disbursedAmountKes
+      )}) • Due ${params.loan.nextDueDate || params.loan.dueDate || 'As agreed'}`,
+    },
+    { label: 'PAYOUT REFERENCE CODE', val: params.disbursementRef },
+    { label: 'DISBURSEMENT STATUS', val: 'DISBURSED & POSTED TO LEDGER', color: [14, 107, 56] },
+  ];
+
+  let fy = 47.4;
+  for (const field of fields) {
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(6.4);
+    doc.setTextColor(92, 114, 101);
+    doc.text(field.label, 10, fy);
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(field.label === 'DISBURSEMENT RECEIPT NUMBER' ? 9.5 : 8.1);
+    if (field.color) {
+      doc.setTextColor(field.color[0], field.color[1], field.color[2]);
+    } else {
+      doc.setTextColor(20, 35, 27);
+    }
+    doc.text(String(field.val).slice(0, 62), 10, fy + 3.7);
+    fy += 8.8;
+  }
+
+  // 5. Mint Amount Disbursed Box
+  const amountBoxY = fy + 0.4;
+  doc.setFillColor(242, 248, 244);
+  doc.setDrawColor(193, 224, 205);
+  doc.setLineWidth(0.4);
+  doc.roundedRect(10, amountBoxY, 128, 17.5, 2, 2, 'FD');
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(7.0);
+  doc.setTextColor(14, 107, 56);
+  doc.text('AMOUNT DISBURSED', 14, amountBoxY + 4.7);
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(16.5);
+  doc.setTextColor(20, 35, 27);
+  doc.text(
+    `KSh ${params.disbursedAmountKes.toLocaleString('en-KE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`,
+    14,
+    amountBoxY + 12.4
   );
-  doc.text(notice, 14, y);
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8.8);
+  doc.setTextColor(75, 94, 82);
+  doc.text('KES', 127, amountBoxY + 12.4);
+
+  // 6. Crisp Unboxed QR Code & Portal Verification Note
+  const qrY = amountBoxY + 22;
+  if (qrDataUrl) {
+    doc.addImage(qrDataUrl, 'PNG', 10, qrY, 23, 23);
+  }
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(7.8);
+  doc.setTextColor(14, 107, 56);
+  doc.text('OFFICIAL LEDGER RECORD', 36.5, qrY + 4.2);
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(6.6);
+  doc.setTextColor(75, 94, 82);
+  doc.text(
+    'This official receipt confirms loan payout recorded in the Success Allies portal ledger.',
+    36.5,
+    qrY + 8.6
+  );
+  doc.text(
+    'Simple reducing-balance interest accrues only on remaining unpaid principal.',
+    36.5,
+    qrY + 12.4
+  );
+  doc.setFont('helvetica', 'bold');
+  doc.setTextColor(14, 107, 56);
+  doc.text(`Issued by Treasurer: ${params.treasurerName}`, 36.5, qrY + 17.5);
+
+  // 7. Gold Bottom Divider & Official Disclaimer
+  const footY = Math.max(193, qrY + 28.5);
+  doc.setDrawColor(200, 138, 20);
+  doc.setLineWidth(0.4);
+  doc.line(10, footY - 3.2, 138, footY - 3.2);
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(6.6);
+  doc.setTextColor(92, 114, 101);
+  doc.text(
+    `Issued by Success Allies (${params.treasurerName}) • Keep this receipt for your records`,
+    10,
+    footY + 0.8
+  );
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(6.6);
+  doc.setTextColor(14, 107, 56);
+  doc.text('Verify loan balances and repayment schedules directly in your official portal.', 10, footY + 4.8);
 
   doc.save(`Success-Allies-Loan-Disbursement-${params.receiptNumber}.pdf`);
 }
@@ -360,12 +668,15 @@ export async function exportLoanClearanceCertificatePdf(
 ): Promise<void> {
   const { jsPDF } = await import('jspdf');
   const doc = new jsPDF({ unit: 'mm', format: 'a4' });
+  const { headerLogoUrl, watermarkUrl } = await loadBrandAssetsForPdf();
 
-  let y = addBrandHeader(
+  let y = addBrandedPageHeaderAndWatermark({
     doc,
-    'OFFICIAL LOAN CLEARANCE CERTIFICATE',
-    `Certificate Ref: ${cert.certificateNumber}  |  Clearance Date: ${cert.clearanceDate}${cert.isReissue ? '  |  AUTHORIZED REISSUE' : ''}`
-  );
+    title: 'OFFICIAL LOAN CLEARANCE CERTIFICATE',
+    subtitle: `Certificate Ref: ${cert.certificateNumber}  |  Clearance Date: ${cert.clearanceDate}${cert.isReissue ? '  |  AUTHORIZED REISSUE' : ''}`,
+    headerLogoUrl,
+    watermarkUrl,
+  });
 
   // Outer formal certificate frame
   doc.setDrawColor(200, 138, 20);
@@ -443,6 +754,7 @@ export async function exportLoanClearanceCertificatePdf(
   );
   doc.text(foot, 22, y);
 
+  addBrandedPageFooter(doc, `Success Allies Official Loan Clearance Certificate • ${cert.certificateNumber}`);
   doc.save(`Success-Allies-Loan-Clearance-${cert.certificateNumber}.pdf`);
 }
 
@@ -451,12 +763,15 @@ export async function exportMembershipApplicationPdf(
 ): Promise<void> {
   const { jsPDF } = await import('jspdf');
   const doc = new jsPDF({ unit: 'mm', format: 'a4' });
+  const { headerLogoUrl, watermarkUrl } = await loadBrandAssetsForPdf();
 
-  let y = addBrandHeader(
+  let y = addBrandedPageHeaderAndWatermark({
     doc,
-    'PROSPECTIVE MEMBERSHIP APPLICATION RECORD',
-    `Applicant: ${app.fullName}  |  Status: ${app.status.replace(/_/g, ' ').toUpperCase()}`
-  );
+    title: 'PROSPECTIVE MEMBERSHIP APPLICATION RECORD',
+    subtitle: `Applicant: ${app.fullName}  |  Status: ${app.status.replace(/_/g, ' ').toUpperCase()}`,
+    headerLogoUrl,
+    watermarkUrl,
+  });
 
   const rows: Array<[string, string]> = [
     ['Applicant Full Name', app.fullName],
@@ -532,6 +847,7 @@ export async function exportMembershipApplicationPdf(
   );
 
   const safeSlug = app.fullName.trim().replace(/[^a-zA-Z0-9]+/g, '-').slice(0, 32) || 'Applicant';
+  addBrandedPageFooter(doc, `Success Allies Membership Application • ${app.fullName}`);
   doc.save(`Success-Allies-Application-${safeSlug}.pdf`);
 }
 
@@ -547,7 +863,14 @@ export async function exportStatementPdf(params: {
 }): Promise<void> {
   const { jsPDF } = await import('jspdf');
   const doc = new jsPDF({ unit: 'mm', format: 'a4' });
-  let y = addBrandHeader(doc, params.title, `Period: ${params.dateRangeLabel}  |  Currency: KES`);
+  const { headerLogoUrl, watermarkUrl } = await loadBrandAssetsForPdf();
+  let y = addBrandedPageHeaderAndWatermark({
+    doc,
+    title: params.title,
+    subtitle: `Period: ${params.dateRangeLabel}  |  Currency: KES`,
+    headerLogoUrl,
+    watermarkUrl,
+  });
 
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(10);
@@ -585,8 +908,11 @@ export async function exportStatementPdf(params: {
   doc.setTextColor(20, 35, 27);
 
   for (const tx of params.transactions) {
-    if (y > 276) {
+    if (y > 272) {
       doc.addPage();
+      if (watermarkUrl) {
+        doc.addImage(watermarkUrl, 'PNG', 57.75, 107.25, 94.5, 94.5);
+      }
       y = 20;
     }
     const sign = tx.direction === 'credit' ? '+' : '-';
@@ -598,6 +924,10 @@ export async function exportStatementPdf(params: {
     y += 5.5;
   }
 
+  addBrandedPageFooter(
+    doc,
+    `Success Allies Official Financial Statement • Derived from Posted Ledger • Period: ${params.dateRangeLabel}`
+  );
   doc.save(`Success-Allies-Statement-${params.dateRangeLabel.replace(/\s+/g, '_')}.pdf`);
 }
 
@@ -876,11 +1206,15 @@ export async function buildUserManualPdfDoc(options?: {
     : '';
   const generatedDate = new Date().toISOString().slice(0, 10);
 
-  let y = addBrandHeader(
+  const { headerLogoUrl, watermarkUrl } = await loadBrandAssetsForPdf();
+
+  let y = addBrandedPageHeaderAndWatermark({
     doc,
-    'OFFICIAL PORTAL, 7:00 PM MEETING REMINDER & SAVA USER MANUAL',
-    `${roleText}Live Portal: https://success-allies-2026-za.web.app/  |  Updated: ${generatedDate}`
-  );
+    title: 'OFFICIAL PORTAL, 7:00 PM MEETING REMINDER & SAVA USER MANUAL',
+    subtitle: `${roleText}Live Portal: https://success-allies-2026-za.web.app/  |  Updated: ${generatedDate}`,
+    headerLogoUrl,
+    watermarkUrl,
+  });
 
   const ensureSpace = (neededMm: number) => {
     if (y + neededMm > maxY) {
@@ -1035,11 +1369,14 @@ export async function exportContributionStandingsPdf(params: {
 }): Promise<void> {
   const { jsPDF } = await import('jspdf');
   const doc = new jsPDF({ unit: 'mm', format: 'a4' });
-  let y = addBrandHeader(
+  const { headerLogoUrl, watermarkUrl } = await loadBrandAssetsForPdf();
+  let y = addBrandedPageHeaderAndWatermark({
     doc,
-    params.title,
-    `Period: ${params.periodLabel}  |  Target: ${formatKes(params.targetKes)}  |  Currency: KES`
-  );
+    title: params.title,
+    subtitle: `Period: ${params.periodLabel}  |  Target: ${formatKes(params.targetKes)}  |  Currency: KES`,
+    headerLogoUrl,
+    watermarkUrl,
+  });
 
   const paidCount = params.rows.filter((r) => r.missingAmountKes <= 0).length;
   const unpaidCount = params.rows.length - paidCount;
@@ -1078,8 +1415,11 @@ export async function exportContributionStandingsPdf(params: {
   doc.setFontSize(8.5);
 
   for (const row of params.rows) {
-    if (y > 276) {
+    if (y > 272) {
       doc.addPage();
+      if (watermarkUrl) {
+        doc.addImage(watermarkUrl, 'PNG', 57.75, 107.25, 94.5, 94.5);
+      }
       y = 20;
     }
     doc.setTextColor(20, 35, 27);
@@ -1095,6 +1435,7 @@ export async function exportContributionStandingsPdf(params: {
     y += 5.8;
   }
 
+  addBrandedPageFooter(doc, `Success Allies Contribution Standings • Period: ${params.periodLabel}`);
   const safeSlug = params.periodLabel.replace(/[^a-zA-Z0-9_-]+/g, '_').slice(0, 40) || 'standings';
   doc.save(`Success-Allies-Paid-Unpaid-${safeSlug}.pdf`);
 }

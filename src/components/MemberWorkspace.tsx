@@ -101,6 +101,7 @@ import {
   assistedUssdPaymentProvider,
   PAYMENT_PREPARING_MESSAGE,
 } from '../lib/paymentProviders';
+import { MemberAvatar } from './MemberAvatar';
 import {
   buildTriLingualLoanExplanation,
   computeSavaSixMonthSmsLoanRating,
@@ -256,6 +257,7 @@ export function MemberWorkspace({
   const [checkInErr, setCheckInErr] = useState('');
   const [checkInApologyOpen, setCheckInApologyOpen] = useState(false);
   const [checkInApologyText, setCheckInApologyText] = useState('');
+  const [showSampleReceipt, setShowSampleReceipt] = useState(false);
 
   // Member Payment Initiation & Verification Modal State
   const [payModalOpen, setPayModalOpen] = useState(false);
@@ -1486,6 +1488,41 @@ export function MemberWorkspace({
 
       {activeSubTab === 'overview' && (
         <div className="space-y-6">
+          <div className="bg-white dark:bg-[#18271D] border border-[#DCE5DC] dark:border-[#2A3D30] rounded-xl p-4 sm:p-5 flex flex-wrap items-center justify-between gap-4">
+            <div className="flex items-center gap-3.5 min-w-0">
+              <MemberAvatar
+                src={currentUser.profilePictureUrl}
+                name={currentUser.displayName}
+                size="lg"
+              />
+              <div className="min-w-0">
+                <div className="font-display text-base sm:text-lg font-bold text-[#14231B] dark:text-[#EAF2EC] truncate">
+                  Welcome back, {currentUser.displayName}
+                </div>
+                <div className="text-xs text-[#4B5E52] dark:text-[#9DB0A2] flex flex-wrap items-center gap-2 mt-0.5">
+                  <span className="font-mono-num font-semibold text-[#0E6B38] dark:text-[#6EE7A0]">
+                    {currentUser.memberCode}
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span className="capitalize">{currentUser.role.replace(/_/g, ' ')}</span>
+                  {currentUser.joinedDate && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span>Joined {currentUser.joinedDate}</span>
+                    </>
+                  )}
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={onOpenProfile}
+              className="px-3 py-2 min-h-[38px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-[#FAFAF8] dark:bg-[#132018] hover:bg-[#F3F6F3] dark:hover:bg-[#223528] text-xs font-semibold text-[#0E6B38] dark:text-[#6EE7A0] cursor-pointer shrink-0"
+            >
+              {currentUser.profilePictureUrl ? 'Update Photo & Profile' : 'Add Profile Photo'}
+            </button>
+          </div>
+
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             <div className="bg-white dark:bg-[#18271D] border border-[#DCE5DC] dark:border-[#2A3D30] rounded-xl p-5">
               <div className="flex items-center justify-between text-xs text-[#4B5E52] dark:text-[#9DB0A2]">
@@ -2810,8 +2847,53 @@ export function MemberWorkspace({
             </div>
           </div>
           {myReceipts.length === 0 ? (
-            <div className="text-xs text-[#4B5E52] dark:text-[#9DB0A2] py-8 text-center border border-dashed border-[#DCE5DC] dark:border-[#2A3D30] rounded-lg">
-              No digital receipts issued to your account yet.
+            <div className="space-y-4">
+              <div className="text-xs text-[#4B5E52] dark:text-[#9DB0A2] py-8 px-4 text-center border border-dashed border-[#DCE5DC] dark:border-[#2A3D30] rounded-lg space-y-3">
+                <p>No digital receipts issued to your account yet.</p>
+                <button
+                  type="button"
+                  onClick={() => setShowSampleReceipt((prev) => !prev)}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-[#0E6B38]/40 dark:border-[#2D4F37] bg-[#F4F9F5] dark:bg-[#112317] text-[#0E6B38] dark:text-[#6EE7A0] text-xs font-bold hover:bg-[#E7F3EA] dark:hover:bg-[#183020] cursor-pointer transition-colors"
+                >
+                  <Receipt className="w-3.5 h-3.5" />
+                  {showSampleReceipt
+                    ? 'Hide Sample Official Receipt Format'
+                    : 'Preview Official Receipt Format (Sample Only)'}
+                </button>
+              </div>
+              {showSampleReceipt && (
+                <ReceiptPreviewCard
+                  isSampleDemo={true}
+                  groupConfig={groupConfig}
+                  receipt={{
+                    id: 'sample_demo_receipt',
+                    receiptNumber: 'SA-DEMO-2026-000184',
+                    transactionId: 'DEMO123456',
+                    memberUid: currentUser.uid,
+                    memberName: currentUser.displayName || 'SAMPLE MEMBER',
+                    memberCode: currentUser.memberCode || 'SA-MEM-DEMO-004',
+                    category: 'Weekly Contribution',
+                    paymentMethod: 'M-Pesa',
+                    mpesaReference: 'DEMO123456',
+                    amountKes: groupConfig.weeklyContributionKes || 200,
+                    growthSplitKes: Math.round(
+                      ((groupConfig.weeklyContributionKes || 200) * (groupConfig.growthPercentage || 25)) / 100
+                    ),
+                    savingsSplitKes:
+                      (groupConfig.weeklyContributionKes || 200) -
+                      Math.round(
+                        ((groupConfig.weeklyContributionKes || 200) * (groupConfig.growthPercentage || 25)) / 100
+                      ),
+                    storageAccountLabel: 'M-Shwari Holding Account',
+                    manualEntryNotice: '',
+                    issuedByUid: 'sample_demo',
+                    issuedByName: 'Official Treasurer',
+                    receiptDate: '2026-12-25',
+                    issuedAtEat: '25 Dec 2026 • 7:15 PM EAT',
+                    status: 'valid',
+                  }}
+                />
+              )}
             </div>
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">

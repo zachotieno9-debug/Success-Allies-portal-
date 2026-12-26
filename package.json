@@ -27,6 +27,7 @@
     "firebase": "^13.4.0",
     "firebase-admin": "^14.7.0",
     "jspdf": "^4.2.1",
+    "jsqr": "^1.4.0",
     "livekit-client": "^2.26.3",
     "livekit-server-sdk": "^2.21.0",
     "lucide-react": "^0.546.0",
