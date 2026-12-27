@@ -352,7 +352,11 @@ export async function syncApprovedMinuteToKb(params: {
   const nextVersion = existingData ? (existingData.version || 1) + 1 : 1;
 
   const oldChunksSnap = await getDocs(
-    query(collection(db, 'kbChunks'), where('docId', '==', kbDocId))
+    query(
+      collection(db, 'kbChunks'),
+      where('docId', '==', kbDocId),
+      where('category', '==', 'meetings')
+    )
   );
   if (!oldChunksSnap.empty) {
     const delBatch = writeBatch(db);
@@ -438,7 +442,11 @@ export async function archiveMinuteKbIfExists(minuteId: string): Promise<void> {
   if (!existingSnap.exists()) return;
 
   const chunksSnap = await getDocs(
-    query(collection(db, 'kbChunks'), where('docId', '==', kbDocId))
+    query(
+      collection(db, 'kbChunks'),
+      where('docId', '==', kbDocId),
+      where('category', '==', 'meetings')
+    )
   );
   const batch = writeBatch(db);
   batch.update(kbDocRef, {

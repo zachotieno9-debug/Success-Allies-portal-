@@ -1322,6 +1322,134 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isValidUssdActiveLoanMap(active) {
+      return active is map &&
+        active.keys().hasAll([
+          'hasDueLoan', 'loanBalance', 'interestRate', 'repaymentPeriod', 'status', 'loanHistory'
+        ]) &&
+        active.keys().hasOnly([
+          'hasDueLoan', 'loanBalance', 'interestRate', 'repaymentPeriod', 'status', 'loanHistory'
+        ]) &&
+        active.hasDueLoan is bool &&
+        active.loanBalance is number && active.loanBalance >= 0 && active.loanBalance <= 10000000 &&
+        active.interestRate is number && active.interestRate >= 0 && active.interestRate <= 100 &&
+        active.repaymentPeriod is string && active.repaymentPeriod.size() <= 60 &&
+        active.status is string && active.status.size() <= 40 &&
+        active.loanHistory is list && active.loanHistory.size() <= 25;
+    }
+
+    function isValidUssdProfileSummary(data, userId) {
+      return data.keys().hasAll([
+          'uid', 'memberName', 'memberCode', 'greeting', 'ussdCodes',
+          'savingsBalance', 'remainingBalance', 'totalContributedKes',
+          'netFinesOwedKes', 'outstandingLoanKes', 'loanRating', 'loanRatingScore',
+          'loanLimit', 'futureEstimatedLoanLimit', 'isLoanProgrammeActive',
+          'loanActivationDateIso', 'loanLimitInstructions', 'activeLoan',
+          'asOfDateIso', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid', 'memberName', 'memberCode', 'greeting', 'ussdCodes',
+          'savingsBalance', 'remainingBalance', 'totalContributedKes',
+          'netFinesOwedKes', 'outstandingLoanKes', 'loanRating', 'loanRatingScore',
+          'loanLimit', 'futureEstimatedLoanLimit', 'isLoanProgrammeActive',
+          'loanActivationDateIso', 'loanLimitInstructions', 'activeLoan',
+          'asOfDateIso', 'updatedAt'
+        ]) &&
+        data.uid == userId &&
+        data.memberName is string && data.memberName.size() >= 1 && data.memberName.size() <= 80 &&
+        data.memberCode is string && data.memberCode.size() <= 32 &&
+        data.greeting is string && data.greeting.size() >= 1 && data.greeting.size() <= 160 &&
+        data.ussdCodes is list && data.ussdCodes.size() >= 1 && data.ussdCodes.size() <= 4 &&
+        data.savingsBalance is number && data.savingsBalance >= 0 && data.savingsBalance <= 100000000 &&
+        data.remainingBalance is number && data.remainingBalance >= 0 && data.remainingBalance <= 100000000 &&
+        data.totalContributedKes is number && data.totalContributedKes >= 0 && data.totalContributedKes <= 100000000 &&
+        data.netFinesOwedKes is number && data.netFinesOwedKes >= 0 && data.netFinesOwedKes <= 10000000 &&
+        data.outstandingLoanKes is number && data.outstandingLoanKes >= 0 && data.outstandingLoanKes <= 10000000 &&
+        data.loanRating is string && data.loanRating.size() >= 1 && data.loanRating.size() <= 80 &&
+        data.loanRatingScore is number && data.loanRatingScore >= 0 && data.loanRatingScore <= 100 &&
+        data.loanLimit is number && data.loanLimit >= 0 && data.loanLimit <= 10000000 &&
+        data.futureEstimatedLoanLimit is number && data.futureEstimatedLoanLimit >= 0 && data.futureEstimatedLoanLimit <= 10000000 &&
+        data.isLoanProgrammeActive is bool &&
+        data.loanActivationDateIso is string && data.loanActivationDateIso.size() == 10 &&
+        data.loanLimitInstructions is string && data.loanLimitInstructions.size() >= 1 && data.loanLimitInstructions.size() <= 600 &&
+        isValidUssdActiveLoanMap(data.activeLoan) &&
+        isValidDateString(data.asOfDateIso, 10, 10) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidUssdTransaction(data, txId, userId) {
+      return data.keys().hasAll([
+          'txId', 'memberUid', 'memberName', 'category', 'amountKes',
+          'defaultAmountKes', 'isCustomAmount', 'mpesaReference', 'notes',
+          'ussdCode', 'source', 'status', 'reviewedByUid', 'reviewedByName',
+          'reviewNote', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'txId', 'memberUid', 'memberName', 'category', 'amountKes',
+          'defaultAmountKes', 'isCustomAmount', 'mpesaReference', 'notes',
+          'ussdCode', 'source', 'status', 'reviewedByUid', 'reviewedByName',
+          'reviewNote', 'createdAt', 'updatedAt'
+        ]) &&
+        data.txId == txId &&
+        data.memberUid == userId &&
+        data.memberName is string && data.memberName.size() >= 1 && data.memberName.size() <= 80 &&
+        data.category in [
+          'Weekly Contribution',
+          'Inattendance Penalty Fee',
+          'Late Penalty Fee',
+          'Full Loan Repayment',
+          'Partial Loan Repayment'
+        ] &&
+        data.amountKes is number && data.amountKes > 0 && data.amountKes <= 1000000 &&
+        (data.category != 'Inattendance Penalty Fee' || data.amountKes == 100) &&
+        (data.category != 'Late Penalty Fee' || data.amountKes == 50) &&
+        data.defaultAmountKes is number && data.defaultAmountKes >= 0 && data.defaultAmountKes <= 1000000 &&
+        data.isCustomAmount is bool &&
+        data.mpesaReference is string && data.mpesaReference.size() <= 40 &&
+        data.notes is string && data.notes.size() <= 240 &&
+        data.ussdCode in ['*254*26#', '#2026#'] &&
+        data.source == 'ally_member_ussd' &&
+        data.status in ['pending_verification', 'verified', 'rejected'] &&
+        data.reviewedByUid is string && data.reviewedByUid.size() <= 128 &&
+        data.reviewedByName is string && data.reviewedByName.size() <= 80 &&
+        data.reviewNote is string && data.reviewNote.size() <= 240 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidUssdLoanRequest(data, reqId, userId) {
+      return data.keys().hasAll([
+          'reqId', 'memberUid', 'memberName', 'requestedAmount',
+          'loanLimitAtSubmission', 'repaymentPeriodMonths', 'interestRatePercent',
+          'purpose', 'ussdCode', 'source', 'status', 'loanActivationDateIso',
+          'reviewedByUid', 'reviewedByName', 'reviewNote', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'reqId', 'memberUid', 'memberName', 'requestedAmount',
+          'loanLimitAtSubmission', 'repaymentPeriodMonths', 'interestRatePercent',
+          'purpose', 'ussdCode', 'source', 'status', 'loanActivationDateIso',
+          'reviewedByUid', 'reviewedByName', 'reviewNote', 'createdAt', 'updatedAt'
+        ]) &&
+        data.reqId == reqId &&
+        data.memberUid == userId &&
+        data.memberName is string && data.memberName.size() >= 1 && data.memberName.size() <= 80 &&
+        data.requestedAmount is number && data.requestedAmount > 0 && data.requestedAmount <= 10000000 &&
+        data.loanLimitAtSubmission is number && data.loanLimitAtSubmission > 0 && data.loanLimitAtSubmission <= 10000000 &&
+        data.requestedAmount <= data.loanLimitAtSubmission &&
+        data.repaymentPeriodMonths is number && data.repaymentPeriodMonths >= 1 && data.repaymentPeriodMonths <= 12 &&
+        data.interestRatePercent is number && data.interestRatePercent >= 0 && data.interestRatePercent <= 20 &&
+        data.purpose is string && data.purpose.size() >= 1 && data.purpose.size() <= 240 &&
+        data.ussdCode in ['*254*26#', '#2026#'] &&
+        data.source == 'ally_member_ussd' &&
+        data.status in ['pending_committee_review', 'approved', 'rejected'] &&
+        isValidDateString(data.loanActivationDateIso, 10, 10) &&
+        data.reviewedByUid is string && data.reviewedByUid.size() <= 128 &&
+        data.reviewedByName is string && data.reviewedByName.size() <= 80 &&
+        data.reviewNote is string && data.reviewNote.size() <= 240 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
     // -------------------------------------------------------------------------
     // Collection Match Blocks
     // -------------------------------------------------------------------------
@@ -1420,6 +1548,94 @@ service cloud.firestore {
           incoming().userId == existing().userId &&
           incoming().createdAt == existing().createdAt &&
           incoming().updatedAt == request.time;
+      }
+
+      // 1D. Additive AllyMember USSD Real-Time Profile Summary (*254*26# and #2026#)
+      match /ussdProfile/summary {
+        allow get, list: if isValidId(userId) &&
+          (isOwner(userId) || isFinanceOfficer());
+
+        allow create, update: if isValidId(userId) &&
+          isApprovedUser() &&
+          isOwner(userId) &&
+          isValidUssdProfileSummary(incoming(), userId) &&
+          (request.time >= timestamp.date(2027, 10, 26) || incoming().loanLimit == 0) &&
+          incoming().updatedAt == request.time;
+
+        allow delete: if false;
+      }
+
+      // 1E. Additive AllyMember USSD Background Payment Logs
+      match /ussdTransactions/{txId} {
+        allow get, list: if isValidId(userId) &&
+          (isOwner(userId) || isFinanceOfficer());
+
+        allow create: if isValidId(userId) &&
+          isValidId(txId) &&
+          isApprovedUser() &&
+          isOwner(userId) &&
+          isValidUssdTransaction(incoming(), txId, userId) &&
+          incoming().status == 'pending_verification' &&
+          incoming().reviewedByUid == '' &&
+          incoming().reviewedByName == '' &&
+          incoming().reviewNote == '' &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time;
+
+        allow update: if isValidId(userId) &&
+          isValidId(txId) &&
+          isFinanceOfficer() &&
+          isValidUssdTransaction(incoming(), txId, userId) &&
+          incoming().txId == existing().txId &&
+          incoming().memberUid == existing().memberUid &&
+          incoming().category == existing().category &&
+          incoming().amountKes == existing().amountKes &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'status', 'reviewedByUid', 'reviewedByName', 'reviewNote', 'updatedAt'
+          ]);
+
+        allow delete: if false;
+      }
+
+      // 1F. Additive AllyMember USSD Loan Requests (Strictly gated until 26 Oct 2027)
+      match /ussdLoanRequests/{reqId} {
+        allow get, list: if isValidId(userId) &&
+          (isOwner(userId) || isFinanceOfficer());
+
+        allow create: if isValidId(userId) &&
+          isValidId(reqId) &&
+          isApprovedUser() &&
+          isOwner(userId) &&
+          request.time >= timestamp.date(2027, 10, 26) &&
+          exists(/databases/$(database)/documents/users/$(userId)/ussdProfile/summary) &&
+          get(/databases/$(database)/documents/users/$(userId)/ussdProfile/summary).data.loanLimit > 0 &&
+          isValidUssdLoanRequest(incoming(), reqId, userId) &&
+          incoming().loanLimitAtSubmission == get(/databases/$(database)/documents/users/$(userId)/ussdProfile/summary).data.loanLimit &&
+          incoming().requestedAmount <= get(/databases/$(database)/documents/users/$(userId)/ussdProfile/summary).data.loanLimit &&
+          incoming().status == 'pending_committee_review' &&
+          incoming().reviewedByUid == '' &&
+          incoming().reviewedByName == '' &&
+          incoming().reviewNote == '' &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time;
+
+        allow update: if isValidId(userId) &&
+          isValidId(reqId) &&
+          (isChairperson() || isAdmin()) &&
+          isValidUssdLoanRequest(incoming(), reqId, userId) &&
+          incoming().reqId == existing().reqId &&
+          incoming().memberUid == existing().memberUid &&
+          incoming().requestedAmount == existing().requestedAmount &&
+          incoming().loanLimitAtSubmission == existing().loanLimitAtSubmission &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'status', 'reviewedByUid', 'reviewedByName', 'reviewNote', 'updatedAt'
+          ]);
+
+        allow delete: if false;
       }
     }
 
@@ -2074,51 +2290,107 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // 14. SAVA Approved Knowledge Base Documents (Strictly Web Admin Only)
+    // 14. SAVA Approved Knowledge Base Documents (Admin Full Access; Chairperson Minute-Sync Only)
     match /kbDocuments/{docId} {
-      allow get: if isValidId(docId) && isAdmin();
-      allow list: if isAdmin() && existing().approvalStatus in ['draft', 'approved', 'archived'];
+      allow get: if isValidId(docId) && (
+        isAdmin() ||
+        (isChairperson() && docId.matches('^minute_[a-zA-Z0-9_\\-]+$'))
+      );
+      allow list: if (isAdmin() || (isChairperson() && existing().category == 'meetings')) &&
+        existing().approvalStatus in ['draft', 'approved', 'archived'];
 
       allow create: if isVerified() && isValidId(docId) &&
-        isAdmin() &&
         isValidKbDocument(incoming()) &&
         incoming().createdByUid == request.auth.uid &&
         incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          (
+            isChairperson() &&
+            docId.matches('^minute_[a-zA-Z0-9_\\-]+$') &&
+            incoming().category == 'meetings' &&
+            incoming().approvalStatus == 'approved' &&
+            incoming().visibility == 'member_approved' &&
+            incoming().approvedByUid == request.auth.uid
+          )
+        );
 
       allow update: if isVerified() && isValidId(docId) &&
-        isAdmin() &&
         isValidKbDocument(incoming()) &&
         incoming().createdByUid == existing().createdByUid &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
-        incoming().version >= existing().version;
+        incoming().version >= existing().version && (
+          isAdmin() ||
+          (
+            isChairperson() &&
+            docId.matches('^minute_[a-zA-Z0-9_\\-]+$') &&
+            existing().category == 'meetings' &&
+            incoming().category == 'meetings' &&
+            incoming().visibility in ['member_approved', 'public'] &&
+            incoming().approvalStatus in ['approved', 'archived'] && (
+              incoming().approvedByUid == request.auth.uid ||
+              (
+                incoming().approvalStatus == 'archived' &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['approvalStatus', 'updatedAt'])
+              )
+            )
+          )
+        );
 
       allow delete: if isVerified() && isValidId(docId) && isAdmin();
     }
 
-    // 15. SAVA Indexed Knowledge Chunks (Admin Manages; Approved Members Read Approved Only)
+    // 15. SAVA Indexed Knowledge Chunks (Admin Manages; Chairperson Minute-Sync Only; Approved Members Read Approved Only)
     match /kbChunks/{chunkId} {
       allow get: if isValidId(chunkId) && (
         isAdmin() ||
+        (isChairperson() && existing().category == 'meetings') ||
         (isApprovedUser() && existing().approvalStatus == 'approved' && existing().visibility in ['public', 'member_approved'])
       );
 
       allow list: if isAdmin() ||
+        (isChairperson() && existing().category == 'meetings') ||
         (isApprovedUser() && existing().approvalStatus == 'approved' && existing().visibility in ['public', 'member_approved']);
 
       allow create: if isVerified() && isValidId(chunkId) &&
-        isAdmin() &&
         isValidKbChunk(incoming()) &&
-        incoming().updatedAt == request.time;
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          (
+            isChairperson() &&
+            chunkId.matches('^minute_[a-zA-Z0-9_\\-]+_c[0-9]+$') &&
+            incoming().docId.matches('^minute_[a-zA-Z0-9_\\-]+$') &&
+            incoming().category == 'meetings' &&
+            incoming().visibility == 'member_approved' &&
+            incoming().approvalStatus == 'approved'
+          )
+        );
 
       allow update: if isVerified() && isValidId(chunkId) &&
-        isAdmin() &&
         isValidKbChunk(incoming()) &&
         incoming().docId == existing().docId &&
-        incoming().updatedAt == request.time;
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          (
+            isChairperson() &&
+            chunkId.matches('^minute_[a-zA-Z0-9_\\-]+_c[0-9]+$') &&
+            existing().category == 'meetings' &&
+            incoming().category == 'meetings' &&
+            incoming().visibility in ['member_approved', 'public'] &&
+            incoming().approvalStatus in ['approved', 'archived']
+          )
+        );
 
-      allow delete: if isVerified() && isValidId(chunkId) && isAdmin();
+      allow delete: if isVerified() && isValidId(chunkId) && (
+        isAdmin() ||
+        (
+          isChairperson() &&
+          chunkId.matches('^minute_[a-zA-Z0-9_\\-]+_c[0-9]+$') &&
+          existing().category == 'meetings' &&
+          existing().docId.matches('^minute_[a-zA-Z0-9_\\-]+$')
+        )
+      );
     }
 
     // 16. SAVA User Feedback & Unresolved Questions (Web Admin Manages Review)
@@ -2988,6 +3260,15 @@ service cloud.firestore {
         ]);
 
       allow delete: if false;
+    }
+
+    // 35. Additive CollectionGroup Read Rules for AllyMember USSD Committee/Finance Views
+    match /{path=**}/ussdTransactions/{txId} {
+      allow read: if isFinanceOfficer();
+    }
+
+    match /{path=**}/ussdLoanRequests/{reqId} {
+      allow read: if isFinanceOfficer();
     }
   }
 }

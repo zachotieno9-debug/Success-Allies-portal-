@@ -414,35 +414,28 @@ export function LandingPage({ onOpenAuth, onOpenPublicPage, onPreloadAuth }: Lan
                 </div>
               </div>
 
-              <div className="border border-[#DCE5DC] dark:border-[#2A3D30] rounded-xl p-6 bg-[#FAFAF8] dark:bg-[#18271D] flex flex-col justify-between gap-5">
+               <div className="border border-[#DCE5DC] dark:border-[#2A3D30] rounded-xl p-6 bg-[#FAFAF8] dark:bg-[#18271D] flex flex-col justify-between gap-5">
                 <div className="space-y-2">
                   <div className="flex items-center gap-2 text-xs font-semibold text-[#4B5E52] dark:text-[#9DB0A2]">
-                    <Smartphone className="w-4 h-4 text-[#0E6B38] dark:text-[#6EE7A0]" />
-                    <span>
-                      Android APK
-                      {allyMemberStatus.latestVersionName
-                        ? ` · v${allyMemberStatus.latestVersionName.replace(/^v/i, '')}`
-                        : ''}
-                    </span>
+                    <ShieldCheck className="w-4 h-4 text-[#0E6B38] dark:text-[#6EE7A0]" />
+                    <span>Secure Member Portal</span>
                   </div>
                   <h3 className="font-display text-lg font-bold text-[#14231B] dark:text-[#EAF2EC]">
-                    AllyMember App
+                    AllyMember Companion
                   </h3>
                   <p className="text-sm text-[#4B5E52] dark:text-[#9DB0A2] leading-relaxed">
-                    Translucent background *334# payment helper, exact button amount entry, fortnightly meeting alarms, and offline RSVP sync.
+                    Background USSD payment automation and meeting audio assistance. Available exclusively to authenticated approved members after sign-in.
                   </p>
                 </div>
                 <div className="pt-2">
-                  <a
-                    href={allyMemberStatus.apkUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    download="AllyMember.apk"
-                    className="inline-flex items-center gap-2 px-4 py-2 min-h-[40px] rounded-lg bg-[#0E6B38] hover:bg-[#0B572D] text-white text-xs font-semibold transition-colors"
+                  <button
+                    type="button"
+                    onClick={() => onOpenAuth('login')}
+                    className="inline-flex items-center gap-2 px-4 py-2 min-h-[40px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#142219] text-[#14231B] dark:text-[#EAF2EC] text-xs font-semibold hover:border-[#0E6B38] hover:text-[#0E6B38] dark:hover:text-[#6EE7A0] transition-colors cursor-pointer"
                   >
-                    <Download className="w-3.5 h-3.5" />
-                    Download AllyMember APK
-                  </a>
+                    <Lock className="w-3.5 h-3.5" />
+                    Sign In for Member Access
+                  </button>
                 </div>
               </div>
 

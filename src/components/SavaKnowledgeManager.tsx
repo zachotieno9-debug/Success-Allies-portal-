@@ -38,6 +38,7 @@ import {
   saveKbDocument,
 } from '../lib/kbService';
 import { chunkKnowledgeDocument } from '../lib/savaKnowledgeSeed';
+import { markExternalAppLaunchWindow } from '../lib/portalService';
 
 interface SavaKnowledgeManagerProps {
   currentUser: UserAccount;
@@ -592,12 +593,20 @@ export function SavaKnowledgeManager({ currentUser }: SavaKnowledgeManagerProps)
                 Only approved Public or Member-approved documents are indexed for SAVA answers.
               </p>
             </div>
-            <label className="inline-flex items-center gap-2 px-4 py-2 min-h-[42px] rounded-lg border border-[#0E6B38] text-[#0E6B38] dark:text-[#6EE7A0] dark:border-[#6EE7A0] text-xs font-semibold hover:bg-emerald-50 dark:hover:bg-emerald-950/30 cursor-pointer shrink-0">
+            <label
+              data-allow-background-picker="true"
+              onPointerDown={() => markExternalAppLaunchWindow(600_000)}
+              onTouchStart={() => markExternalAppLaunchWindow(600_000)}
+              onClick={() => markExternalAppLaunchWindow(600_000)}
+              className="inline-flex items-center gap-2 px-4 py-2 min-h-[42px] rounded-lg border border-[#0E6B38] text-[#0E6B38] dark:text-[#6EE7A0] dark:border-[#6EE7A0] text-xs font-semibold hover:bg-emerald-50 dark:hover:bg-emerald-950/30 cursor-pointer shrink-0"
+            >
               <Upload className="w-4 h-4 shrink-0" />
               <span>{extractBusy ? 'Extracting File...' : 'Upload PDF / TXT / MD'}</span>
               <input
                 type="file"
                 accept=".pdf,.txt,.md,application/pdf,text/plain,text/markdown"
+                data-allow-background-picker="true"
+                onClick={() => markExternalAppLaunchWindow(600_000)}
                 className="sr-only"
                 disabled={extractBusy}
                 onChange={(e) => void handleFileUpload(e.target.files?.[0] || null)}

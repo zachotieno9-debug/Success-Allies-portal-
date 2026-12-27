@@ -140,18 +140,76 @@ function ensureSafeActorName(displayName?: string | null): string {
   return cleaned.length >= 2 ? cleaned : 'Treasurer';
 }
 
+const EXTERNAL_APP_LAUNCH_STORAGE_KEY = 'sa-external-app-launch-until-ms';
 let externalAppLaunchUntilMs = 0;
+let activeBackgroundPickerCount = 0;
+
+function readStoredExternalAppLaunchUntilMs(): number {
+  if (typeof window === 'undefined') return 0;
+  try {
+    const raw = window.sessionStorage?.getItem(EXTERNAL_APP_LAUNCH_STORAGE_KEY);
+    const parsed = raw ? Number(raw) : 0;
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function writeStoredExternalAppLaunchUntilMs(untilMs: number): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (untilMs > Date.now()) {
+      window.sessionStorage?.setItem(EXTERNAL_APP_LAUNCH_STORAGE_KEY, String(untilMs));
+    } else {
+      window.sessionStorage?.removeItem(EXTERNAL_APP_LAUNCH_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage failures in restricted contexts
+  }
+}
 
 export function markExternalAppLaunchWindow(durationMs = 180_000): void {
-  externalAppLaunchUntilMs = Math.max(externalAppLaunchUntilMs, Date.now() + durationMs);
+  const nextUntil = Math.max(
+    externalAppLaunchUntilMs,
+    readStoredExternalAppLaunchUntilMs(),
+    Date.now() + durationMs
+  );
+  externalAppLaunchUntilMs = nextUntil;
+  writeStoredExternalAppLaunchUntilMs(nextUntil);
 }
 
 export function shortenExternalAppLaunchGrace(graceMs = 2_000): void {
-  externalAppLaunchUntilMs = Math.min(externalAppLaunchUntilMs, Date.now() + graceMs);
+  const currentUntil = Math.max(externalAppLaunchUntilMs, readStoredExternalAppLaunchUntilMs());
+  const nextUntil = Math.min(currentUntil, Date.now() + graceMs);
+  externalAppLaunchUntilMs = nextUntil;
+  writeStoredExternalAppLaunchUntilMs(nextUntil);
+}
+
+export function clearExternalAppLaunchWindow(): void {
+  externalAppLaunchUntilMs = 0;
+  activeBackgroundPickerCount = 0;
+  writeStoredExternalAppLaunchUntilMs(0);
+}
+
+export function beginBackgroundPickerActivity(minGraceMs = 600_000): void {
+  activeBackgroundPickerCount += 1;
+  markExternalAppLaunchWindow(minGraceMs);
+}
+
+export function endBackgroundPickerActivity(trailingGraceMs = 30_000): void {
+  activeBackgroundPickerCount = Math.max(0, activeBackgroundPickerCount - 1);
+  if (activeBackgroundPickerCount === 0) {
+    shortenExternalAppLaunchGrace(Math.max(0, trailingGraceMs));
+  }
 }
 
 export function isWithinExternalAppLaunchWindow(nowMs = Date.now()): boolean {
-  return nowMs < externalAppLaunchUntilMs;
+  if (activeBackgroundPickerCount > 0) return true;
+  const effectiveUntil = Math.max(externalAppLaunchUntilMs, readStoredExternalAppLaunchUntilMs());
+  if (effectiveUntil > externalAppLaunchUntilMs) {
+    externalAppLaunchUntilMs = effectiveUntil;
+  }
+  return nowMs < effectiveUntil;
 }
 
 export function sanitizeProfilePictureUrl(raw?: string): string {
@@ -784,11 +842,19 @@ export async function updateOwnProfile(params: {
       });
     }
     await batch.commit();
-    // Best-effort avatar sync to public member directory so meetings & directory show the photo
-    void updateDoc(doc(db, 'directory', params.uid), {
-      profilePictureUrl: safePictureUrl,
-      updatedAt: serverTimestamp(),
-    }).catch(() => undefined);
+    // Sync avatar to public member directory so meetings, announcements, attendance & directory reflect it immediately
+    const dirRef = doc(db, 'directory', params.uid);
+    const dirSnap = await getDoc(dirRef).catch(() => null);
+    if (dirSnap?.exists()) {
+      try {
+        await updateDoc(dirRef, {
+          profilePictureUrl: safePictureUrl,
+          updatedAt: serverTimestamp(),
+        });
+      } catch (dirErr) {
+        console.warn('Directory avatar sync notice:', dirErr);
+      }
+    }
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, `users/${params.uid}`);
   }
@@ -6692,10 +6758,15 @@ export async function ensureAndBroadcastFortnightlyMeetingNotice(params: {
   let noticePublished = false;
   if (isOfficerActor) {
     const noticeId = `monday_notice_${waveSlug}_${dateSlug}`;
+    const cronNoticeId = `auto_meet_${params.mondayIso}_${waveSlug}`;
     const noticeRef = doc(db, 'announcements', noticeId);
+    const cronNoticeRef = doc(db, 'announcements', cronNoticeId);
     try {
-      const existing = await getDoc(noticeRef);
-      if (!existing.exists()) {
+      const [existing, existingCronNotice] = await Promise.all([
+        getDoc(noticeRef),
+        getDoc(cronNoticeRef),
+      ]);
+      if (!existing.exists() && !existingCronNotice.exists()) {
         const nowMs = Date.now();
         const publishedAtIso = getNairobiIsoTimestamp(nowMs);
         const publishedAtEatLabel = formatNairobiDateTimeLabel(nowMs);

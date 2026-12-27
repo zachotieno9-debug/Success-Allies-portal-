@@ -104,8 +104,10 @@ import {
   generateNextMeetingCode,
 } from '../lib/minutesGenerator';
 import {
+  beginBackgroundPickerActivity,
   buildAllyMemberPayUri,
   createPaymentRequest,
+  endBackgroundPickerActivity,
   generatePaymentRequestId,
   launchAllyMemberApp,
   markExternalAppLaunchWindow,
@@ -114,6 +116,7 @@ import {
   reverseTransaction,
   saveMeeting,
   saveMinutes,
+  shortenExternalAppLaunchGrace,
   submitPaymentMpesaCode,
   submitSelfAttendanceCheckIn,
 } from '../lib/portalService';
@@ -415,12 +418,14 @@ type ActivePanelTab = 'chat' | 'directory' | 'mpesa' | 'reversal' | 'minutes';
 
 function nowTimeLabel(): string {
   try {
-    return new Intl.DateTimeFormat('en-KE', {
+    return `${new Intl.DateTimeFormat('en-KE', {
+      timeZone: 'Africa/Nairobi',
       hour: '2-digit',
       minute: '2-digit',
-    }).format(new Date());
+      hour12: false,
+    }).format(new Date())} EAT`;
   } catch {
-    return new Date().toTimeString().slice(0, 5);
+    return `${new Date().toTimeString().slice(0, 5)} EAT`;
   }
 }
 
@@ -712,6 +717,20 @@ export function SavaChatbot({
     };
   }, []);
 
+  useEffect(() => {
+    if (!cameraModalOpen) return;
+    beginBackgroundPickerActivity(600_000);
+    const videoEl = videoRef.current;
+    const stream = mediaStreamRef.current;
+    if (videoEl && stream && videoEl.srcObject !== stream) {
+      videoEl.srcObject = stream;
+      void videoEl.play().catch(() => undefined);
+    }
+    return () => {
+      endBackgroundPickerActivity(30_000);
+    };
+  }, [cameraModalOpen, cameraStarting]);
+
   const stopCameraStream = () => {
     if (mediaStreamRef.current) {
       mediaStreamRef.current.getTracks().forEach((t) => t.stop());
@@ -730,6 +749,7 @@ export function SavaChatbot({
   };
 
   const openInPageCamera = async () => {
+    markExternalAppLaunchWindow(600_000);
     setCameraError('');
     setCameraModalOpen(true);
     if (
@@ -745,13 +765,21 @@ export function SavaChatbot({
     setCameraStarting(true);
     try {
       stopCameraStream();
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { ideal: 'environment' } },
-        audio: false,
-      });
+      let stream: MediaStream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { ideal: 'environment' } },
+          audio: false,
+        });
+      } catch {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: true,
+          audio: false,
+        });
+      }
       mediaStreamRef.current = stream;
       window.setTimeout(() => {
-        if (videoRef.current) {
+        if (videoRef.current && videoRef.current.srcObject !== stream) {
           videoRef.current.srcObject = stream;
           void videoRef.current.play().catch(() => {});
         }
@@ -962,11 +990,25 @@ export function SavaChatbot({
   };
 
   const handleImagePicked = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    beginBackgroundPickerActivity(600_000);
+    let finalized = false;
+    const finalizePick = () => {
+      if (finalized) return;
+      finalized = true;
+      endBackgroundPickerActivity(30_000);
+      shortenExternalAppLaunchGrace(30_000);
+    };
     const file = e.target.files?.[0];
     e.target.value = '';
-    if (!file) return;
-    if (!file.type.startsWith('image/')) {
+    if (!file) {
+      finalizePick();
+      return;
+    }
+    const mime = (file.type || '').toLowerCase();
+    const hasImageExt = /\.(jpe?g|png|webp|gif|bmp|avif|heic|heif)$/i.test(file.name || '');
+    if (mime && !mime.startsWith('image/') && mime !== 'application/octet-stream' && !hasImageExt) {
       setActionNotice('Please choose an image or photo file (JPG/PNG).');
+      finalizePick();
       return;
     }
     closeCameraModal();
@@ -974,6 +1016,7 @@ export function SavaChatbot({
       const compressed = await compressImageFileToDataUrl(file, 1280, 0.8);
       setAttachedImage(compressed);
       setActionNotice('Photo attached — ask SAVA a question or tap Send.');
+      finalizePick();
     } catch {
       const reader = new FileReader();
       reader.onload = () => {
@@ -982,6 +1025,11 @@ export function SavaChatbot({
           setAttachedImage(resultStr);
           setActionNotice('Photo attached — ask SAVA a question or tap Send.');
         }
+        finalizePick();
+      };
+      reader.onerror = () => {
+        setActionNotice('Could not read the selected image file. Please try again.');
+        finalizePick();
       };
       reader.readAsDataURL(file);
     }
@@ -1519,12 +1567,13 @@ export function SavaChatbot({
         });
         const upcomingMeeting = meetings.find((m) => m.status === 'scheduled') || meetings[0];
 
-        const approvedMinsSummary = minutes
+        const approvedMinsSummary = [...minutes]
           .filter((m) => m.status === 'approved' || m.status === 'archived')
-          .slice(0, 6)
+          .sort((a, b) => String(b.meetingDate || '').localeCompare(String(a.meetingDate || '')))
+          .slice(0, 12)
           .map(
             (m) =>
-              `- ${m.meetingNumber} (${m.meetingDate} — ${m.meetingTitle}): Present: ${m.attendeesList || 'Recorded'} | Apologies: ${m.apologiesList || 'None'} | Resolutions: ${(m.resolutions || '').slice(0, 220)}`
+              `- ${m.meetingNumber} (${m.meetingDate} — ${m.meetingTitle}): Present: ${m.attendeesList || 'Recorded'} | Apologies/Absent: ${m.apologiesList || 'None'} | Prayers: Open=${m.openingPrayerBy || 'N/R'}, Close=${m.closingPrayerBy || 'N/R'} | Agenda: ${(m.agendaItems || '').replace(/\s+/g, ' ').slice(0, 220)} | Resolutions: ${(m.resolutions || '').replace(/\s+/g, ' ').slice(0, 400)}`
           )
           .join('\n');
 
@@ -4014,11 +4063,16 @@ ${roleContextParts.join('\n')}`;
               ref={fileInputRef}
               type="file"
               accept="image/*"
+              data-allow-background-picker="true"
+              onClick={() => markExternalAppLaunchWindow(600_000)}
               onChange={(e) => void handleImagePicked(e)}
               className="hidden"
             />
             <button
               type="button"
+              data-allow-background-picker="true"
+              onPointerDown={() => markExternalAppLaunchWindow(600_000)}
+              onTouchStart={() => markExternalAppLaunchWindow(600_000)}
               onClick={() => void openInPageCamera()}
               aria-label="Take or attach photo"
               title="In-app camera / Upload photo"
@@ -4069,6 +4123,7 @@ ${roleContextParts.join('\n')}`;
           role="dialog"
           aria-modal="true"
           aria-label="Take a photo for SAVA"
+          data-camera-modal-open="true"
           className="fixed inset-0 z-[70] bg-black/75 flex items-center justify-center p-4"
         >
           <div className="w-full max-w-md bg-white dark:bg-[#18271D] border border-[#DCE5DC] dark:border-[#2A3D30] rounded-2xl overflow-hidden shadow-2xl">
@@ -4108,7 +4163,13 @@ ${roleContextParts.join('\n')}`;
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <button
                   type="button"
-                  onClick={() => fileInputRef.current?.click()}
+                  data-allow-background-picker="true"
+                  onPointerDown={() => markExternalAppLaunchWindow(600_000)}
+                  onTouchStart={() => markExternalAppLaunchWindow(600_000)}
+                  onClick={() => {
+                    markExternalAppLaunchWindow(600_000);
+                    fileInputRef.current?.click();
+                  }}
                   className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] rounded-xl border border-[#DCE5DC] dark:border-[#2A3D30] text-xs font-semibold text-[#14231B] dark:text-[#EAF2EC] hover:bg-[#F3F6F3] dark:hover:bg-[#223528] cursor-pointer"
                 >
                   <ImagePlus className="w-4 h-4" />

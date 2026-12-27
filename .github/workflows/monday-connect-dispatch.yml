@@ -1,12 +1,12 @@
 name: Fortnightly Monday Connect Dispatch
 
 # Free-tier scheduler using GitHub Actions (UTC = EAT - 3h):
-# - 05:10 UTC = 08:10 AM EAT (generate meeting link + post day's agenda)
+# - 04:50 UTC = 07:50 AM EAT (generate & pin meeting link + day's agenda + AllyMember notifications before 8:10 AM EAT)
 # - 17:30 UTC = 08:30 PM EAT (evening reminder with same link + agenda)
 # - 18:00 UTC = 09:00 PM EAT (link activation notice; sitting begins 9:10 PM EAT)
 on:
   schedule:
-    - cron: '10 5 * * 1'
+    - cron: '50 4 * * 1'
     - cron: '30 17 * * 1'
     - cron: '0 18 * * 1'
   workflow_dispatch:

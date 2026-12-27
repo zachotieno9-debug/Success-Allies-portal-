@@ -3,7 +3,12 @@ import jsQR from 'jsqr';
 import { Camera, ImageUp, X, AlertTriangle } from 'lucide-react';
 import { extractReceiptPayloadFromFile } from '../lib/receiptFileParser';
 import type { ParsedReceiptVerificationQuery } from '../lib/receiptSecurity';
-import { markExternalAppLaunchWindow, shortenExternalAppLaunchGrace } from '../lib/portalService';
+import {
+  beginBackgroundPickerActivity,
+  endBackgroundPickerActivity,
+  markExternalAppLaunchWindow,
+  shortenExternalAppLaunchGrace,
+} from '../lib/portalService';
 
 interface QrCodeScannerModalProps {
   open: boolean;
@@ -23,6 +28,7 @@ export function QrCodeScannerModal({ open, onClose, onDetected }: QrCodeScannerM
 
   useEffect(() => {
     if (!open) return;
+    beginBackgroundPickerActivity(600_000);
 
     let cancelled = false;
     let rafId = 0;
@@ -37,6 +43,7 @@ export function QrCodeScannerModal({ open, onClose, onDetected }: QrCodeScannerM
     };
 
     const startCamera = async () => {
+      markExternalAppLaunchWindow(600_000);
       setCameraError('');
       if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
         setCameraError('Camera access is not available in this browser. Upload a receipt image, screenshot, or PDF below.');
@@ -98,15 +105,16 @@ export function QrCodeScannerModal({ open, onClose, onDetected }: QrCodeScannerM
     return () => {
       cancelled = true;
       stopStream();
+      endBackgroundPickerActivity(30_000);
     };
   }, [open, onClose, onDetected]);
 
   const handleFileUpload = async (file?: File | null) => {
-    shortenExternalAppLaunchGrace(2_000);
-    if (!file) return;
-    setCameraError('');
-    setScanHint('Decoding uploaded receipt file...');
+    beginBackgroundPickerActivity(600_000);
     try {
+      if (!file) return;
+      setCameraError('');
+      setScanHint('Decoding uploaded receipt file...');
       const extracted = await extractReceiptPayloadFromFile(file);
       if (extracted.queryInput) {
         onDetected(extracted.queryInput, extracted.claimedOverrides);
@@ -120,13 +128,19 @@ export function QrCodeScannerModal({ open, onClose, onDetected }: QrCodeScannerM
       }
     } catch {
       setCameraError('Could not decode uploaded receipt file.');
+    } finally {
+      endBackgroundPickerActivity(60_000);
+      shortenExternalAppLaunchGrace(60_000);
     }
   };
 
   if (!open) return null;
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
+    <div
+      data-camera-modal-open="true"
+      className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4"
+    >
       <div className="bg-white dark:bg-[#18271D] border border-[#DCE5DC] dark:border-[#2A3D30] rounded-xl max-w-md w-full p-5 space-y-4 shadow-xl">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
@@ -167,8 +181,9 @@ export function QrCodeScannerModal({ open, onClose, onDetected }: QrCodeScannerM
         <div className="flex flex-col sm:flex-row gap-2 pt-1">
           <label
             data-allow-background-picker="true"
-            onPointerDown={() => markExternalAppLaunchWindow(300_000)}
-            onClick={() => markExternalAppLaunchWindow(300_000)}
+            onPointerDown={() => markExternalAppLaunchWindow(600_000)}
+            onTouchStart={() => markExternalAppLaunchWindow(600_000)}
+            onClick={() => markExternalAppLaunchWindow(600_000)}
             className="flex-1 min-h-[42px] px-4 py-2 rounded-lg bg-[#0E6B38] hover:bg-[#0B572D] text-white text-xs font-bold inline-flex items-center justify-center gap-2 cursor-pointer"
           >
             <ImageUp className="w-4 h-4" />
@@ -177,7 +192,8 @@ export function QrCodeScannerModal({ open, onClose, onDetected }: QrCodeScannerM
               type="file"
               accept="image/*,application/pdf,.pdf"
               data-allow-background-picker="true"
-              className="hidden"
+              onClick={() => markExternalAppLaunchWindow(600_000)}
+              className="sr-only"
               onChange={(e) => {
                 void handleFileUpload(e.target.files?.[0]);
                 e.target.value = '';

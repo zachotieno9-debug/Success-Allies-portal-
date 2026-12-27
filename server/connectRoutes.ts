@@ -3,7 +3,7 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import { cert, getApps, initializeApp } from 'firebase-admin/app';
 import { getAuth, type DecodedIdToken } from 'firebase-admin/auth';
 import { FieldValue, getFirestore } from 'firebase-admin/firestore';
-import { GoogleGenAI, ThinkingLevel } from '@google/genai';
+import { GoogleGenAI } from '@google/genai';
 import {
   AccessToken,
   EgressClient,
@@ -15,10 +15,16 @@ import {
   TrackSource,
   WebhookReceiver,
 } from 'livekit-server-sdk';
-import { getApproved2027MeetingByDate } from '../src/lib/fortnightly2027Calendar';
+import {
+  getApproved2027MeetingByDate,
+  resolveConnectDayAgenda,
+} from '../src/lib/fortnightly2027Calendar';
 import {
   AUTO_SCHEDULED_MEETING_MARKER,
   evaluateConnectMeetingActivationGate,
+  evaluateConnectMeetingJoinWindow,
+  formatIsoToEatDateTime,
+  isConnectParticipantFresh,
 } from '../src/lib/connectHelpers';
 import {
   buildDeterministicSavaMinutesDraft,
@@ -165,7 +171,8 @@ export function resolveScheduledMondayWave(
   if (secondsOfDay >= 20 * 3600 + 30 * 60) {
     return { isMeetingMonday: true, mondayIso, eatTimeLabel, wave: '20:30_EAT', reason: '' };
   }
-  if (secondsOfDay >= 8 * 3600 + 10 * 60) {
+  // Open morning wave at 07:50 AM EAT so scheduled links & notifications are published cleanly before 8:10 AM EAT
+  if (secondsOfDay >= 7 * 3600 + 50 * 60) {
     return { isMeetingMonday: true, mondayIso, eatTimeLabel, wave: '08:10_EAT', reason: '' };
   }
 
@@ -174,7 +181,7 @@ export function resolveScheduledMondayWave(
     mondayIso,
     eatTimeLabel,
     wave: null,
-    reason: `Before the first scheduled dispatch window (08:10 AM EAT; current time ${eatTimeLabel}).`,
+    reason: `Before the first scheduled dispatch window (07:50 AM EAT — ready before 8:10 AM EAT; current time ${eatTimeLabel}).`,
   };
 }
 
@@ -199,6 +206,8 @@ export function buildScheduledDispatchPlan(
     wave === '21:00_EAT'
       ? 'The meeting room link is NOW ACTIVE (early entry open from 9:00 PM EAT; official start 9:10 PM EAT).'
       : 'This scheduled link will NOT be active until 9:00 PM EAT today (official start 9:10 PM EAT).';
+  const tagLine = `[ALLYMEMBER_MEETING_NOTICE | WAVE=${wave} | OPENS=21:00_EAT | START=21:10_EAT | LINK=${joinUrl} | CADENCE=FORTNIGHTLY_14D]`;
+  const fullBody = `${heading}\n\n${statusLine}\n\nJoin Link: ${joinUrl}\n\nAgenda:\n${slot.defaultAgenda}\n\n${tagLine}`;
 
   return {
     mondayIso,
@@ -207,8 +216,8 @@ export function buildScheduledDispatchPlan(
     meetingTitle: slot.title,
     agenda: slot.defaultAgenda,
     noticeDocId: `auto_meet_${mondayIso}_${waveSlug}`,
-    announcementTitle: heading,
-    announcementBody: `${heading}\n\n${statusLine}\n\nJoin Link: ${joinUrl}\n\nAgenda:\n${slot.defaultAgenda}`,
+    announcementTitle: heading.slice(0, 140),
+    announcementBody: fullBody.slice(0, 2000),
     opensAtIso,
     opensAtEatLabel,
     smsEventPrefix: `auto_meet_${mondayIso}_${waveSlug}`,
@@ -814,9 +823,181 @@ export function resolveLiveKitRolePermissions(params: {
   };
 }
 
-export function createConnectRouter(): express.Router {
+export interface ConnectRouterDeps {
+  getDoc?: typeof firestoreGetDoc;
+  queryCollection?: typeof firestoreQueryCollection;
+  commitWrite?: typeof firestoreCommitWrite;
+  verifyCallerMiddleware?: (
+    req: AuthenticatedRequest,
+    res: Response,
+    next: NextFunction
+  ) => Promise<void> | void;
+  listLiveKitParticipants?: (
+    cfg: ReturnType<typeof getLiveKitConfig>,
+    roomName: string
+  ) => Promise<Array<{ identity: string }>>;
+  deleteLiveKitRoom?: (
+    cfg: ReturnType<typeof getLiveKitConfig>,
+    roomName: string
+  ) => Promise<void>;
+  stopEgressById?: (
+    cfg: ReturnType<typeof getLiveKitConfig>,
+    egressId: string
+  ) => Promise<{ fileSizeBytes: number; durationSeconds: number }>;
+  getNowMs?: () => number;
+}
+
+export function createConnectRouter(deps: ConnectRouterDeps = {}): express.Router {
   const router = express.Router();
   router.use(connectCorsMiddleware);
+
+  const dbGetDoc = deps.getDoc || firestoreGetDoc;
+  const dbQuery = deps.queryCollection || firestoreQueryCollection;
+  const dbCommit = deps.commitWrite || firestoreCommitWrite;
+  const authMiddleware = deps.verifyCallerMiddleware || requireApprovedMember;
+  const nowMsFn = deps.getNowMs || (() => Date.now());
+
+  const listRoomParticipantsSafe = async (
+    cfg: ReturnType<typeof getLiveKitConfig>,
+    roomName: string
+  ): Promise<{ reachable: boolean; participants: Array<{ identity: string }> }> => {
+    if (deps.listLiveKitParticipants) {
+      try {
+        const participants = await deps.listLiveKitParticipants(cfg, roomName);
+        return { reachable: true, participants };
+      } catch {
+        return { reachable: false, participants: [] };
+      }
+    }
+    if (!cfg.livekitReady) {
+      return { reachable: false, participants: [] };
+    }
+    try {
+      const roomService = new RoomServiceClient(cfg.httpHost, cfg.apiKey, cfg.apiSecret);
+      const participants = await roomService.listParticipants(roomName);
+      return { reachable: true, participants };
+    } catch {
+      return { reachable: false, participants: [] };
+    }
+  };
+
+  const deleteRoomSafe = async (
+    cfg: ReturnType<typeof getLiveKitConfig>,
+    roomName: string
+  ): Promise<void> => {
+    if (deps.deleteLiveKitRoom) {
+      await deps.deleteLiveKitRoom(cfg, roomName).catch(() => undefined);
+      return;
+    }
+    if (!cfg.livekitReady) return;
+    try {
+      const roomService = new RoomServiceClient(cfg.httpHost, cfg.apiKey, cfg.apiSecret);
+      await roomService.deleteRoom(roomName);
+    } catch {
+      // Room may already be closed
+    }
+  };
+
+  const buildExpireAndStopRecordingWrites = async (params: {
+    meeting: Record<string, unknown>;
+    meetingId: string;
+    cfg: ReturnType<typeof getLiveKitConfig>;
+    idToken: string;
+    nowIso: string;
+    endedByUid: string;
+    endedByName: string;
+  }): Promise<Parameters<typeof firestoreCommitWrite>[0]> => {
+    const writes: Parameters<typeof firestoreCommitWrite>[0] = [];
+    const activeRecordingId = String(params.meeting.activeRecordingId || '').trim();
+    const prevRecCount = Number(params.meeting.recordingCount || 0);
+    let stoppedRecording = false;
+
+    if (activeRecordingId) {
+      const recDoc = await dbGetDoc('connectRecordings', activeRecordingId, params.idToken).catch(
+        () => null
+      );
+      if (recDoc) {
+        let fileSizeBytes = Number(recDoc.fileSizeBytes || 0);
+        let durationSeconds = Number(recDoc.durationSeconds || 0);
+        let finalStatus: 'completed' | 'failed' = recDoc.startedAtIso ? 'completed' : 'failed';
+        if (recDoc.egressId) {
+          if (deps.stopEgressById) {
+            try {
+              const info = await deps.stopEgressById(params.cfg, String(recDoc.egressId));
+              fileSizeBytes = info.fileSizeBytes;
+              durationSeconds = info.durationSeconds;
+            } catch {
+              finalStatus = recDoc.startedAtIso ? 'completed' : 'failed';
+            }
+          } else if (params.cfg.livekitReady) {
+            try {
+              const egressClient = new EgressClient(
+                params.cfg.httpHost,
+                params.cfg.apiKey,
+                params.cfg.apiSecret
+              );
+              const info = await egressClient.stopEgress(String(recDoc.egressId));
+              const fileRes = info.fileResults?.[0];
+              if (fileRes) {
+                fileSizeBytes = Number(fileRes.size || 0);
+                durationSeconds = Math.round(Number(fileRes.duration || 0) / 1_000_000_000);
+              }
+            } catch {
+              finalStatus = recDoc.startedAtIso ? 'completed' : 'failed';
+            }
+          }
+        }
+        stoppedRecording = true;
+        writes.push({
+          type: 'patch',
+          collection: 'connectRecordings',
+          docId: activeRecordingId,
+          data: {
+            status: finalStatus,
+            endedAtIso: params.nowIso,
+            fileSizeBytes,
+            durationSeconds,
+          },
+          updateMask: [
+            'status',
+            'endedAtIso',
+            'fileSizeBytes',
+            'durationSeconds',
+            'updatedAt',
+          ],
+          serverTimestampFields: ['updatedAt'],
+        });
+      }
+    }
+
+    writes.push({
+      type: 'patch',
+      collection: 'connectMeetings',
+      docId: params.meetingId,
+      data: {
+        status: 'ended',
+        endedAtIso: params.nowIso,
+        endedByUid: params.endedByUid,
+        endedByName: params.endedByName.slice(0, 80),
+        recordingActive: false,
+        activeRecordingId: '',
+        ...(stoppedRecording ? { recordingCount: prevRecCount + 1 } : {}),
+      },
+      updateMask: [
+        'status',
+        'endedAtIso',
+        'endedByUid',
+        'endedByName',
+        'recordingActive',
+        'activeRecordingId',
+        ...(stoppedRecording ? ['recordingCount'] : []),
+        'updatedAt',
+      ],
+      serverTimestampFields: ['updatedAt'],
+    });
+
+    return writes;
+  };
 
   // Secret-free readiness health check for deployment diagnostics
   router.get('/health', (_req, res) => {
@@ -1008,21 +1189,97 @@ export function createConnectRouter(): express.Router {
       }
 
       const finalPlan = buildScheduledDispatchPlan(resolved.mondayIso, resolved.wave, joinUrl)!;
+      const dateSlug = resolved.mondayIso.replace(/[^a-zA-Z0-9_-]/g, '_');
+      const clientNoticeId = `monday_notice_${finalPlan.waveSlug}_${dateSlug}`;
       const noticeRef = adminDb.collection('announcements').doc(finalPlan.noticeDocId);
-      const existingNotice = await noticeRef.get();
+      const clientNoticeRef = adminDb.collection('announcements').doc(clientNoticeId);
+
+      // Load approved members for recipient tracking & AllyMember push notification fan-out
+      const dirSnap = await adminDb
+        .collection('directory')
+        .where('status', '==', 'approved')
+        .get();
+      const approvedMembers = dirSnap.docs
+        .map((docSnap) => {
+          const d = docSnap.data() || {};
+          const uid = String(d.uid || docSnap.id || '').trim();
+          const role = String(d.role || 'member').trim().slice(0, 32) || 'member';
+          return { uid, role };
+        })
+        .filter((m) => /^[a-zA-Z0-9_-]{2,128}$/.test(m.uid));
+      const recipientUids = approvedMembers.map((m) => m.uid).slice(0, 150);
+
+      const [existingNotice, existingClientNotice] = await Promise.all([
+        noticeRef.get(),
+        clientNoticeRef.get(),
+      ]);
       let announcementCreated = false;
-      if (!existingNotice.exists) {
+      if (!existingNotice.exists && !existingClientNotice.exists) {
         await noticeRef.set({
           title: finalPlan.announcementTitle.slice(0, 140),
-          body: finalPlan.announcementBody.slice(0, 3900),
+          body: finalPlan.announcementBody.slice(0, 2000),
           category: 'meeting',
+          pinned: true,
           authorUid: 'system_scheduler',
           authorName: 'Success Allies Scheduler',
-          pinned: true,
+          authorRole: 'admin',
+          intendedAudience: 'all_approved',
+          recipientUids,
+          publishedAtIso: nowIso,
+          publishedAtEatLabel: formatIsoToEatDateTime(nowIso),
+          status: 'active',
+          archivedAtIso: '',
+          archivedByUid: '',
           createdAt: FieldValue.serverTimestamp(),
           updatedAt: FieldValue.serverTimestamp(),
         });
         announcementCreated = true;
+      }
+
+      // Send deduplicated per-member notifications matching client portalService dedupeKey so AllyMember alerts every member immediately
+      let notificationCount = 0;
+      if (approvedMembers.length > 0) {
+        const agendaCompact = finalPlan.agenda.replace(/\s+/g, ' ').slice(0, 220);
+        const notifMessage = (
+          `${finalPlan.meetingTitle} (${resolved.mondayIso}) starts at 9:10 PM EAT (${
+            finalPlan.wave === '21:00_EAT' ? 'link active now' : 'link activates 9:00 PM EAT'
+          }). Link: ${joinUrl} · Agenda: ${agendaCompact} [ALLYMEMBER_MEETING_NOTICE | WAVE=${finalPlan.wave} | OPENS=21:00_EAT | START=21:10_EAT | SOUND_ALERT=21:10_EAT | LINK=${joinUrl} | CADENCE=FORTNIGHTLY_14D]`
+        ).slice(0, 600);
+
+        const notifCandidates = approvedMembers.map((m) => {
+          const rawDedupe = `monday_meet_${finalPlan.waveSlug}_${resolved.mondayIso}_${m.uid}`;
+          const dedupeKey = rawDedupe.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
+          return {
+            member: m,
+            dedupeKey,
+            ref: adminDb.collection('notifications').doc(dedupeKey),
+          };
+        });
+
+        const existingSnaps = await adminDb.getAll(...notifCandidates.map((c) => c.ref));
+        const toCreate = notifCandidates.filter((_, idx) => !existingSnaps[idx]?.exists);
+        for (let i = 0; i < toCreate.length; i += 400) {
+          const chunk = toCreate.slice(i, i + 400);
+          const batch = adminDb.batch();
+          for (const item of chunk) {
+            batch.set(item.ref, {
+              targetUid: item.member.uid,
+              targetRole: item.member.role,
+              senderUid: 'system_scheduler',
+              senderName: 'Success Allies Scheduler',
+              category: 'system',
+              title: finalPlan.announcementTitle.slice(0, 140),
+              message: notifMessage,
+              relatedEntityType: 'meeting',
+              relatedEntityId: meetingId.slice(0, 128),
+              dedupeKey: item.dedupeKey,
+              read: false,
+              createdAt: FieldValue.serverTimestamp(),
+            });
+          }
+          await batch.commit();
+          notificationCount += chunk.length;
+        }
       }
 
       res.json({
@@ -1031,6 +1288,7 @@ export function createConnectRouter(): express.Router {
         persistenceReady: true,
         reusedExisting,
         announcementCreated,
+        notificationCount,
         meetingId,
         joinUrl,
         plan: finalPlan,
@@ -1226,7 +1484,7 @@ export function createConnectRouter(): express.Router {
   });
 
   // 3. Issue Short-Lived LiveKit Access Token (Authoritative DB Role + Membership Verification)
-  router.post('/token', requireApprovedMember, async (req: AuthenticatedRequest, res) => {
+  router.post('/token', authMiddleware, async (req: AuthenticatedRequest, res) => {
     const caller = req.caller!;
     const cfg = getLiveKitConfig();
     if (!cfg.livekitReady) {
@@ -1247,38 +1505,62 @@ export function createConnectRouter(): express.Router {
     }
 
     try {
-      const meeting = await firestoreGetDoc('connectMeetings', meetingId, caller.idToken);
+      const meeting = await dbGetDoc('connectMeetings', meetingId, caller.idToken);
       if (!meeting) {
         res.status(404).json({ error: 'Meeting not found or no longer exists.' });
         return;
       }
 
+      const nowMs = nowMsFn();
       const meetingStatus = String(meeting.status || 'scheduled');
-      if (meetingStatus === 'ended' || meetingStatus === 'cancelled') {
-        res.status(410).json({ error: `This meeting has already ${meetingStatus}.` });
+      const joinGate = evaluateConnectMeetingJoinWindow({
+        title: String(meeting.title || ''),
+        description: String(meeting.description || ''),
+        status: meetingStatus,
+        scheduledDate: String(meeting.scheduledDate || ''),
+        startTime: String(meeting.startTime || ''),
+        endedByName: String(meeting.endedByName || ''),
+        nowMs,
+      });
+      if (!joinGate.allowed) {
+        res.status(joinGate.reason === 'expired' ? 410 : 403).json({
+          error: joinGate.message,
+          expired: joinGate.reason === 'expired',
+          beforeStart: joinGate.reason === 'before_start',
+        });
         return;
       }
 
-      // Authoritative server-side 9:00 PM EAT activation time-gate for auto-scheduled Monday links.
-      // Manual ad-hoc meetings are unaffected.
-      const activationGate = evaluateConnectMeetingActivationGate(
-        {
-          description: String(meeting.description || ''),
-          scheduledDate: String(meeting.scheduledDate || ''),
-          startTime: String(meeting.startTime || ''),
-          status: meetingStatus,
-        },
-        Date.now()
-      );
-      if (!activationGate.isOpen) {
-        res.status(403).json({
-          lockedUntilOpensAt: true,
-          opensAtIso: activationGate.opensAtIso,
-          opensAtEatLabel: activationGate.opensAtEatLabel,
-          secondsUntilOpen: activationGate.secondsUntilOpen,
-          error: activationGate.reason,
-        });
-        return;
+      // If marked 'live' from an abandoned previous session whose LiveKit room is now completely empty,
+      // expire the ghost link immediately rather than allowing entry to a dead room.
+      if (meetingStatus === 'live') {
+        const startedAtMs = Date.parse(String(meeting.startedAtIso || meeting.createdAtIso || ''));
+        const pastGrace = !Number.isFinite(startedAtMs) || nowMs - startedAtMs > 45_000;
+        if (pastGrace) {
+          const roomName = String(meeting.roomName || meetingId);
+          const roomCheck = await listRoomParticipantsSafe(cfg, roomName);
+          const activeHumans = roomCheck.participants.filter(
+            (p) => p.identity !== caller.uid && p.identity !== `${caller.uid}__allymember`
+          );
+          if (activeHumans.length === 0) {
+            const nowIso = new Date(nowMs).toISOString();
+            const expireWrites = await buildExpireAndStopRecordingWrites({
+              meeting,
+              meetingId,
+              cfg,
+              idToken: caller.idToken,
+              nowIso,
+              endedByUid: caller.uid,
+              endedByName: 'System (Empty room auto-expired)',
+            });
+            await dbCommit(expireWrites, caller.idToken).catch(() => undefined);
+            res.status(410).json({
+              expired: true,
+              error: `This meeting ("${String(meeting.title || 'Meeting')}") has already ended because everyone left the room. Schedule a new meeting to meet again.`,
+            });
+            return;
+          }
+        }
       }
 
       const admissionMode = String(meeting.admissionMode || 'approved_members');
@@ -1372,7 +1654,7 @@ export function createConnectRouter(): express.Router {
   });
 
   // 4. Chairperson / Leader Room Controls (Server-Enforced via LiveKit RoomServiceClient)
-  router.post('/controls', requireApprovedMember, async (req: AuthenticatedRequest, res) => {
+  router.post('/controls', authMiddleware, async (req: AuthenticatedRequest, res) => {
     const caller = req.caller!;
     const body = (req.body || {}) as {
       meetingId?: string;
@@ -1413,17 +1695,35 @@ export function createConnectRouter(): express.Router {
     }
 
     try {
-      const meeting = await firestoreGetDoc('connectMeetings', meetingId, caller.idToken);
+      const meeting = await dbGetDoc('connectMeetings', meetingId, caller.idToken);
       if (!meeting) {
         res.status(404).json({ error: 'Meeting not found.' });
         return;
       }
       const roomName = String(meeting.roomName || meetingId);
       const cfg = getLiveKitConfig();
-      const nowIso = new Date().toISOString();
+      const nowMs = nowMsFn();
+      const nowIso = new Date(nowMs).toISOString();
 
       if (action === 'set_live') {
-        await firestoreCommitWrite(
+        const joinGate = evaluateConnectMeetingJoinWindow({
+          title: String(meeting.title || ''),
+          description: String(meeting.description || ''),
+          status: String(meeting.status || 'scheduled'),
+          scheduledDate: String(meeting.scheduledDate || ''),
+          startTime: String(meeting.startTime || ''),
+          endedByName: String(meeting.endedByName || ''),
+          nowMs,
+        });
+        if (!joinGate.allowed) {
+          res.status(joinGate.reason === 'expired' ? 410 : 403).json({
+            error: joinGate.message,
+            expired: joinGate.reason === 'expired',
+            beforeStart: joinGate.reason === 'before_start',
+          });
+          return;
+        }
+        await dbCommit(
           [
             {
               type: 'patch',
@@ -1522,34 +1822,16 @@ export function createConnectRouter(): express.Router {
       // LiveKit RoomService mutations require LIVEKIT credentials
       if (!cfg.livekitReady) {
         if (action === 'end_meeting') {
-          await firestoreCommitWrite(
-            [
-              {
-                type: 'patch',
-                collection: 'connectMeetings',
-                docId: meetingId,
-                data: {
-                  status: 'ended',
-                  endedAtIso: nowIso,
-                  endedByUid: caller.uid,
-                  endedByName: caller.displayName,
-                  recordingActive: false,
-                  activeRecordingId: '',
-                },
-                updateMask: [
-                  'status',
-                  'endedAtIso',
-                  'endedByUid',
-                  'endedByName',
-                  'recordingActive',
-                  'activeRecordingId',
-                  'updatedAt',
-                ],
-                serverTimestampFields: ['updatedAt'],
-              },
-            ],
-            caller.idToken
-          );
+          const writes = await buildExpireAndStopRecordingWrites({
+            meeting,
+            meetingId,
+            cfg,
+            idToken: caller.idToken,
+            nowIso,
+            endedByUid: caller.uid,
+            endedByName: caller.displayName,
+          });
+          await dbCommit(writes, caller.idToken);
           res.json({ ok: true, status: 'ended' });
           return;
         }
@@ -1595,39 +1877,17 @@ export function createConnectRouter(): express.Router {
       }
 
       if (action === 'end_meeting') {
-        try {
-          await roomService.deleteRoom(roomName);
-        } catch {
-          // Room might already be empty/closed in LiveKit
-        }
-        await firestoreCommitWrite(
-          [
-            {
-              type: 'patch',
-              collection: 'connectMeetings',
-              docId: meetingId,
-              data: {
-                status: 'ended',
-                endedAtIso: nowIso,
-                endedByUid: caller.uid,
-                endedByName: caller.displayName,
-                recordingActive: false,
-                activeRecordingId: '',
-              },
-              updateMask: [
-                'status',
-                'endedAtIso',
-                'endedByUid',
-                'endedByName',
-                'recordingActive',
-                'activeRecordingId',
-                'updatedAt',
-              ],
-              serverTimestampFields: ['updatedAt'],
-            },
-          ],
-          caller.idToken
-        );
+        await deleteRoomSafe(cfg, roomName);
+        const writes = await buildExpireAndStopRecordingWrites({
+          meeting,
+          meetingId,
+          cfg,
+          idToken: caller.idToken,
+          nowIso,
+          endedByUid: caller.uid,
+          endedByName: caller.displayName,
+        });
+        await dbCommit(writes, caller.idToken);
         res.json({ ok: true, status: 'ended' });
         return;
       }
@@ -1639,8 +1899,8 @@ export function createConnectRouter(): express.Router {
     }
   });
 
-  // 4b. Leave Meeting & Auto-Expire Link When Last Participant Leaves
-  router.post('/leave', requireApprovedMember, async (req: AuthenticatedRequest, res) => {
+  // 4b. Leave Meeting & Auto-Expire Link Immediately When Last Participant Leaves
+  router.post('/leave', authMiddleware, async (req: AuthenticatedRequest, res) => {
     const caller = req.caller!;
     const meetingId = String((req.body || {}).meetingId || '').trim();
     if (!/^[a-zA-Z0-9_-]{8,128}$/.test(meetingId)) {
@@ -1649,7 +1909,45 @@ export function createConnectRouter(): express.Router {
     }
 
     try {
-      const meeting = await firestoreGetDoc('connectMeetings', meetingId, caller.idToken);
+      const nowMs = nowMsFn();
+      const nowIso = new Date(nowMs).toISOString();
+      const [meeting, callerParticipant] = await Promise.all([
+        dbGetDoc('connectMeetings', meetingId, caller.idToken),
+        dbGetDoc('connectParticipants', `${meetingId}_${caller.uid}`, caller.idToken).catch(
+          () => null
+        ),
+      ]);
+
+      // Mark caller disconnected immediately in connectParticipants so no ghost "1 live" lingers
+      if (callerParticipant && callerParticipant.isConnected === true) {
+        await dbCommit(
+          [
+            {
+              type: 'patch',
+              collection: 'connectParticipants',
+              docId: `${meetingId}_${caller.uid}`,
+              data: {
+                isConnected: false,
+                audioEnabled: false,
+                videoEnabled: false,
+                screenSharing: false,
+                lastLeftAtIso: nowIso,
+              },
+              updateMask: [
+                'isConnected',
+                'audioEnabled',
+                'videoEnabled',
+                'screenSharing',
+                'lastLeftAtIso',
+                'updatedAt',
+              ],
+              serverTimestampFields: ['updatedAt'],
+            },
+          ],
+          caller.idToken
+        ).catch(() => undefined);
+      }
+
       if (!meeting) {
         res.json({ ok: true, expired: false, remainingParticipants: 0 });
         return;
@@ -1669,20 +1967,21 @@ export function createConnectRouter(): express.Router {
 
       const roomName = String(meeting.roomName || meetingId);
       const cfg = getLiveKitConfig();
+      const roomCheck = await listRoomParticipantsSafe(cfg, roomName);
       let remainingParticipants = 0;
 
-      if (cfg.livekitReady) {
-        try {
-          const roomService = new RoomServiceClient(cfg.httpHost, cfg.apiKey, cfg.apiSecret);
-          const liveParticipants = await roomService.listParticipants(roomName);
-          remainingParticipants = liveParticipants.filter((p) => p.identity !== caller.uid).length;
-        } catch {
-          // If LiveKit room does not exist or already closed, fall back to Firestore check
-          remainingParticipants = 0;
+      if (roomCheck.reachable) {
+        const remainingUids = new Set<string>();
+        for (const p of roomCheck.participants) {
+          const normalized = String(p.identity || '').replace(/__allymember$/, '');
+          if (normalized && normalized !== caller.uid) {
+            remainingUids.add(normalized);
+          }
         }
-      } else {
+        remainingParticipants = remainingUids.size;
+      } else if (!cfg.livekitReady) {
         try {
-          const connectedDocs = await firestoreQueryCollection(
+          const connectedDocs = await dbQuery(
             'connectParticipants',
             [
               { field: 'meetingId', op: 'EQUAL', value: meetingId },
@@ -1691,9 +1990,25 @@ export function createConnectRouter(): express.Router {
             caller.idToken,
             100
           );
-          remainingParticipants = connectedDocs.filter(
-            (p) => String(p.memberUid || '') !== caller.uid
-          ).length;
+          const remainingUids = new Set<string>();
+          for (const p of connectedDocs) {
+            const uid = String(p.memberUid || '');
+            if (
+              uid &&
+              uid !== caller.uid &&
+              isConnectParticipantFresh(
+                {
+                  isConnected: Boolean(p.isConnected),
+                  lastJoinedAtIso: String(p.lastJoinedAtIso || ''),
+                  updatedAt: p.updatedAt,
+                },
+                nowMs
+              )
+            ) {
+              remainingUids.add(uid);
+            }
+          }
+          remainingParticipants = remainingUids.size;
         } catch {
           remainingParticipants = 0;
         }
@@ -1704,45 +2019,18 @@ export function createConnectRouter(): express.Router {
         return;
       }
 
-      // Last person has left: delete LiveKit room (if active) and expire meeting link in Firestore
-      if (cfg.livekitReady) {
-        try {
-          const roomService = new RoomServiceClient(cfg.httpHost, cfg.apiKey, cfg.apiSecret);
-          await roomService.deleteRoom(roomName);
-        } catch {
-          // Room may already be closed
-        }
-      }
-
-      const nowIso = new Date().toISOString();
-      await firestoreCommitWrite(
-        [
-          {
-            type: 'patch',
-            collection: 'connectMeetings',
-            docId: meetingId,
-            data: {
-              status: 'ended',
-              endedAtIso: nowIso,
-              endedByUid: caller.uid,
-              endedByName: `${caller.displayName.slice(0, 64)} (Auto-expired)`.slice(0, 80),
-              recordingActive: false,
-              activeRecordingId: '',
-            },
-            updateMask: [
-              'status',
-              'endedAtIso',
-              'endedByUid',
-              'endedByName',
-              'recordingActive',
-              'activeRecordingId',
-              'updatedAt',
-            ],
-            serverTimestampFields: ['updatedAt'],
-          },
-        ],
-        caller.idToken
-      );
+      // Last person has left: delete LiveKit room, stop any active recording, and expire meeting link immediately
+      await deleteRoomSafe(cfg, roomName);
+      const expireWrites = await buildExpireAndStopRecordingWrites({
+        meeting,
+        meetingId,
+        cfg,
+        idToken: caller.idToken,
+        nowIso,
+        endedByUid: caller.uid,
+        endedByName: `${caller.displayName.slice(0, 64)} (Auto-expired)`,
+      });
+      await dbCommit(expireWrites, caller.idToken);
 
       res.json({ ok: true, expired: true, remainingParticipants: 0 });
     } catch (err: unknown) {
@@ -1751,10 +2039,133 @@ export function createConnectRouter(): express.Router {
     }
   });
 
+  // 4c. Reconcile Stale "live" Rooms Against Actual LiveKit / Fresh Participant Presence
+  router.post('/reconcile-live', authMiddleware, async (req: AuthenticatedRequest, res) => {
+    const caller = req.caller!;
+    const cfg = getLiveKitConfig();
+    const nowMs = nowMsFn();
+    const nowIso = new Date(nowMs).toISOString();
+    const isChair = CHAIR_ADMIN_ROLES.has(caller.role);
+
+    try {
+      const liveMeetings = await dbQuery(
+        'connectMeetings',
+        [{ field: 'status', op: 'EQUAL', value: 'live' }],
+        caller.idToken,
+        50
+      );
+      const liveCounts: Record<string, number> = {};
+      const expiredMeetingIds: string[] = [];
+
+      for (const meeting of liveMeetings) {
+        const meetingId = String(meeting.meetingId || meeting.id || '').trim();
+        if (!meetingId) continue;
+        const roomName = String(meeting.roomName || meetingId);
+
+        const [roomCheck, connectedDocs] = await Promise.all([
+          listRoomParticipantsSafe(cfg, roomName),
+          dbQuery(
+            'connectParticipants',
+            [
+              { field: 'meetingId', op: 'EQUAL', value: meetingId },
+              { field: 'isConnected', op: 'EQUAL', value: true },
+            ],
+            caller.idToken,
+            100
+          ).catch(() => []),
+        ]);
+
+        let actualLiveCount = 0;
+        if (roomCheck.reachable) {
+          const liveHumanUids = new Set<string>();
+          for (const p of roomCheck.participants) {
+            const normalized = String(p.identity || '').replace(/__allymember$/, '');
+            if (normalized) liveHumanUids.add(normalized);
+          }
+          actualLiveCount = liveHumanUids.size;
+        } else if (!cfg.livekitReady) {
+          const freshUids = new Set<string>();
+          for (const p of connectedDocs) {
+            if (
+              isConnectParticipantFresh(
+                {
+                  isConnected: Boolean(p.isConnected),
+                  lastJoinedAtIso: String(p.lastJoinedAtIso || ''),
+                  updatedAt: p.updatedAt,
+                },
+                nowMs
+              )
+            ) {
+              freshUids.add(String(p.memberUid || ''));
+            }
+          }
+          actualLiveCount = freshUids.size;
+        } else {
+          // LiveKit configured and room does not exist -> 0 live participants
+          actualLiveCount = 0;
+        }
+
+        const startedAtMs = Date.parse(String(meeting.startedAtIso || meeting.createdAtIso || ''));
+        const pastGrace = !Number.isFinite(startedAtMs) || nowMs - startedAtMs > 45_000;
+
+        if (actualLiveCount === 0 && pastGrace) {
+          liveCounts[meetingId] = 0;
+          expiredMeetingIds.push(meetingId);
+          await deleteRoomSafe(cfg, roomName);
+          const expireWrites = await buildExpireAndStopRecordingWrites({
+            meeting,
+            meetingId,
+            cfg,
+            idToken: caller.idToken,
+            nowIso,
+            endedByUid: caller.uid,
+            endedByName: 'System (Empty room auto-expired)',
+          });
+          // Clean up stale participant flags (Chairperson can clean any; member can clean own)
+          for (const p of connectedDocs) {
+            const docId = String(p.id || `${meetingId}_${String(p.memberUid || '')}`);
+            const pUid = String(p.memberUid || '');
+            if (docId && (isChair || pUid === caller.uid)) {
+              expireWrites.push({
+                type: 'patch',
+                collection: 'connectParticipants',
+                docId,
+                data: {
+                  isConnected: false,
+                  audioEnabled: false,
+                  videoEnabled: false,
+                  screenSharing: false,
+                  lastLeftAtIso: nowIso,
+                },
+                updateMask: [
+                  'isConnected',
+                  'audioEnabled',
+                  'videoEnabled',
+                  'screenSharing',
+                  'lastLeftAtIso',
+                  'updatedAt',
+                ],
+                serverTimestampFields: ['updatedAt'],
+              });
+            }
+          }
+          await dbCommit(expireWrites, caller.idToken).catch(() => undefined);
+        } else {
+          liveCounts[meetingId] = actualLiveCount;
+        }
+      }
+
+      res.json({ ok: true, liveCounts, expiredMeetingIds });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Unable to reconcile live meetings.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
   // 5. Start Real LiveKit Egress Recording (Strictly Enforces All-Participant Consent First)
   router.post(
     '/recording/start',
-    requireApprovedMember,
+    authMiddleware,
     async (req: AuthenticatedRequest, res) => {
       const caller = req.caller!;
       const meetingId = String((req.body || {}).meetingId || '').trim();
@@ -1773,7 +2184,8 @@ export function createConnectRouter(): express.Router {
       }
 
       try {
-        const meeting = await firestoreGetDoc('connectMeetings', meetingId, caller.idToken);
+        const nowMs = nowMsFn();
+        const meeting = await dbGetDoc('connectMeetings', meetingId, caller.idToken);
         if (!meeting) {
           res.status(404).json({ error: 'Meeting not found.' });
           return;
@@ -1787,14 +2199,42 @@ export function createConnectRouter(): express.Router {
           return;
         }
 
+        const joinGate = evaluateConnectMeetingJoinWindow({
+          title: String(meeting.title || ''),
+          description: String(meeting.description || ''),
+          status: String(meeting.status || 'scheduled'),
+          scheduledDate: String(meeting.scheduledDate || ''),
+          startTime: String(meeting.startTime || ''),
+          endedByName: String(meeting.endedByName || ''),
+          nowMs,
+        });
+        if (!joinGate.allowed) {
+          res.status(joinGate.reason === 'expired' ? 410 : 403).json({
+            error: joinGate.message,
+            expired: joinGate.reason === 'expired',
+            beforeStart: joinGate.reason === 'before_start',
+          });
+          return;
+        }
+
+        if (String(meeting.status || '') !== 'live') {
+          res.status(409).json({
+            error: 'Recording can only start once the meeting is actively live with participants inside the room.',
+          });
+          return;
+        }
+
         if (meeting.recordingActive && meeting.activeRecordingId) {
           res.status(409).json({ error: 'A recording is already active for this meeting.' });
           return;
         }
 
+        const roomName = String(meeting.roomName || meetingId);
+        const roomCheck = await listRoomParticipantsSafe(cfg, roomName);
+
         // Verify consent of all currently active participants
         const [activeParticipants, consentDocs] = await Promise.all([
-          firestoreQueryCollection(
+          dbQuery(
             'connectParticipants',
             [
               { field: 'meetingId', op: 'EQUAL', value: meetingId },
@@ -1803,13 +2243,33 @@ export function createConnectRouter(): express.Router {
             caller.idToken,
             100
           ),
-          firestoreQueryCollection(
+          dbQuery(
             'connectConsents',
             [{ field: 'meetingId', op: 'EQUAL', value: meetingId }],
             caller.idToken,
             100
           ),
         ]);
+
+        const freshConnected = activeParticipants.filter((p) =>
+          isConnectParticipantFresh(
+            {
+              isConnected: Boolean(p.isConnected),
+              lastJoinedAtIso: String(p.lastJoinedAtIso || ''),
+              updatedAt: p.updatedAt,
+            },
+            nowMs
+          )
+        );
+        const actualParticipantCount = roomCheck.reachable
+          ? roomCheck.participants.length
+          : freshConnected.length;
+        if (actualParticipantCount === 0) {
+          res.status(409).json({
+            error: 'Recording cannot start when the meeting room is empty.',
+          });
+          return;
+        }
 
         const consentMap = new Map<string, Record<string, unknown>>();
         for (const c of consentDocs) {
@@ -1818,8 +2278,8 @@ export function createConnectRouter(): express.Router {
 
         const missingConsentNames: string[] = [];
         const participantUidsToCheck =
-          activeParticipants.length > 0
-            ? activeParticipants.map((p) => ({
+          freshConnected.length > 0
+            ? freshConnected.map((p) => ({
                 uid: String(p.memberUid || ''),
                 name: String(p.memberName || 'Member'),
               }))
@@ -1840,7 +2300,6 @@ export function createConnectRouter(): express.Router {
           return;
         }
 
-        const roomName = String(meeting.roomName || meetingId);
         const nowIso = new Date().toISOString();
         const safeTimestamp = nowIso.replace(/[:.]/g, '-');
         const recordingId = `rec_${crypto.randomBytes(8).toString('hex')}`;
@@ -2289,7 +2748,7 @@ export function createConnectRouter(): express.Router {
   // 9. SAVA Minutes Generation From Meeting Transcript (Secretary / Chairperson / Admin Only)
   router.post(
     '/sava-minutes',
-    requireApprovedMember,
+    authMiddleware,
     async (req: AuthenticatedRequest, res) => {
       const caller = req.caller!;
       if (!OFFICER_CREATOR_ROLES.has(caller.role)) {
@@ -2317,14 +2776,14 @@ export function createConnectRouter(): express.Router {
 
       try {
         const [meeting, consents, attendanceDocs] = await Promise.all([
-          firestoreGetDoc('connectMeetings', meetingId, caller.idToken),
-          firestoreQueryCollection(
+          dbGetDoc('connectMeetings', meetingId, caller.idToken),
+          dbQuery(
             'connectConsents',
             [{ field: 'meetingId', op: 'EQUAL', value: meetingId }],
             caller.idToken,
             100
           ),
-          firestoreQueryCollection(
+          dbQuery(
             'connectAttendance',
             [{ field: 'meetingId', op: 'EQUAL', value: meetingId }],
             caller.idToken,
@@ -2358,14 +2817,14 @@ export function createConnectRouter(): express.Router {
           chatDocs,
           existingMinutesDocs,
         ] = await Promise.all([
-          firestoreQueryCollection(
+          dbQuery(
             'directory',
             [{ field: 'status', op: 'EQUAL', value: 'approved' }],
             caller.idToken,
             200
           ).catch(() => []),
           scheduledDate
-            ? firestoreQueryCollection(
+            ? dbQuery(
                 'attendance',
                 [{ field: 'weekDate', op: 'EQUAL', value: scheduledDate }],
                 caller.idToken,
@@ -2373,40 +2832,38 @@ export function createConnectRouter(): express.Router {
               ).catch(() => [])
             : Promise.resolve([]),
           scheduledDate
-            ? firestoreQueryCollection(
+            ? dbQuery(
                 'meetingResponses',
                 [{ field: 'meetingDate', op: 'EQUAL', value: scheduledDate }],
                 caller.idToken,
                 200
               ).catch(() => [])
             : Promise.resolve([]),
-          firestoreQueryCollection('meetings', [], caller.idToken, 100).catch(() => []),
-          firestoreQueryCollection(
+          dbQuery('meetings', [], caller.idToken, 100).catch(() => []),
+          dbQuery(
             'connectChat',
             [{ field: 'meetingId', op: 'EQUAL', value: meetingId }],
             caller.idToken,
             200
           ).catch(() => []),
-          firestoreQueryCollection('minutes', [], caller.idToken, 100).catch(() => []),
+          dbQuery('minutes', [], caller.idToken, 100).catch(() => []),
         ]);
 
-        const rawConnectAgenda = String(meeting.agenda || '').trim();
-        const matchingGovMeeting = scheduledMeetingDocs.find(
-          (m) => String(m.date || '') === scheduledDate
-        );
-        const rawGovernanceAgenda = String(matchingGovMeeting?.agenda || '').trim();
+        const dayAgenda = resolveConnectDayAgenda({
+          scheduledDate,
+          connectAgenda: String(meeting.agenda || ''),
+          governanceMeetings: scheduledMeetingDocs.map((m) => ({
+            date: String(m.date || ''),
+            agenda: String(m.agenda || ''),
+            title: String(m.title || ''),
+          })),
+        });
         const nextMeetingCode = generateNextMeetingCode(
           scheduledMeetingDocs.map((m) => ({ meetingNumber: String(m.meetingNumber || '') })),
           existingMinutesDocs.map((m) => ({ meetingNumber: String(m.meetingNumber || '') }))
         );
-        const calendarAgenda = getApproved2027MeetingByDate(scheduledDate)?.defaultAgenda || '';
-        const isGenericEmpty = (txt: string) =>
-          !txt || /^none(\s+specified)?$/i.test(txt);
         const resolvedAgenda =
-          (!isGenericEmpty(rawConnectAgenda) ? rawConnectAgenda : '') ||
-          (!isGenericEmpty(rawGovernanceAgenda) ? rawGovernanceAgenda : '') ||
-          calendarAgenda ||
-          String(meeting.title || 'None specified');
+          dayAgenda.agendaText || String(meeting.title || 'None specified');
 
         const approvedMembers: DirectoryMember[] = approvedDirectoryDocs.map((d) => ({
           uid: String(d.uid || d.id || ''),
@@ -2480,6 +2937,15 @@ export function createConnectRouter(): express.Router {
           }
         }
         const mergedPresentNames = Array.from(presentDisplaySet);
+        const memberByNameLower = new Map(
+          approvedMembers.map((m) => [m.displayName.trim().toLowerCase(), m])
+        );
+        const registeredDirectoryBlock =
+          approvedMembers.length > 0
+            ? approvedMembers
+                .map((m) => `- ${m.memberCode || 'SA'}: ${m.displayName} (${m.role})`)
+                .join('\n')
+            : 'No directory members loaded.';
 
         const wasPresentAnywhere = (uid: string, name: string) =>
           connectPresentUids.has(uid) ||
@@ -2505,7 +2971,10 @@ export function createConnectRouter(): express.Router {
         const attendanceLines =
           mergedPresentNames.length > 0
             ? [
-                ...mergedPresentNames.map((n) => `- ${n}`),
+                ...mergedPresentNames.map((n) => {
+                  const rec = memberByNameLower.get(n.trim().toLowerCase());
+                  return rec?.memberCode ? `- ${n} (Member Code: ${rec.memberCode})` : `- ${n}`;
+                }),
                 ...(connectAttendanceLines.length > 0
                   ? ['', 'Connect Room Durations:', ...connectAttendanceLines]
                   : []),
@@ -2524,18 +2993,22 @@ export function createConnectRouter(): express.Router {
         const prompt = [
           'You are SAVA (Success Allies Visual Assistant) assisting the Group Secretary of Success Allies Group.',
           'CRITICAL INTEGRITY RULES:',
-          '1. NEVER invent attendance names, prayer leaders, financial figures, contributions, loan approvals, penalties, or decisions that are NOT explicitly stated in the verified transcript, chat messages, scheduled agenda, or attendance/apology records below.',
-          '2. Use the SCHEDULED DAY AGENDA verbatim as Section 3 (Agenda) in formattedMinutesText and note which agenda items were covered or deferred in the transcript.',
+          '1. NEVER invent attendance names, member codes, prayer leaders, financial figures, contributions, loan approvals, penalties, or decisions that are NOT explicitly stated in the verified transcript, chat messages, scheduled agenda, or attendance/apology records below.',
+          '2. Use the SCHEDULED DAY AGENDA verbatim as Section 3 (Agenda) in formattedMinutesText and clearly map which agenda points were covered or deferred in the transcript.',
           '3. For Attendance in formattedMinutesText, use MEMBERS PRESENT automatically from room/check-in attendance, and cross-check any non-attending members against the Chairperson dashboard attendance & apologies lists below (distinguishing "Absent with Apology" vs "Absent Without Apology").',
-          '4. Identify who led the OPENING PRAYER and who led the CLOSING PRAYER strictly from the transcript/chat. Leave empty string "" if not mentioned.',
-          '5. Summarize notable member activities (who presented, proposed, seconded, asked questions, or led prayers) strictly from the transcript/chat.',
-          '6. Clearly separate CONFIRMED DECISIONS (explicitly agreed in the transcript) from SUGGESTED ACTION ITEMS / SECRETARY NOTES.',
-          '7. Output strictly valid JSON with keys: "meetingSummary" (string), "agendaItemsCovered" (string), "confirmedDecisions" (string), "suggestedActions" (string), "aobAndClosing" (string), "openingPrayerBy" (string), "closingPrayerBy" (string), "memberActivities" (string[]), "formattedMinutesText" (string).',
+          '4. Identify speaking members accurately by full name and member code (e.g., SA001, SA002, SA003) using both transcript speaker tags ([SA003] Name:) and the REGISTERED MEMBER DIRECTORY below.',
+          '5. Identify who led the OPENING PRAYER and who led the CLOSING PRAYER strictly from the transcript/chat. Leave empty string "" if not mentioned.',
+          '6. Summarize notable member activities (who opened with prayer, presented, proposed, seconded, asked questions, or closed with prayer) strictly from the transcript/chat.',
+          '7. Clearly separate CONFIRMED DECISIONS (explicitly agreed in the transcript) from SUGGESTED ACTION ITEMS / SECRETARY NOTES.',
           '',
+          `MEETING CODE: ${nextMeetingCode}`,
           `MEETING TITLE: ${String(meeting.title || '')}`,
           `DATE: ${scheduledDate} at ${String(meeting.startTime || '')} EAT`,
+          `AGENDA SOURCE: ${dayAgenda.sourceLabel || 'Scheduled Meeting Agenda'}`,
           `DESCRIPTION: ${String(meeting.description || 'None')}`,
           `SCHEDULED DAY AGENDA:\n${resolvedAgenda}`,
+          '',
+          `REGISTERED MEMBER DIRECTORY:\n${registeredDirectoryBlock}`,
           '',
           `MEMBERS PRESENT (${mergedPresentNames.length}):\n${attendanceLines}`,
           '',
@@ -2543,7 +3016,7 @@ export function createConnectRouter(): express.Router {
           '',
           `ABSENT WITHOUT APOLOGY (PER CHAIRPERSON DASHBOARD / NO CHECK-IN OR APOLOGY) (${effectiveAbsentWithoutApology.length}):\n${absentWithoutApologyBlock}`,
           '',
-          `PRE-DETECTED PRAYER LEADERS (verify against transcript):\nOpening: ${extractedInsights.openingPrayerBy || 'Not detected'}\nClosing: ${extractedInsights.closingPrayerBy || 'Not detected'}`,
+          `PRE-DETECTED PRAYER LEADERS & ACTIVITIES:\nOpening: ${extractedInsights.openingPrayerBy || 'Not detected'}\nClosing: ${extractedInsights.closingPrayerBy || 'Not detected'}\nDetected Member Turns:\n${extractedInsights.memberActivities.slice(0, 10).map((a) => `- ${a}`).join('\n') || '- None detected'}`,
           '',
           `MEETING CHAT LOG:\n${chatLogSummary.slice(0, 4000)}`,
           '',
@@ -2582,26 +3055,59 @@ export function createConnectRouter(): express.Router {
           httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
         });
 
+        // Free-tier Gemini models via Interactions API (Spark-compatible zero-cost setup)
         const models = ['gemini-3.5-flash-lite', 'gemini-helium', 'gemini-4-hydrogen'] as const;
         let rawText = '';
         let activeModel: string = models[0];
         let lastError: unknown = null;
 
+        const minutesResponseSchema = {
+          type: 'object',
+          properties: {
+            meetingSummary: { type: 'string' },
+            agendaItemsCovered: { type: 'string' },
+            confirmedDecisions: { type: 'string' },
+            suggestedActions: { type: 'string' },
+            aobAndClosing: { type: 'string' },
+            openingPrayerBy: { type: 'string' },
+            closingPrayerBy: { type: 'string' },
+            memberActivities: {
+              type: 'array',
+              items: { type: 'string' },
+            },
+            formattedMinutesText: { type: 'string' },
+          },
+          required: [
+            'meetingSummary',
+            'agendaItemsCovered',
+            'confirmedDecisions',
+            'suggestedActions',
+            'aobAndClosing',
+            'openingPrayerBy',
+            'closingPrayerBy',
+            'memberActivities',
+            'formattedMinutesText',
+          ],
+        };
+
         for (const model of models) {
           activeModel = model;
           try {
-            const resp = await ai.models.generateContent({
+            const interaction = await ai.interactions.create({
               model,
-              contents: [{ role: 'user', parts: [{ text: prompt }] }],
-              config: {
-                responseMimeType: 'application/json',
-                ...(model === 'gemini-4-hydrogen'
-                  ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
-                  : {}),
+              input: prompt,
+              system_instruction:
+                'You are SAVA (Success Allies Visual Assistant) for Success Allies Group. Draft structured, accurate group minutes strictly grounded in the meeting transcript, room chat, day agenda, and attendance records. Identify speakers by member code (SA001, SA002, SA003) and full name, extract prayer leaders if stated, and return valid JSON.',
+              store: false,
+              response_format: {
+                type: 'text',
+                mime_type: 'application/json',
+                schema: minutesResponseSchema,
               },
             });
-            if (resp.text && resp.text.trim()) {
-              rawText = resp.text.trim();
+            const text = interaction.output_text?.trim();
+            if (text) {
+              rawText = text;
               break;
             }
           } catch (err) {

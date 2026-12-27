@@ -69,9 +69,11 @@ import {
 } from '../lib/accounting';
 import { computeTreasurerFinancialIntelligence } from '../lib/loanScoringEngine';
 import {
+  beginBackgroundPickerActivity,
   createFraudAlert,
   createInAppNotification,
   disburseApprovedLoan,
+  endBackgroundPickerActivity,
   executeDualOfficerSavingsRecovery,
   generateLoanClearanceCertificate,
   initiateSavingsRecovery,
@@ -3276,7 +3278,10 @@ export function TreasurerWorkspace({
           </div>
 
           {/* Tamper-Evident Receipt Fraud Verification Desk */}
-          <div className="bg-white dark:bg-[#18271D] border border-[#DCE5DC] dark:border-[#2A3D30] rounded-xl p-5 space-y-4">
+          <div
+            data-uploading-receipt={uploadParseBusy ? 'true' : undefined}
+            className="bg-white dark:bg-[#18271D] border border-[#DCE5DC] dark:border-[#2A3D30] rounded-xl p-5 space-y-4"
+          >
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div>
                 <h2 className="font-display text-base font-bold flex items-center gap-2 text-[#14231B] dark:text-[#EAF2EC]">
@@ -3289,7 +3294,13 @@ export function TreasurerWorkspace({
               </div>
               <button
                 type="button"
-                onClick={() => setReceiptScannerOpen(true)}
+                data-allow-background-picker="true"
+                onPointerDown={() => markExternalAppLaunchWindow(600_000)}
+                onTouchStart={() => markExternalAppLaunchWindow(600_000)}
+                onClick={() => {
+                  markExternalAppLaunchWindow(600_000);
+                  setReceiptScannerOpen(true);
+                }}
                 className="px-3.5 py-2 min-h-[40px] rounded-lg border border-[#0E6B38] bg-[#F4F9F5] dark:bg-[#0E2819] text-xs font-bold text-[#0E6B38] dark:text-[#6EE7A0] hover:bg-[#E7F4EC] inline-flex items-center gap-1.5 cursor-pointer shrink-0"
               >
                 <Camera className="w-4 h-4" />
@@ -3301,8 +3312,9 @@ export function TreasurerWorkspace({
             <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
               <label
                 data-allow-background-picker="true"
-                onPointerDown={() => markExternalAppLaunchWindow(300_000)}
-                onClick={() => markExternalAppLaunchWindow(300_000)}
+                onPointerDown={() => markExternalAppLaunchWindow(600_000)}
+                onTouchStart={() => markExternalAppLaunchWindow(600_000)}
+                onClick={() => markExternalAppLaunchWindow(600_000)}
                 className="flex-1 px-4 py-3 rounded-xl border-2 border-dashed border-[#0E6B38]/45 dark:border-[#6EE7A0]/40 bg-[#F4F9F5] dark:bg-[#0F2417] hover:bg-[#EAF5EE] dark:hover:bg-[#132E1E] transition-colors flex items-center gap-3 cursor-pointer"
               >
                 <div className="w-9 h-9 rounded-lg bg-[#0E6B38] text-white flex items-center justify-center shrink-0">
@@ -3330,18 +3342,19 @@ export function TreasurerWorkspace({
                   type="file"
                   accept="image/*,application/pdf,.pdf"
                   data-allow-background-picker="true"
-                  className="hidden"
+                  onClick={() => markExternalAppLaunchWindow(600_000)}
+                  className="sr-only"
                   onChange={async (e) => {
-                    shortenExternalAppLaunchGrace(2_000);
-                    const file = e.target.files?.[0];
-                    e.target.value = '';
-                    if (!file) return;
-                    setUploadParseBusy(true);
-                    setRevokeFeedback({});
-                    setActiveVerifiedInput('');
-                    setActiveUploadInvalidMessage('');
-                    setActiveClaimedOverrides(undefined);
+                    beginBackgroundPickerActivity(600_000);
                     try {
+                      const file = e.target.files?.[0];
+                      e.target.value = '';
+                      if (!file) return;
+                      setUploadParseBusy(true);
+                      setRevokeFeedback({});
+                      setActiveVerifiedInput('');
+                      setActiveUploadInvalidMessage('');
+                      setActiveClaimedOverrides(undefined);
                       const extracted = await extractReceiptPayloadFromFile(file);
                       setUploadedReceiptFile(extracted);
                       if (extracted.queryInput) {
@@ -3351,6 +3364,8 @@ export function TreasurerWorkspace({
                       }
                     } finally {
                       setUploadParseBusy(false);
+                      endBackgroundPickerActivity(60_000);
+                      shortenExternalAppLaunchGrace(60_000);
                     }
                   }}
                 />

@@ -670,6 +670,206 @@ export function getNextApproved2027Meeting(fromIsoDate: string): Approved2027Mee
   return APPROVED_2027_MEETINGS.find((m) => m.date >= normalized) || null;
 }
 
+export interface ResolvedConnectDayAgenda {
+  agendaText: string;
+  sourceLabel: string;
+  roadmapSlot: Approved2027MeetingSlot | null;
+}
+
+export function resolveConnectDayAgenda(params: {
+  scheduledDate?: string;
+  connectAgenda?: string;
+  governanceMeetings?: Array<Pick<MeetingRecord, 'date' | 'agenda' | 'title'>>;
+}): ResolvedConnectDayAgenda {
+  const normalizedDate = (params.scheduledDate || '').slice(0, 10);
+  const roadmapSlot = normalizedDate ? getApproved2027MeetingByDate(normalizedDate) : null;
+  const isGenericEmpty = (txt: string) => !txt || /^none(\s+specified)?$/i.test(txt.trim());
+
+  const cleanConnect = (params.connectAgenda || '').trim();
+  if (!isGenericEmpty(cleanConnect)) {
+    return {
+      agendaText: cleanConnect,
+      sourceLabel: 'Scheduled Connect Room Agenda',
+      roadmapSlot,
+    };
+  }
+
+  const matchingGov = (params.governanceMeetings || []).find(
+    (m) => (m.date || '').slice(0, 10) === normalizedDate && !isGenericEmpty(m.agenda || '')
+  );
+  if (matchingGov?.agenda) {
+    return {
+      agendaText: matchingGov.agenda.trim(),
+      sourceLabel: 'Secretary Scheduled Meeting Agenda',
+      roadmapSlot,
+    };
+  }
+
+  if (roadmapSlot) {
+    return {
+      agendaText: roadmapSlot.defaultAgenda,
+      sourceLabel: `Stored 2027–2028 Agenda (${roadmapSlot.meetingNumber})`,
+      roadmapSlot,
+    };
+  }
+
+  return {
+    agendaText: '',
+    sourceLabel: '',
+    roadmapSlot: null,
+  };
+}
+
+export interface UpcomingAgendaCatalogItem {
+  key: string;
+  source: 'connect_room' | 'governance_meeting' | 'stored_2027_roadmap';
+  sourceLabel: string;
+  meetingNumber: string;
+  date: string;
+  startTimeEat: string;
+  title: string;
+  phaseLabel: string;
+  agendaText: string;
+  agendaPoints: string[];
+  expectedDecisionOutput: string;
+  isRecommendedAddition?: boolean;
+  isYearEndSpecial?: boolean;
+}
+
+export function buildUpcomingAgendasCatalog(params: {
+  fromDateIso: string;
+  searchQuery?: string;
+  sourceFilter?: 'all' | 'scheduled' | 'roadmap';
+  connectMeetings?: Array<{
+    meetingId: string;
+    title: string;
+    scheduledDate: string;
+    startTime: string;
+    agenda?: string;
+    status: string;
+  }>;
+  governanceMeetings?: Array<
+    Pick<MeetingRecord, 'id' | 'meetingNumber' | 'title' | 'date' | 'time' | 'agenda' | 'status'>
+  >;
+}): UpcomingAgendaCatalogItem[] {
+  const fromDate = (params.fromDateIso || '').slice(0, 10);
+  const filterMode = params.sourceFilter || 'all';
+  const items: UpcomingAgendaCatalogItem[] = [];
+  const seenKeys = new Set<string>();
+
+  if (filterMode === 'all' || filterMode === 'scheduled') {
+    for (const cm of params.connectMeetings || []) {
+      const date = (cm.scheduledDate || '').slice(0, 10);
+      if (cm.status === 'ended' || cm.status === 'expired' || cm.status === 'cancelled') continue;
+      if (fromDate && date && date < fromDate) continue;
+      const roadmapMatch = getApproved2027MeetingByDate(date);
+      const agendaText =
+        cm.agenda && !/^none(\s+specified)?$/i.test(cm.agenda.trim())
+          ? cm.agenda.trim()
+          : roadmapMatch?.defaultAgenda || cm.title;
+      const k = `connect_${cm.meetingId}`;
+      seenKeys.add(k);
+      items.push({
+        key: k,
+        source: 'connect_room',
+        sourceLabel: 'Upcoming Connect Room',
+        meetingNumber: roadmapMatch?.meetingNumber || 'CONNECT',
+        date,
+        startTimeEat: cm.startTime ? `${cm.startTime.replace(/\s*EAT$/i, '')} EAT` : '21:10 EAT',
+        title: cm.title,
+        phaseLabel: roadmapMatch?.phaseLabel || 'Scheduled Connect Session',
+        agendaText,
+        agendaPoints: roadmapMatch?.agendaPoints || [],
+        expectedDecisionOutput: roadmapMatch?.expectedDecisionOutput || '',
+      });
+    }
+
+    for (const gm of params.governanceMeetings || []) {
+      const date = (gm.date || '').slice(0, 10);
+      if (gm.status === 'completed' || gm.status === 'archived') continue;
+      if (fromDate && date && date < fromDate) continue;
+      const roadmapMatch = getApproved2027MeetingByDate(date);
+      const agendaText =
+        gm.agenda && !/^none(\s+specified)?$/i.test(gm.agenda.trim())
+          ? gm.agenda.trim()
+          : roadmapMatch?.defaultAgenda || gm.title;
+      const k = `gov_${gm.id || `${gm.meetingNumber}_${date}`}`;
+      if (seenKeys.has(k)) continue;
+      seenKeys.add(k);
+      items.push({
+        key: k,
+        source: 'governance_meeting',
+        sourceLabel: 'Secretary Scheduled Meeting',
+        meetingNumber: gm.meetingNumber || roadmapMatch?.meetingNumber || 'MTG',
+        date,
+        startTimeEat: gm.time || '21:10 EAT',
+        title: gm.title,
+        phaseLabel: roadmapMatch?.phaseLabel || 'Scheduled Governance Sitting',
+        agendaText,
+        agendaPoints: roadmapMatch?.agendaPoints || [],
+        expectedDecisionOutput: roadmapMatch?.expectedDecisionOutput || '',
+      });
+    }
+  }
+
+  if (filterMode === 'all' || filterMode === 'roadmap') {
+    for (const slot of APPROVED_2027_MEETINGS) {
+      if (filterMode !== 'roadmap' && fromDate && slot.date < fromDate && !params.searchQuery?.trim()) {
+        // In 'all' mode, show future roadmap agendas; in 'roadmap' mode, always show all 33 agendas
+        continue;
+      }
+      const k = `roadmap_${slot.meetingNumber}_${slot.date}`;
+      seenKeys.add(k);
+      items.push({
+        key: k,
+        source: 'stored_2027_roadmap',
+        sourceLabel: 'Stored 2027–2028 Agenda',
+        meetingNumber: slot.meetingNumber,
+        date: slot.date,
+        startTimeEat: slot.startEatTime,
+        title: slot.title,
+        phaseLabel: slot.phaseLabel,
+        agendaText: slot.defaultAgenda,
+        agendaPoints: [...slot.agendaPoints],
+        expectedDecisionOutput: slot.expectedDecisionOutput,
+        isRecommendedAddition: slot.isRecommendedAddition,
+        isYearEndSpecial: slot.isYearEndSpecial,
+      });
+    }
+  }
+
+  const q = (params.searchQuery || '').trim().toLowerCase();
+  const filtered = q
+    ? items.filter((item) => {
+        const haystack = [
+          item.meetingNumber,
+          item.date,
+          item.title,
+          item.phaseLabel,
+          item.sourceLabel,
+          item.agendaText,
+          item.expectedDecisionOutput,
+          ...item.agendaPoints,
+        ]
+          .join(' ')
+          .toLowerCase();
+        return haystack.includes(q);
+      })
+    : items;
+
+  filtered.sort((a, b) => {
+    const d = (a.date || '').localeCompare(b.date || '');
+    if (d !== 0) return d;
+    if (a.source !== b.source) {
+      const rank = { connect_room: 0, governance_meeting: 1, stored_2027_roadmap: 2 };
+      return rank[a.source] - rank[b.source];
+    }
+    return a.meetingNumber.localeCompare(b.meetingNumber);
+  });
+
+  return filtered;
+}
+
 export function build2027FortnightlyMeetingsIcs(params: {
   portalUrl?: string;
   defaultMeetLink?: string;

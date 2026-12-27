@@ -10,7 +10,7 @@ export interface ExtractedReceiptFileData {
   parseFailure?: string;
 }
 
-const RECEIPT_NO_REGEX = /\b(SA-(?:DEMO-)?\d{4}-\d{4,}|RCP-\d{6,}-\d{3,})\b/i;
+const RECEIPT_NO_REGEX = /\b(SA-(?:DEMO-|STMT-|STD-|LN-)?\d{4,}-\d{4,}|RCP-\d{6,}-\d{3,})\b/i;
 const MEMBER_ID_REGEX = /\b(SA-MEM-[A-Z0-9-]+)\b/i;
 
 function cleanLabelValue(raw: string): string {
@@ -49,27 +49,29 @@ export function parseReceiptTextLines(rawLines: string[]): Partial<ParsedReceipt
     const line = lines[i];
     const upper = line.toUpperCase();
 
-    if (!result.receiptNumber && upper === 'RECEIPT NUMBER') {
+    if (!result.receiptNumber && (upper === 'RECEIPT NUMBER' || upper === 'DISBURSEMENT RECEIPT NUMBER')) {
       const v = nextNonEmpty(i);
       if (v && !v.toUpperCase().includes('DATE')) result.receiptNumber = v.toUpperCase();
-    } else if (!result.claimedMemberName && upper === 'MEMBER NAME') {
+    } else if (!result.claimedMemberName && (upper === 'MEMBER NAME' || upper === 'BORROWER FULL NAME')) {
       const v = nextNonEmpty(i);
       if (v && !v.toUpperCase().includes('MEMBER ID')) result.claimedMemberName = v;
     } else if (!result.claimedMemberCode && upper === 'MEMBER ID') {
       const v = nextNonEmpty(i);
-      if (v && !v.toUpperCase().includes('PAYMENT')) result.claimedMemberCode = v.toUpperCase();
+      if (v && !v.toUpperCase().includes('PAYMENT') && !v.toUpperCase().includes('LOAN')) result.claimedMemberCode = v.toUpperCase();
     } else if (!result.claimedCategory && upper === 'PAYMENT CATEGORY') {
       const v = nextNonEmpty(i);
       if (v && !v.toUpperCase().includes('PAYMENT METHOD')) result.claimedCategory = v;
     } else if (
       !result.claimedTxId &&
-      (upper === 'M-PESA TRANSACTION REFERENCE' || upper === 'M-PESA TRANSACTION CODE')
+      (upper === 'M-PESA TRANSACTION REFERENCE' ||
+        upper === 'M-PESA TRANSACTION CODE' ||
+        upper === 'PAYOUT REFERENCE CODE')
     ) {
       const v = nextNonEmpty(i);
-      if (v && !v.toUpperCase().includes('PAYMENT STATUS') && !v.toUpperCase().includes('AMOUNT')) {
+      if (v && !v.toUpperCase().includes('PAYMENT STATUS') && !v.toUpperCase().includes('AMOUNT') && !v.toUpperCase().includes('DISBURSEMENT STATUS')) {
         result.claimedTxId = v.toUpperCase();
       }
-    } else if (upper === 'AMOUNT RECEIVED') {
+    } else if (upper === 'AMOUNT RECEIVED' || upper === 'AMOUNT DISBURSED') {
       const amtLine = nextNonEmpty(i);
       const amtMatch = amtLine.match(/(?:KSh|KES)?\s*([\d,]+(?:\.\d{1,2})?)/i);
       if (amtMatch) {
@@ -227,7 +229,7 @@ export async function extractReceiptPayloadFromFile(file: File): Promise<Extract
       const pdfDoc = await loadingTask.promise;
       const page = await pdfDoc.getPage(1);
 
-      const viewport = page.getViewport({ scale: 2.2 });
+      const viewport = page.getViewport({ scale: 2.6 });
       const canvas = document.createElement('canvas');
       canvas.width = Math.max(1, Math.round(viewport.width));
       canvas.height = Math.max(1, Math.round(viewport.height));

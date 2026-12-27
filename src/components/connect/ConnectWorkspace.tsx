@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { collection, onSnapshot, query, where } from 'firebase/firestore';
 import {
   AlertTriangle,
+  BookOpen,
   Calendar,
   CheckCircle2,
   ClipboardList,
@@ -13,6 +14,7 @@ import {
   HardDrive,
   History,
   Link2,
+  Lock,
   Mic,
   MonitorCheck,
   Play,
@@ -45,12 +47,15 @@ import type {
 } from '../../types/portal';
 import {
   buildConnectWhatsAppShareUrl,
+  classifyConnectMeetingForDashboard,
   CONNECT_BRAND_TAGLINE,
   CONNECT_BRAND_TITLE,
   detectBrowserScreenShareSupport,
-  evaluateConnectMeetingActivationGate,
   formatBytesHuman,
   formatDurationClock,
+  formatIsoToEatDateTime,
+  formatIsoToEatTime,
+  isAutoScheduledMondayConnectMeeting,
   parseMeetingIdFromInput,
 } from '../../lib/connectHelpers';
 import { CONNECT_AUDIO_CAPTURE_DEFAULTS } from '../../lib/connectAudioEngine';
@@ -59,14 +64,20 @@ import {
   deleteConnectRecordingApi,
   fetchConnectStatus,
   fetchRecordingPlaybackUrlApi,
+  reconcileConnectLiveMeetingsApi,
   syncConnectRecordingApi,
 } from '../../lib/connectService';
 import { getTodayNairobiIso } from '../../lib/accounting';
+import {
+  buildUpcomingAgendasCatalog,
+  getApproved2027MeetingByDate,
+} from '../../lib/fortnightly2027Calendar';
 import { ConnectLiveRoom } from './ConnectLiveRoom';
 import { ConnectSavaMinutesModal } from './ConnectSavaMinutesModal';
 
 export type ConnectSubTab =
   | 'dashboard'
+  | 'agendas'
   | 'schedule'
   | 'join'
   | 'room'
@@ -115,6 +126,8 @@ export function ConnectWorkspace({
   const [readiness, setReadiness] = useState<ConnectReadinessStatus | null>(null);
   const [statusError, setStatusError] = useState('');
   const [toast, setToast] = useState('');
+  const [serverLiveCounts, setServerLiveCounts] = useState<Record<string, number>>({});
+  const [dashboardNowMs, setDashboardNowMs] = useState(() => Date.now());
 
   // Schedule Meeting Form
   const [schedTitle, setSchedTitle] = useState('');
@@ -137,6 +150,10 @@ export function ConnectWorkspace({
 
   // History Search
   const [historySearch, setHistorySearch] = useState('');
+
+  // Incoming Agendas Browser & Search
+  const [agendaSearch, setAgendaSearch] = useState('');
+  const [agendaSourceFilter, setAgendaSourceFilter] = useState<'all' | 'scheduled' | 'roadmap'>('all');
 
   // Recording Playback & Delete
   const [playbackMedia, setPlaybackMedia] = useState<{
@@ -302,9 +319,41 @@ export function ConnectWorkspace({
     }
   }, []);
 
+  const runLiveReconciliation = useCallback(async () => {
+    try {
+      const res = await reconcileConnectLiveMeetingsApi();
+      if (res?.liveCounts && typeof res.liveCounts === 'object') {
+        setServerLiveCounts(res.liveCounts);
+      }
+    } catch {
+      // Non-fatal fallback: dashboard client classification still hides stale empty live rooms
+    }
+  }, []);
+
   useEffect(() => {
     void loadReadiness();
-  }, [loadReadiness]);
+    void runLiveReconciliation();
+    const tickTimer = window.setInterval(() => {
+      setDashboardNowMs(Date.now());
+    }, 15_000);
+    const reconcileTimer = window.setInterval(() => {
+      void runLiveReconciliation();
+    }, 30_000);
+    const handleFocusOrVisibility = () => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        setDashboardNowMs(Date.now());
+        void runLiveReconciliation();
+      }
+    };
+    window.addEventListener('focus', handleFocusOrVisibility);
+    document.addEventListener('visibilitychange', handleFocusOrVisibility);
+    return () => {
+      window.clearInterval(tickTimer);
+      window.clearInterval(reconcileTimer);
+      window.removeEventListener('focus', handleFocusOrVisibility);
+      document.removeEventListener('visibilitychange', handleFocusOrVisibility);
+    };
+  }, [loadReadiness, runLiveReconciliation]);
 
   // Handle direct /meeting/{meetingId} deep-link arrival
   useEffect(() => {
@@ -320,14 +369,36 @@ export function ConnectWorkspace({
     [activeMeetingId, meetings]
   );
 
-  const liveMeetings = useMemo(() => meetings.filter((m) => m.status === 'live'), [meetings]);
+  const classifiedByMeetingId = useMemo(() => {
+    const map = new Map<string, ReturnType<typeof classifyConnectMeetingForDashboard>>();
+    for (const m of meetings) {
+      map.set(
+        m.meetingId,
+        classifyConnectMeetingForDashboard({
+          meeting: m,
+          participants,
+          nowMs: dashboardNowMs,
+          serverLiveCount:
+            typeof serverLiveCounts[m.meetingId] === 'number'
+              ? serverLiveCounts[m.meetingId]
+              : undefined,
+        })
+      );
+    }
+    return map;
+  }, [dashboardNowMs, meetings, participants, serverLiveCounts]);
+
+  const liveMeetings = useMemo(
+    () => meetings.filter((m) => classifiedByMeetingId.get(m.meetingId)?.bucket === 'live'),
+    [classifiedByMeetingId, meetings]
+  );
   const upcomingMeetings = useMemo(
-    () => meetings.filter((m) => m.status === 'scheduled'),
-    [meetings]
+    () => meetings.filter((m) => classifiedByMeetingId.get(m.meetingId)?.bucket === 'scheduled'),
+    [classifiedByMeetingId, meetings]
   );
   const completedMeetings = useMemo(
-    () => meetings.filter((m) => m.status === 'ended' || m.status === 'cancelled'),
-    [meetings]
+    () => meetings.filter((m) => classifiedByMeetingId.get(m.meetingId)?.bucket === 'ended'),
+    [classifiedByMeetingId, meetings]
   );
 
   const filteredHistory = useMemo(() => {
@@ -343,13 +414,28 @@ export function ConnectWorkspace({
 
   const participantCountByMeeting = useMemo(() => {
     const counts = new Map<string, number>();
-    for (const p of participants) {
-      if (p.isConnected === true) {
-        counts.set(p.meetingId, (counts.get(p.meetingId) || 0) + 1);
-      }
+    for (const [meetingId, info] of classifiedByMeetingId.entries()) {
+      counts.set(meetingId, info.liveCount);
     }
     return counts;
-  }, [participants]);
+  }, [classifiedByMeetingId]);
+
+  const upcomingAgendasList = useMemo(
+    () =>
+      buildUpcomingAgendasCatalog({
+        fromDateIso: getTodayNairobiIso(),
+        searchQuery: agendaSearch,
+        sourceFilter: agendaSourceFilter,
+        connectMeetings: [...liveMeetings, ...upcomingMeetings],
+        governanceMeetings,
+      }),
+    [agendaSearch, agendaSourceFilter, governanceMeetings, liveMeetings, upcomingMeetings]
+  );
+
+  const selectedDateRoadmapSlot = useMemo(
+    () => getApproved2027MeetingByDate(schedDate),
+    [schedDate]
+  );
 
   const handleCreateMeeting = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -381,22 +467,28 @@ export function ConnectWorkspace({
 
   const handleOpenMeetingRoom = (meetingId: string) => {
     setJoinError('');
+    setStatusError('');
     const target = meetings.find((m) => m.meetingId === meetingId);
     if (!target) {
-      setJoinError('Meeting ID not found in active Success Allies meetings.');
+      const msg = 'Meeting ID not found in active Success Allies meetings.';
+      setJoinError(msg);
+      setStatusError(msg);
       return;
     }
-    if (target.status === 'ended' || target.status === 'cancelled') {
-      setJoinError(
-        target.endedByName?.includes('Auto-expired')
-          ? `This meeting link ("${target.title}") has expired automatically after the last participant left. Generate a new meeting link to meet again.`
-          : `This meeting ("${target.title}") has already ${target.status} and its link has expired. Generate a new meeting link to meet again.`
-      );
-      return;
-    }
-    const gate = evaluateConnectMeetingActivationGate(target, Date.now());
-    if (!gate.isOpen) {
-      setJoinError(gate.reason);
+    const nowNow = Date.now();
+    setDashboardNowMs(nowNow);
+    const info = classifyConnectMeetingForDashboard({
+      meeting: target,
+      participants,
+      nowMs: nowNow,
+      serverLiveCount:
+        typeof serverLiveCounts[target.meetingId] === 'number'
+          ? serverLiveCounts[target.meetingId]
+          : undefined,
+    });
+    if (!info.joinWindow.allowed) {
+      setJoinError(info.joinWindow.message);
+      setStatusError(info.joinWindow.message);
       return;
     }
     setActiveMeetingId(meetingId);
@@ -531,6 +623,7 @@ export function ConnectWorkspace({
 
   const navButtons: Array<{ key: ConnectSubTab; label: string; icon: typeof Video; visible: boolean }> = [
     { key: 'dashboard', label: 'Dashboard', icon: Video, visible: true },
+    { key: 'agendas', label: '33 Meeting Agendas', icon: BookOpen, visible: true },
     { key: 'schedule', label: 'Schedule Meeting', icon: PlusCircle, visible: canCreateMeetings },
     { key: 'join', label: 'Join Meeting', icon: Link2, visible: true },
     { key: 'room', label: 'Live Room', icon: MonitorCheck, visible: true },
@@ -664,7 +757,7 @@ export function ConnectWorkspace({
           )}
 
           {/* Summary Stat Strip */}
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
             <div className="bg-white dark:bg-[#18271D] border border-[#DCE5DC] dark:border-[#2A3D30] rounded-xl p-4">
               <div className="text-[11px] font-semibold text-[#4B5E52] dark:text-[#9DB0A2]">
                 Live Now
@@ -697,6 +790,19 @@ export function ConnectWorkspace({
                 {recordings.filter((r) => r.status === 'completed').length}
               </div>
             </div>
+            <button
+              type="button"
+              onClick={() => setSubTab('agendas')}
+              className="bg-white dark:bg-[#18271D] border border-[#DCE5DC] dark:border-[#2A3D30] hover:border-[#0E6B38] dark:hover:border-[#6EE7A0] rounded-xl p-4 text-left transition-colors cursor-pointer group"
+            >
+              <div className="text-[11px] font-semibold text-[#0E6B38] dark:text-[#6EE7A0] flex items-center justify-between">
+                <span>33 Stored Agendas</span>
+                <BookOpen className="w-3.5 h-3.5 opacity-70 group-hover:opacity-100" />
+              </div>
+              <div className="font-display font-bold text-2xl text-[#14231B] dark:text-[#EAF2EC] mt-1 font-mono-num">
+                33
+              </div>
+            </button>
           </div>
 
           {/* Active & Upcoming Meetings */}
@@ -718,8 +824,12 @@ export function ConnectWorkspace({
             ) : (
               <div className="space-y-3">
                 {[...liveMeetings, ...upcomingMeetings].map((m) => {
+                  const info = classifiedByMeetingId.get(m.meetingId);
                   const liveCount = participantCountByMeeting.get(m.meetingId) || 0;
-                  const gate = evaluateConnectMeetingActivationGate(m, Date.now());
+                  const isLiveCard = info?.bucket === 'live' && liveCount > 0;
+                  const isBeforeStart = info?.joinWindow.reason === 'before_start';
+                  const isAutoMonday = isAutoScheduledMondayConnectMeeting(m);
+                  const opensTimeLabel = isAutoMonday ? '9:00 PM EAT' : `${m.startTime} EAT`;
                   const hasRec = recordings.some(
                     (r) => r.meetingId === m.meetingId && r.status === 'completed'
                   );
@@ -732,20 +842,14 @@ export function ConnectWorkspace({
                         <div className="flex flex-wrap items-center gap-2">
                           <span
                             className={`px-2 py-0.5 rounded-md text-[10px] font-bold uppercase ${
-                              m.status === 'live'
+                              isLiveCard
                                 ? 'bg-red-600 text-white'
-                                : !gate.isOpen
-                                  ? 'bg-amber-100 dark:bg-amber-900/50 text-[#A56D0A] dark:text-[#FBBF24]'
-                                  : 'bg-emerald-100 dark:bg-emerald-900/60 text-[#0E6B38] dark:text-[#6EE7A0]'
+                                : 'bg-emerald-100 dark:bg-emerald-900/60 text-[#0E6B38] dark:text-[#6EE7A0]'
                             }`}
                           >
-                            {m.status === 'live'
-                              ? 'LIVE NOW'
-                              : !gate.isOpen
-                                ? 'OPENS 9:00 PM EAT'
-                                : 'SCHEDULED'}
+                            {isLiveCard ? 'LIVE NOW' : 'SCHEDULED'}
                           </span>
-                          {m.recordingActive && (
+                          {m.recordingActive && isLiveCard && (
                             <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-red-100 dark:bg-red-950 text-red-700 dark:text-red-300">
                               Recording Active
                             </span>
@@ -755,10 +859,21 @@ export function ConnectWorkspace({
                               Recording Ready
                             </span>
                           )}
-                          <span className="text-[11px] text-[#4B5E52] dark:text-[#9DB0A2] flex items-center gap-1">
-                            <Users className="w-3.5 h-3.5" />
-                            {liveCount} live
-                          </span>
+                          {isLiveCard ? (
+                            <span className="text-[11px] text-[#4B5E52] dark:text-[#9DB0A2] flex items-center gap-1">
+                              <Users className="w-3.5 h-3.5" />
+                              {liveCount} live
+                            </span>
+                          ) : (
+                            <span className="text-[11px] text-[#4B5E52] dark:text-[#9DB0A2] flex items-center gap-1">
+                              <Clock className="w-3.5 h-3.5" />
+                              {isBeforeStart
+                                ? `Locked until ${opensTimeLabel}`
+                                : isAutoMonday
+                                  ? 'Open from 9:00 PM EAT (0 in room)'
+                                  : 'Open anytime (0 in room)'}
+                            </span>
+                          )}
                         </div>
 
                         <h4 className="font-display font-bold text-sm text-[#14231B] dark:text-[#EAF2EC]">
@@ -775,11 +890,6 @@ export function ConnectWorkspace({
                           </span>
                           <span>Host: {m.createdByName}</span>
                         </div>
-                        {!gate.isOpen && (
-                          <p className="text-[11px] font-semibold text-[#A56D0A] dark:text-[#FBBF24]">
-                            Link locked until 9:00 PM EAT on {m.scheduledDate} (opens in {gate.formattedUntilOpen}).
-                          </p>
-                        )}
                         {m.description && (
                           <p className="text-xs text-[#4B5E52] dark:text-[#9DB0A2] line-clamp-2">
                             {m.description}
@@ -790,13 +900,25 @@ export function ConnectWorkspace({
                       <div className="flex flex-wrap items-center gap-2 shrink-0">
                         <button
                           type="button"
-                          disabled={!gate.isOpen}
                           onClick={() => handleOpenMeetingRoom(m.meetingId)}
-                          title={!gate.isOpen ? gate.reason : 'Enter live meeting room'}
-                          className="inline-flex items-center gap-1.5 px-4 py-2.5 min-h-[42px] rounded-xl bg-[#0E6B38] hover:bg-[#0B572D] disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-bold cursor-pointer"
+                          className={`inline-flex items-center gap-1.5 px-4 py-2.5 min-h-[42px] rounded-xl text-xs font-bold cursor-pointer ${
+                            isBeforeStart
+                              ? 'border border-[#DCE5DC] dark:border-[#2A3D30] bg-[#EEF2EE] dark:bg-[#1E3125] text-[#4B5E52] dark:text-[#9DB0A2]'
+                              : isLiveCard
+                                ? 'bg-red-600 hover:bg-red-700 text-white'
+                                : 'bg-[#0E6B38] hover:bg-[#0B572D] text-white'
+                          }`}
                         >
-                          <Video className="w-4 h-4" />
-                          {gate.isOpen ? 'Join Room' : 'Opens 9:00 PM EAT'}
+                          {isBeforeStart ? (
+                            <Lock className="w-4 h-4" />
+                          ) : (
+                            <Video className="w-4 h-4" />
+                          )}
+                          {isBeforeStart
+                            ? `Opens ${opensTimeLabel}`
+                            : isLiveCard
+                              ? 'Join Live Meeting'
+                              : 'Start / Join Room'}
                         </button>
                         <button
                           type="button"
@@ -880,6 +1002,135 @@ export function ConnectWorkspace({
         </div>
       )}
 
+      {/* 1B. INCOMING AGENDAS BROWSER & SEARCH (2027-01-04 ONWARD + SCHEDULED MEETINGS) */}
+      {subTab === 'agendas' && (
+        <div className="bg-white dark:bg-[#18271D] border border-[#DCE5DC] dark:border-[#2A3D30] rounded-2xl p-5 space-y-4">
+          <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+            <div className="space-y-1">
+              <div className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-[#0E6B38] dark:text-[#6EE7A0]">
+                <BookOpen className="w-3.5 h-3.5" />
+                Stored Fortnightly Agendas (From 4 Jan 2027 · 33 Sittings Verified)
+              </div>
+              <h3 className="font-display font-bold text-base text-[#14231B] dark:text-[#EAF2EC]">
+                Incoming Meeting Agendas &amp; SAVA Agenda Memory
+              </h3>
+              <p className="text-xs text-[#4B5E52] dark:text-[#9DB0A2]">
+                All 33 sequenced fortnightly agendas starting <strong>2027-01-04 (SA-2027-01)</strong> are stored on the portal. SAVA automatically loads the matching date&apos;s agenda during live meeting recording.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {(['all', 'scheduled', 'roadmap'] as const).map((mode) => (
+                <button
+                  key={mode}
+                  type="button"
+                  onClick={() => setAgendaSourceFilter(mode)}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer ${
+                    agendaSourceFilter === mode
+                      ? 'bg-[#0E6B38] text-white'
+                      : 'border border-[#DCE5DC] dark:border-[#2A3D30] bg-[#FAFAF8] dark:bg-[#132018] text-[#4B5E52] dark:text-[#9DB0A2]'
+                  }`}
+                >
+                  {mode === 'all'
+                    ? 'All Incoming'
+                    : mode === 'scheduled'
+                      ? 'Scheduled Rooms'
+                      : '2027–2028 Roadmap (33)'}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="relative">
+            <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-[#4B5E52] dark:text-[#9DB0A2]" />
+            <input
+              type="search"
+              value={agendaSearch}
+              onChange={(e) => setAgendaSearch(e.target.value)}
+              placeholder="Search agenda by date (e.g. 2027-01-04), topic, meeting number (SA-2027-01), or decision..."
+              className="w-full pl-9 pr-3 py-2.5 min-h-[42px] rounded-xl border border-[#DCE5DC] dark:border-[#2A3D30] bg-[#FAFAF8] dark:bg-[#132018] text-xs text-[#14231B] dark:text-[#EAF2EC]"
+            />
+          </div>
+
+          {upcomingAgendasList.length === 0 ? (
+            <div className="rounded-xl border border-dashed border-[#DCE5DC] dark:border-[#2A3D30] p-6 text-center text-xs text-[#4B5E52] dark:text-[#9DB0A2]">
+              No incoming agendas match &ldquo;{agendaSearch}&rdquo;. Try clearing your search filter.
+            </div>
+          ) : (
+            <div className="space-y-3">
+              {upcomingAgendasList.map((item) => (
+                <div
+                  key={item.key}
+                  className="rounded-xl border border-[#DCE5DC] dark:border-[#2A3D30] bg-[#FAFAF8] dark:bg-[#132018] p-4 space-y-2.5 text-xs"
+                >
+                  <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2">
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="px-2 py-0.5 rounded bg-emerald-100 dark:bg-emerald-900/50 text-[#0E6B38] dark:text-[#6EE7A0] font-bold text-[10px]">
+                          {item.meetingNumber}
+                        </span>
+                        <span className="px-2 py-0.5 rounded border border-[#DCE5DC] dark:border-[#2A3D30] text-[#4B5E52] dark:text-[#9DB0A2] font-semibold text-[10px]">
+                          {item.sourceLabel}
+                        </span>
+                        {item.date === '2027-01-04' && (
+                          <span className="px-2 py-0.5 rounded bg-amber-100 dark:bg-amber-900/40 text-[#A56D0A] dark:text-[#FBBF24] font-bold text-[10px]">
+                            2027 Kickoff Sitting
+                          </span>
+                        )}
+                        <span className="text-[11px] font-mono-num font-semibold text-[#14231B] dark:text-[#EAF2EC]">
+                          {item.date} · {item.startTimeEat}
+                        </span>
+                      </div>
+                      <h4 className="font-display font-bold text-sm text-[#14231B] dark:text-[#EAF2EC]">
+                        {item.title}
+                      </h4>
+                      <div className="text-[11px] text-[#4B5E52] dark:text-[#9DB0A2]">
+                        {item.phaseLabel}
+                      </div>
+                    </div>
+
+                    {canCreateMeetings && item.source === 'stored_2027_roadmap' && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSchedTitle(item.title);
+                          setSchedDate(item.date);
+                          setSchedTime('21:10');
+                          setSchedAgenda(item.agendaText);
+                          setSubTab('schedule');
+                          setToast(`Loaded agenda ${item.meetingNumber} (${item.date}) into Schedule Meeting.`);
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#0E6B38] hover:bg-[#0B572D] text-white text-[11px] font-semibold shrink-0 cursor-pointer"
+                      >
+                        <PlusCircle className="w-3.5 h-3.5" />
+                        Schedule Room with This Agenda
+                      </button>
+                    )}
+                  </div>
+
+                  {item.agendaPoints.length > 0 ? (
+                    <ul className="list-disc pl-5 space-y-1 text-[#14231B] dark:text-[#EAF2EC] leading-relaxed">
+                      {item.agendaPoints.map((pt, idx) => (
+                        <li key={idx}>{pt}</li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <pre className="whitespace-pre-wrap font-sans text-[#14231B] dark:text-[#EAF2EC] leading-relaxed">
+                      {item.agendaText}
+                    </pre>
+                  )}
+
+                  {item.expectedDecisionOutput && (
+                    <div className="pt-1.5 border-t border-[#DCE5DC] dark:border-[#2A3D30] text-[11px] text-[#0E6B38] dark:text-[#6EE7A0]">
+                      <strong>Expected Decision / Output:</strong> {item.expectedDecisionOutput}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* 2. SCHEDULE MEETING */}
       {subTab === 'schedule' && canCreateMeetings && (
         <div className="bg-white dark:bg-[#18271D] border border-[#DCE5DC] dark:border-[#2A3D30] rounded-2xl p-5 sm:p-6 max-w-3xl space-y-5">
@@ -924,9 +1175,27 @@ export function ConnectWorkspace({
             </div>
 
             <div className="space-y-1">
-              <label className="font-semibold text-[#14231B] dark:text-[#EAF2EC]">
-                Meeting Agenda
-              </label>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="font-semibold text-[#14231B] dark:text-[#EAF2EC]">
+                  Meeting Agenda
+                </label>
+                {selectedDateRoadmapSlot && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!schedTitle.trim()) setSchedTitle(selectedDateRoadmapSlot.title);
+                      setSchedAgenda(selectedDateRoadmapSlot.defaultAgenda);
+                      setToast(
+                        `Loaded stored ${selectedDateRoadmapSlot.meetingNumber} (${selectedDateRoadmapSlot.date}) agenda.`
+                      );
+                    }}
+                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#0E6B38] dark:text-[#6EE7A0] hover:underline cursor-pointer"
+                  >
+                    <BookOpen className="w-3.5 h-3.5" />
+                    Load Stored Agenda ({selectedDateRoadmapSlot.meetingNumber})
+                  </button>
+                )}
+              </div>
               <textarea
                 rows={4}
                 maxLength={2000}
@@ -944,7 +1213,15 @@ export function ConnectWorkspace({
                   type="date"
                   required
                   value={schedDate}
-                  onChange={(e) => setSchedDate(e.target.value)}
+                  onChange={(e) => {
+                    const nextDate = e.target.value;
+                    setSchedDate(nextDate);
+                    const match = getApproved2027MeetingByDate(nextDate);
+                    if (match && !schedAgenda.trim()) {
+                      setSchedAgenda(match.defaultAgenda);
+                      if (!schedTitle.trim()) setSchedTitle(match.title);
+                    }
+                  }}
                   className="w-full px-3 py-2.5 rounded-xl border border-[#DCE5DC] dark:border-[#2A3D30] bg-[#FAFAF8] dark:bg-[#132018] text-[#14231B] dark:text-[#EAF2EC]"
                 />
               </label>
@@ -1115,74 +1392,87 @@ export function ConnectWorkspace({
       )}
 
       {/* 4. LIVE MEETING ROOM */}
-      {subTab === 'room' && activeMeeting && (activeMeeting.status === 'ended' || activeMeeting.status === 'cancelled') && (
-        <div className="bg-white dark:bg-[#18271D] border border-[#DCE5DC] dark:border-[#2A3D30] rounded-2xl p-6 max-w-xl mx-auto space-y-4">
-          <div className="flex items-start gap-3">
-            <div className="w-10 h-10 rounded-xl bg-amber-100 dark:bg-amber-900/40 text-[#A56D0A] dark:text-[#FBBF24] flex items-center justify-center shrink-0">
-              <AlertTriangle className="w-5 h-5" />
+      {subTab === 'room' &&
+        activeMeeting &&
+        classifiedByMeetingId.get(activeMeeting.meetingId)?.bucket === 'ended' && (
+          <div className="bg-white dark:bg-[#18271D] border border-[#DCE5DC] dark:border-[#2A3D30] rounded-2xl p-6 max-w-xl mx-auto space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-amber-100 dark:bg-amber-900/40 text-[#A56D0A] dark:text-[#FBBF24] flex items-center justify-center shrink-0">
+                <AlertTriangle className="w-5 h-5" />
+              </div>
+              <div className="space-y-1">
+                <h3 className="font-display font-bold text-base text-[#14231B] dark:text-[#EAF2EC]">
+                  This Meeting Link Has Expired
+                </h3>
+                <p className="text-xs text-[#4B5E52] dark:text-[#9DB0A2] leading-relaxed">
+                  {classifiedByMeetingId.get(activeMeeting.meetingId)?.joinWindow.message ||
+                    `"${activeMeeting.title}" has already ended. Please generate a new meeting link for the next session.`}
+                </p>
+              </div>
             </div>
-            <div className="space-y-1">
-              <h3 className="font-display font-bold text-base text-[#14231B] dark:text-[#EAF2EC]">
-                This Meeting Link Has Expired
-              </h3>
-              <p className="text-xs text-[#4B5E52] dark:text-[#9DB0A2] leading-relaxed">
-                {activeMeeting.endedByName?.includes('Auto-expired')
-                  ? `"${activeMeeting.title}" ended automatically after the last participant left. Please generate a new meeting link for the next session.`
-                  : `"${activeMeeting.title}" has already ${activeMeeting.status}. Please generate a new meeting link for the next session.`}
-              </p>
-            </div>
-          </div>
-          <div className="flex flex-wrap gap-2.5">
-            {canCreateMeetings && (
+            <div className="flex flex-wrap gap-2.5">
+              {canCreateMeetings && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveMeetingId('');
+                    setSubTab('schedule');
+                  }}
+                  className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-[#0E6B38] hover:bg-[#0B572D] text-white text-xs font-bold cursor-pointer"
+                >
+                  <PlusCircle className="w-4 h-4" />
+                  Generate New Meeting Link
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => {
                   setActiveMeetingId('');
-                  setSubTab('schedule');
+                  setSubTab('dashboard');
                 }}
-                className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-[#0E6B38] hover:bg-[#0B572D] text-white text-xs font-bold cursor-pointer"
+                className="px-4 py-2.5 rounded-xl border border-[#DCE5DC] dark:border-[#2A3D30] text-xs font-semibold cursor-pointer"
               >
-                <PlusCircle className="w-4 h-4" />
-                Generate New Meeting Link
+                Back to Connect
               </button>
-            )}
-            <button
-              type="button"
-              onClick={() => {
-                setActiveMeetingId('');
-                setSubTab('dashboard');
-              }}
-              className="px-4 py-2.5 rounded-xl border border-[#DCE5DC] dark:border-[#2A3D30] text-xs font-semibold cursor-pointer"
-            >
-              Back to Connect
-            </button>
+            </div>
           </div>
-        </div>
-      )}
+        )}
 
-      {subTab === 'room' && activeMeeting && activeMeeting.status !== 'ended' && activeMeeting.status !== 'cancelled' && (
-        <ConnectLiveRoom
-          meeting={activeMeeting}
-          currentUser={currentUser}
-          directory={directory}
-          participants={participants}
-          consents={consents}
-          chatMessages={chatMessages}
-          onLeaveRoom={(opts) => {
-            setSubTab('dashboard');
-            if (opts?.expired) {
-              setActiveMeetingId('');
+      {subTab === 'room' &&
+        activeMeeting &&
+        classifiedByMeetingId.get(activeMeeting.meetingId)?.bucket !== 'ended' && (
+          <ConnectLiveRoom
+            meeting={activeMeeting}
+            currentUser={currentUser}
+            directory={directory}
+            participants={participants}
+            consents={consents}
+            chatMessages={chatMessages}
+            governanceMeetings={governanceMeetings}
+            governanceMinutes={governanceMinutes}
+            attendanceRecords={attendanceRecords}
+            meetingResponses={meetingResponses}
+            onLeaveRoom={(opts) => {
+              setSubTab('dashboard');
+              void runLiveReconciliation();
+              if (opts?.expired) {
+                setActiveMeetingId('');
+                setToast(
+                  'You were the last member to leave — this meeting link has expired automatically. Create a new link for the next meeting.'
+                );
+              }
+            }}
+            onOpenSavaMinutes={(m, capturedTranscript) => {
+              setSavaInitialTranscript(capturedTranscript || '');
+              setSavaMeeting(m);
+            }}
+            onSavaDraftAutoGenerated={(info) => {
               setToast(
-                'You were the last member to leave — this meeting link has expired automatically. Create a new link for the next meeting.'
+                `SAVA auto-generated draft minutes (${info.meetingCode}) for "${info.meeting.title}" and notified the Secretary dashboard & AllyMember app.`
               );
-            }
-          }}
-          onOpenSavaMinutes={(m, capturedTranscript) => {
-            setSavaInitialTranscript(capturedTranscript || '');
-            setSavaMeeting(m);
-          }}
-        />
-      )}
+            }}
+          />
+        )}
 
       {subTab === 'room' && !activeMeeting && (
         <div className="bg-white dark:bg-[#18271D] border border-[#DCE5DC] dark:border-[#2A3D30] rounded-2xl p-6 space-y-4">
@@ -1412,7 +1702,7 @@ export function ConnectWorkspace({
                         </div>
                         <div className="text-[#4B5E52] dark:text-[#9DB0A2] flex flex-wrap gap-3">
                           <span>Status: <strong className="uppercase">{rec.status}</strong></span>
-                          <span>Started: {rec.startedAtIso.slice(0, 16).replace('T', ' ')}</span>
+                          <span>Started: {formatIsoToEatDateTime(rec.startedAtIso)}</span>
                           <span>Duration: {formatDurationClock(rec.durationSeconds)}</span>
                           <span>Size: {formatBytesHuman(rec.fileSizeBytes)}</span>
                           <span>Consented: {rec.consentedMemberUids.length} member(s)</span>
@@ -1521,9 +1811,12 @@ export function ConnectWorkspace({
                         </div>
                       </td>
                       <td className="py-2.5 pr-3 font-mono-num text-[11px]">
-                        <div>In: {rec.firstJoinedAtIso.slice(11, 19)} UTC</div>
+                        <div>In: {formatIsoToEatTime(rec.firstJoinedAtIso, true)}</div>
                         <div>
-                          Out: {rec.lastLeftAtIso ? `${rec.lastLeftAtIso.slice(11, 19)} UTC` : 'Active'}
+                          Out:{' '}
+                          {rec.lastLeftAtIso
+                            ? formatIsoToEatTime(rec.lastLeftAtIso, true)
+                            : 'Active'}
                         </div>
                       </td>
                       <td className="py-2.5 pr-3 font-mono-num">{rec.sessionCount}</td>

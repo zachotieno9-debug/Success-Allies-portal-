@@ -337,10 +337,10 @@ export async function notifyServerReceiptRevocation(params: {
 export async function generateReceiptQrDataUrl(qrText: string): Promise<string> {
   return QRCode.toDataURL(qrText, {
     errorCorrectionLevel: 'M',
-    margin: 1,
-    width: 240,
+    margin: 4,
+    width: 512,
     color: {
-      dark: '#14231B',
+      dark: '#000000',
       light: '#FFFFFF',
     },
   });

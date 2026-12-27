@@ -90,6 +90,11 @@ import {
   normalizeEffectiveGroupConfig,
 } from '../lib/accounting';
 import {
+  buildMemberUssdProfileSummary,
+  computeUssdSummarySignature,
+  syncMemberUssdSummaryToFirestore,
+} from '../lib/ussdSync';
+import {
   DEFAULT_GROUP_CONFIG,
   type AnnouncementRecord,
   type AttendanceCheckInRecord,
@@ -330,6 +335,7 @@ export function AuthenticatedPortal({
     Map<string, Promise<{ meeting: ConnectMeetingRecord; joinUrl: string } | null>>
   >(new Map());
   const patienceSmsAttemptedRef = useRef<Set<string>>(new Set());
+  const ussdSyncSigRef = useRef<string>('');
   const [meetBellMuted, setMeetBellMuted] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
     try {
@@ -395,36 +401,68 @@ export function AuthenticatedPortal({
 
   useEffect(() => {
     let locked = false;
+    let hiddenLockTimer: number | null = null;
+
+    const clearHiddenLockTimer = () => {
+      if (hiddenLockTimer !== null) {
+        window.clearTimeout(hiddenLockTimer);
+        hiddenLockTimer = null;
+      }
+    };
+
+    const isPickerOrCameraFlowActive = (): boolean => {
+      if (isWithinExternalAppLaunchWindow()) return true;
+      if (isConnectMeetingKeepAliveActive()) return true;
+      if (document.querySelector('[data-camera-modal-open="true"]')) return true;
+      if (document.querySelector('[data-uploading-receipt="true"]')) return true;
+      const activeEl = document.activeElement;
+      if (activeEl instanceof HTMLInputElement && activeEl.type === 'file') return true;
+      if (
+        activeEl instanceof Element &&
+        activeEl.closest('[data-allow-background-picker="true"]')
+      ) {
+        return true;
+      }
+      return false;
+    };
+
     const triggerLock = () => {
       if (locked) return;
-      if (isWithinExternalAppLaunchWindow()) return;
-      if (isConnectMeetingKeepAliveActive()) return;
+      if (isPickerOrCameraFlowActive()) return;
       locked = true;
+      clearHiddenLockTimer();
       onLockSession(
         'Your dashboard was automatically locked for security when you left the page. Please sign in again.'
       );
     };
 
     const handleExternalLinkCapture = (evt: Event) => {
-      const target = evt.target as HTMLElement | null;
+      const rawTarget = evt.target;
+      const target =
+        rawTarget instanceof Element
+          ? rawTarget
+          : rawTarget instanceof Node
+            ? rawTarget.parentElement
+            : null;
       if (!target) return;
       // Do not lock session when Android/iOS temporarily backgrounds Chrome for native file/gallery/camera pickers
-      const fileInput = target.closest?.('input[type="file"]') as HTMLInputElement | null;
-      const labelEl = target.closest?.('label') as HTMLLabelElement | null;
+      const fileInput = target.closest('input[type="file"]') as HTMLInputElement | null;
+      const labelEl = target.closest('label') as HTMLLabelElement | null;
       const labelFileInput =
-        labelEl?.querySelector?.('input[type="file"]') ||
+        labelEl?.querySelector('input[type="file"]') ||
         (labelEl?.htmlFor ? document.getElementById(labelEl.htmlFor) : null);
-      const pickerMarker = target.closest?.('[data-allow-background-picker="true"]');
+      const pickerMarker = target.closest('[data-allow-background-picker="true"]');
       if (
         fileInput ||
         pickerMarker ||
         (labelFileInput instanceof HTMLInputElement && labelFileInput.type === 'file')
       ) {
-        markExternalAppLaunchWindow(300_000);
+        markExternalAppLaunchWindow(600_000);
+        clearHiddenLockTimer();
         return;
       }
 
-      const anchor = target.closest?.('a[href]') as HTMLAnchorElement | null;
+      const anchor = target.closest('a[href]') as HTMLAnchorElement | null;
       if (!anchor) return;
       const href = (anchor.getAttribute('href') || '').trim().toLowerCase();
       if (
@@ -435,27 +473,56 @@ export function AuthenticatedPortal({
         href.includes('wa.me/') ||
         anchor.target === '_blank'
       ) {
-        markExternalAppLaunchWindow(300_000);
+        markExternalAppLaunchWindow(600_000);
+        clearHiddenLockTimer();
       }
     };
 
     const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        clearHiddenLockTimer();
+        return;
+      }
       if (document.visibilityState === 'hidden') {
-        triggerLock();
+        if (isPickerOrCameraFlowActive()) {
+          clearHiddenLockTimer();
+          return;
+        }
+        // Brief grace delay avoids locking during fleeting OS permission prompts or camera overlays
+        clearHiddenLockTimer();
+        hiddenLockTimer = window.setTimeout(() => {
+          hiddenLockTimer = null;
+          if (document.visibilityState === 'hidden') {
+            triggerLock();
+          }
+        }, 1500);
       }
     };
 
     const handlePageHide = () => {
+      if (isPickerOrCameraFlowActive()) {
+        clearHiddenLockTimer();
+        return;
+      }
       triggerLock();
     };
 
     document.addEventListener('pointerdown', handleExternalLinkCapture, true);
+    document.addEventListener('touchstart', handleExternalLinkCapture, true);
+    document.addEventListener('mousedown', handleExternalLinkCapture, true);
     document.addEventListener('click', handleExternalLinkCapture, true);
+    document.addEventListener('focusin', handleExternalLinkCapture, true);
+    document.addEventListener('change', handleExternalLinkCapture, true);
     document.addEventListener('visibilitychange', handleVisibilityChange);
     window.addEventListener('pagehide', handlePageHide);
     return () => {
+      clearHiddenLockTimer();
       document.removeEventListener('pointerdown', handleExternalLinkCapture, true);
+      document.removeEventListener('touchstart', handleExternalLinkCapture, true);
+      document.removeEventListener('mousedown', handleExternalLinkCapture, true);
       document.removeEventListener('click', handleExternalLinkCapture, true);
+      document.removeEventListener('focusin', handleExternalLinkCapture, true);
+      document.removeEventListener('change', handleExternalLinkCapture, true);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('pagehide', handlePageHide);
     };
@@ -1206,6 +1273,48 @@ export function AuthenticatedPortal({
       cancelled = true;
     };
   }, [directory, directoryLoaded, userAccount.role, userAccount.status]);
+
+  // Background real-time USSD profile sync for AllyMember (*254*26# and #2026#); zero UI impact.
+  useEffect(() => {
+    if (
+      userAccount.status !== 'approved' ||
+      !ledgerSnapshotsReady.contributions ||
+      !ledgerSnapshotsReady.transactions
+    ) {
+      return;
+    }
+
+    const summary = buildMemberUssdProfileSummary({
+      member: userAccount,
+      groupConfig,
+      transactions,
+      contributions,
+      loans,
+      repayments,
+      attendanceRecords,
+      minutes,
+    });
+    const sig = computeUssdSummarySignature(summary);
+    if (sig === ussdSyncSigRef.current) return;
+
+    ussdSyncSigRef.current = sig;
+    void syncMemberUssdSummaryToFirestore(firebaseUser.uid, summary).catch((err) => {
+      ussdSyncSigRef.current = '';
+      console.warn('Background USSD profile sync skipped:', err);
+    });
+  }, [
+    attendanceRecords,
+    contributions,
+    firebaseUser.uid,
+    groupConfig,
+    ledgerSnapshotsReady.contributions,
+    ledgerSnapshotsReady.transactions,
+    loans,
+    minutes,
+    repayments,
+    transactions,
+    userAccount,
+  ]);
 
   const handleToggleAlerts = useCallback(async () => {
     if (alertsEnabled) {
@@ -3419,7 +3528,9 @@ export function AuthenticatedPortal({
               />
             )}
 
-            {activeNav === 'directory' && <MemberDirectoryView directory={directory} />}
+            {activeNav === 'directory' && (
+              <MemberDirectoryView directory={directory} currentUser={userAccount} />
+            )}
 
             {activeNav === 'loan_calc' && (
               <LoanCalculatorTool

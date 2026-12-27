@@ -135,37 +135,65 @@ export interface ExtractedMeetingInsights {
   memberActivities: string[];
 }
 
-function matchApprovedMemberName(
+function normalizeMemberCode(raw?: string): string {
+  return String(raw || '')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, '');
+}
+
+function matchApprovedMemberRecord(
   candidate: string,
-  approvedMembers: Array<Pick<DirectoryMember, 'displayName'>>
-): string {
+  approvedMembers: Array<Pick<DirectoryMember, 'displayName'> & { memberCode?: string }>
+): { displayName: string; memberCode?: string } | null {
   const cleaned = candidate
     .replace(/^(?:brother|sister|mr\.?|mrs\.?|ms\.?|chairperson|secretary|treasurer|member)\s+/i, '')
     .replace(/[.,;:!?)\]]+$/g, '')
     .trim();
-  if (!cleaned) return '';
+  if (!cleaned) return null;
+
+  const codeMatch = cleaned.match(/^(?:member\s+)?(SA-?\d{1,6})$/i);
+  if (codeMatch) {
+    const normCode = normalizeMemberCode(codeMatch[1]);
+    const byCode = approvedMembers.find(
+      (m) => normalizeMemberCode(m.memberCode) === normCode
+    );
+    if (byCode) {
+      return { displayName: byCode.displayName.trim(), memberCode: byCode.memberCode?.trim() };
+    }
+    return { displayName: normCode, memberCode: normCode };
+  }
+
   const lower = cleaned.toLowerCase();
   const exact = approvedMembers.find((m) => m.displayName.trim().toLowerCase() === lower);
-  if (exact) return exact.displayName.trim();
+  if (exact) return { displayName: exact.displayName.trim(), memberCode: exact.memberCode?.trim() };
   const firstWord = lower.split(/\s+/)[0];
   if (firstWord && firstWord.length >= 3) {
     const partial = approvedMembers.find((m) => {
       const mLower = m.displayName.trim().toLowerCase();
       return mLower.startsWith(firstWord) || mLower.split(/\s+/).includes(firstWord);
     });
-    if (partial) return partial.displayName.trim();
+    if (partial) return { displayName: partial.displayName.trim(), memberCode: partial.memberCode?.trim() };
   }
-  return cleaned.slice(0, 80);
+  return { displayName: cleaned.slice(0, 80) };
+}
+
+function matchApprovedMemberName(
+  candidate: string,
+  approvedMembers: Array<Pick<DirectoryMember, 'displayName'> & { memberCode?: string }>
+): string {
+  return matchApprovedMemberRecord(candidate, approvedMembers)?.displayName || '';
 }
 
 /**
  * Deterministically extracts opening prayer leader, closing prayer leader, and notable
  * member activities from a meeting transcript and/or room chat messages.
+ * Supports member codes (e.g. SA001, SA002, SA003) and multi-bracket caption lines.
  * Never invents names: returns empty strings when prayer leaders are not mentioned.
  */
 export function extractMeetingInsightsFromTranscript(
   transcriptText: string,
-  approvedMembers: Array<Pick<DirectoryMember, 'displayName'>> = [],
+  approvedMembers: Array<Pick<DirectoryMember, 'displayName'> & { memberCode?: string }> = [],
   chatMessages: Array<{ senderName?: string; message?: string }> = []
 ): ExtractedMeetingInsights {
   const combinedLines: string[] = [];
@@ -183,20 +211,84 @@ export function extractMeetingInsightsFromTranscript(
   let closingPrayerBy = '';
 
   const openingPatterns = [
-    /opening\s+prayer\s+(?:was\s+)?(?:led\s+by|by|from|said\s+by|given\s+by)\s*[:\-]?\s*([A-Za-z][A-Za-z .'-]{1,50})/i,
-    /(?:opened|began|started)\s+(?:the\s+meeting\s+)?with\s+(?:a\s+)?(?:word\s+of\s+)?prayer\s+(?:led\s+by|by)\s+([A-Za-z][A-Za-z .'-]{1,50})/i,
-    /([A-Za-z][A-Za-z .'-]{1,40})\s+(?:led|said|offered|gave)\s+(?:the\s+)?opening\s+prayer/i,
-    /([A-Za-z][A-Za-z .'-]{1,40})\s+prayed\s+(?:to\s+open|for\s+the\s+opening)/i,
+    /opening\s+prayer\s+(?:was\s+)?(?:led\s+by|by|from|said\s+by|given\s+by)\s*[:\-]?\s*((?:Member\s+)?SA-?\d{1,6}|[A-Za-z][A-Za-z .'-]{1,50})/i,
+    /(?:opened|began|started)\s+(?:the\s+meeting\s+)?with\s+(?:a\s+)?(?:word\s+of\s+)?prayer\s+(?:led\s+by|by)\s+((?:Member\s+)?SA-?\d{1,6}|[A-Za-z][A-Za-z .'-]{1,50})/i,
+    /((?:Member\s+)?SA-?\d{1,6}|[A-Za-z][A-Za-z .'-]{1,40})\s+(?:led|said|offered|gave)\s+(?:the\s+)?opening\s+prayer/i,
+    /((?:Member\s+)?SA-?\d{1,6}|[A-Za-z][A-Za-z .'-]{1,40})\s+prayed\s+(?:to\s+open|for\s+the\s+opening)/i,
+    /((?:Member\s+)?SA-?\d{1,6}|[A-Za-z][A-Za-z .'-]{1,40})\s+(?:opened|is\s+opening)\s+(?:the\s+meeting\s+)?with\s+(?:a\s+)?(?:word\s+of\s+)?prayer/i,
   ];
   const closingPatterns = [
-    /closing\s+prayer\s+(?:was\s+)?(?:led\s+by|by|from|said\s+by|given\s+by)\s*[:\-]?\s*([A-Za-z][A-Za-z .'-]{1,50})/i,
-    /(?:closed|ended|adjourned)\s+(?:the\s+meeting\s+)?with\s+(?:a\s+)?(?:word\s+of\s+)?prayer\s+(?:led\s+by|by)\s+([A-Za-z][A-Za-z .'-]{1,50})/i,
-    /([A-Za-z][A-Za-z .'-]{1,40})\s+(?:led|said|offered|gave)\s+(?:the\s+)?closing\s+prayer/i,
-    /([A-Za-z][A-Za-z .'-]{1,40})\s+prayed\s+(?:to\s+close|for\s+the\s+closing)/i,
+    /closing\s+prayer\s+(?:was\s+)?(?:led\s+by|by|from|said\s+by|given\s+by)\s*[:\-]?\s*((?:Member\s+)?SA-?\d{1,6}|[A-Za-z][A-Za-z .'-]{1,50})/i,
+    /(?:closed|ended|adjourned)\s+(?:the\s+meeting\s+)?with\s+(?:a\s+)?(?:word\s+of\s+)?prayer\s+(?:led\s+by|by)\s+((?:Member\s+)?SA-?\d{1,6}|[A-Za-z][A-Za-z .'-]{1,50})/i,
+    /((?:Member\s+)?SA-?\d{1,6}|[A-Za-z][A-Za-z .'-]{1,40})\s+(?:led|said|offered|gave)\s+(?:the\s+)?closing\s+prayer/i,
+    /((?:Member\s+)?SA-?\d{1,6}|[A-Za-z][A-Za-z .'-]{1,40})\s+prayed\s+(?:to\s+close|for\s+the\s+closing)/i,
+    /((?:Member\s+)?SA-?\d{1,6}|[A-Za-z][A-Za-z .'-]{1,40})\s+(?:closed|ended|is\s+closing)\s+(?:the\s+meeting\s+)?with\s+(?:a\s+)?(?:word\s+of\s+)?prayer/i,
   ];
 
-  const stopWords = new Set(['not', 'none', 'pending', 'tbd', 'member', 'someone', 'everyone', 'we', 'the']);
-  const extractWithPatterns = (patterns: RegExp[], line: string): string => {
+  const stopWords = new Set([
+    'not',
+    'none',
+    'pending',
+    'tbd',
+    'member',
+    'someone',
+    'everyone',
+    'we',
+    'i',
+    'he',
+    'she',
+    'they',
+    'the',
+    'a',
+    'an',
+    'word',
+    'prayer',
+    'group',
+    'opening',
+    'closing',
+    'seconded',
+    'proposed',
+    'presented',
+    'moved',
+    'reported',
+    'shared',
+    'agreed',
+    'thank',
+    'thanks',
+    'okay',
+    'ok',
+    'yes',
+    'well',
+    'please',
+    'let',
+    'also',
+    'just',
+    'now',
+  ]);
+  const isKnownDirectoryMatch = (rawCandidate: string): boolean => {
+    if (approvedMembers.length === 0) return true;
+    const cleaned = rawCandidate
+      .replace(/^(?:brother|sister|mr\.?|mrs\.?|ms\.?|chairperson|secretary|treasurer|member)\s+/i, '')
+      .replace(/[.,;:!?)\]]+$/g, '')
+      .trim();
+    if (!cleaned) return false;
+    if (/^sa-?\d{1,6}$/i.test(cleaned)) return true;
+    const lower = cleaned.toLowerCase();
+    if (approvedMembers.some((m) => m.displayName.trim().toLowerCase() === lower)) return true;
+    const firstWord = lower.split(/\s+/)[0];
+    if (firstWord && firstWord.length >= 3) {
+      return approvedMembers.some((m) => {
+        const mLower = m.displayName.trim().toLowerCase();
+        return mLower.startsWith(firstWord) || mLower.split(/\s+/).includes(firstWord);
+      });
+    }
+    return false;
+  };
+  const extractWithPatterns = (
+    patterns: RegExp[],
+    line: string,
+    requireDirectoryMatch = false
+  ): string => {
     for (const re of patterns) {
       const m = line.match(re);
       if (m?.[1]) {
@@ -206,7 +298,8 @@ export function extractMeetingInsightsFromTranscript(
           .trim();
         if (!rawCandidate) continue;
         const firstToken = rawCandidate.toLowerCase().split(/\s+/)[0];
-        if (stopWords.has(firstToken)) continue;
+        if (stopWords.has(firstToken) && !/^sa-?\d{1,6}$/i.test(rawCandidate)) continue;
+        if (requireDirectoryMatch && !isKnownDirectoryMatch(rawCandidate)) continue;
         const matched = matchApprovedMemberName(rawCandidate, approvedMembers);
         if (matched) return matched;
       }
@@ -215,31 +308,88 @@ export function extractMeetingInsightsFromTranscript(
   };
 
   for (const line of combinedLines) {
+    const speakerPrefixMatch = line.match(
+      /^(?:\[[^\]]+\]\s*)*((?:Member\s+)?SA-?\d{1,6}|[A-Za-z][A-Za-z0-9 .'-]{1,40}):\s+(.+)$/i
+    );
+    const speakerLabel = speakerPrefixMatch?.[1] || '';
+    const utteranceText = speakerPrefixMatch ? speakerPrefixMatch[2] : line;
+
     if (!openingPrayerBy) {
-      const found = extractWithPatterns(openingPatterns, line);
-      if (found) openingPrayerBy = found;
+      const foundInUtterance = extractWithPatterns(
+        openingPatterns,
+        utteranceText,
+        Boolean(speakerPrefixMatch) && approvedMembers.length > 0
+      );
+      if (foundInUtterance) {
+        openingPrayerBy = foundInUtterance;
+      } else if (
+        /\b(?:opening\s+prayer|word\s+of\s+prayer|let\s+us\s+pray\s+to\s+open|praying\s+to\s+open|opened\s+(?:the\s+meeting\s+)?with\s+(?:a\s+)?(?:word\s+of\s+)?prayer)\b/i.test(
+          utteranceText
+        ) &&
+        speakerLabel
+      ) {
+        const matched = matchApprovedMemberName(speakerLabel, approvedMembers);
+        if (matched && !stopWords.has(matched.toLowerCase())) openingPrayerBy = matched;
+      } else if (!speakerPrefixMatch) {
+        const found = extractWithPatterns(openingPatterns, line);
+        if (found) openingPrayerBy = found;
+      }
     }
     if (!closingPrayerBy) {
-      const found = extractWithPatterns(closingPatterns, line);
-      if (found) closingPrayerBy = found;
+      const foundInUtterance = extractWithPatterns(
+        closingPatterns,
+        utteranceText,
+        Boolean(speakerPrefixMatch) && approvedMembers.length > 0
+      );
+      if (foundInUtterance) {
+        closingPrayerBy = foundInUtterance;
+      } else if (
+        /\b(?:closing\s+prayer|word\s+of\s+prayer\s+to\s+close|let\s+us\s+pray\s+to\s+close|closed\s+(?:the\s+meeting\s+)?with\s+(?:a\s+)?(?:word\s+of\s+)?prayer)\b/i.test(
+          utteranceText
+        ) &&
+        speakerLabel
+      ) {
+        const matched = matchApprovedMemberName(speakerLabel, approvedMembers);
+        if (matched && !stopWords.has(matched.toLowerCase())) closingPrayerBy = matched;
+      } else if (!speakerPrefixMatch) {
+        const found = extractWithPatterns(closingPatterns, line);
+        if (found) closingPrayerBy = found;
+      }
     }
   }
 
   // Track speaker turns and key member activities (proposals, presentations, motions, prayers)
-  const speakerTurnCounts = new Map<string, number>();
+  const speakerTurnCounts = new Map<string, { label: string; count: number }>();
   const keyActions: string[] = [];
   const activityPattern =
     /\b(proposed|seconded|moved|presented|shared\s+screen|reported|recommended|volunteered|raised\s+a?\s*question|agreed\s+to|will\s+follow\s+up)\b/i;
 
   for (const line of combinedLines) {
-    const turnMatch = line.match(/^(?:\[[^\]]+\]\s*)?([A-Za-z][A-Za-z .'-]{1,40}):\s+(.+)$/);
+    const turnMatch = line.match(
+      /^(?:\[[^\]]+\]\s*)*((?:Member\s+)?SA-?\d{1,6}|[A-Za-z][A-Za-z0-9 .'-]{1,40}):\s+(.+)$/i
+    );
     if (turnMatch) {
-      const speaker = matchApprovedMemberName(turnMatch[1], approvedMembers);
+      const bracketCodeMatch = line.match(/\[(SA-?\d{1,6})\]/i);
+      const resolvedFromLabel = matchApprovedMemberRecord(turnMatch[1], approvedMembers);
+      const resolvedFromCode = bracketCodeMatch?.[1]
+        ? matchApprovedMemberRecord(bracketCodeMatch[1], approvedMembers)
+        : null;
+      const speaker = resolvedFromLabel?.displayName || resolvedFromCode?.displayName || '';
+      const code =
+        resolvedFromLabel?.memberCode ||
+        resolvedFromCode?.memberCode ||
+        (bracketCodeMatch?.[1] ? normalizeMemberCode(bracketCodeMatch[1]) : undefined);
+      const displayLabel = code ? `${speaker} (${code})` : speaker;
       const utterance = turnMatch[2].trim();
       if (speaker && speaker.length >= 2) {
-        speakerTurnCounts.set(speaker, (speakerTurnCounts.get(speaker) || 0) + 1);
+        const key = `${speaker.toLowerCase()}_${code || ''}`;
+        const existing = speakerTurnCounts.get(key);
+        speakerTurnCounts.set(key, {
+          label: displayLabel,
+          count: (existing?.count || 0) + 1,
+        });
         if (activityPattern.test(utterance) && keyActions.length < 12) {
-          keyActions.push(`${speaker}: ${utterance.slice(0, 140)}`);
+          keyActions.push(`${displayLabel}: ${utterance.slice(0, 140)}`);
         }
       }
     } else if (activityPattern.test(line) && keyActions.length < 12) {
@@ -250,8 +400,10 @@ export function extractMeetingInsightsFromTranscript(
   const memberActivities: string[] = [];
   if (openingPrayerBy) memberActivities.push(`Opening prayer led by ${openingPrayerBy}.`);
   if (closingPrayerBy) memberActivities.push(`Closing prayer led by ${closingPrayerBy}.`);
-  for (const [speaker, count] of Array.from(speakerTurnCounts.entries()).sort((a, b) => b[1] - a[1])) {
-    memberActivities.push(`${speaker} participated (${count} recorded turn${count === 1 ? '' : 's'}).`);
+  for (const entry of Array.from(speakerTurnCounts.values()).sort((a, b) => b.count - a.count)) {
+    memberActivities.push(
+      `${entry.label} participated (${entry.count} recorded turn${entry.count === 1 ? '' : 's'}).`
+    );
   }
   for (const act of keyActions) {
     if (!memberActivities.includes(act)) memberActivities.push(act);
@@ -276,7 +428,7 @@ export interface DeterministicSavaMinutesInput {
   presentNames: string[];
   absentWithApology: string[];
   absentWithoutApology: string[];
-  approvedMembers?: Array<Pick<DirectoryMember, 'displayName'>>;
+  approvedMembers?: Array<Pick<DirectoryMember, 'displayName'> & { memberCode?: string }>;
   authoredByName?: string;
 }
 

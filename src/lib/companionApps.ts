@@ -477,9 +477,20 @@ export interface AllyMemberPipParams {
   joinUrl?: string;
   meetingTitle?: string;
   audioEnabled?: boolean;
+  participantCount?: number;
+  isScreenSharing?: boolean;
+  memberAvatarUrl?: string;
+  presenterAvatarUrl?: string;
+}
+
+function safeHttpsAvatarForIntent(raw?: string): string {
+  const cleaned = (raw || '').trim();
+  return /^https:\/\/.+/i.test(cleaned) && cleaned.length <= 500 ? cleaned : '';
 }
 
 export function buildAllyMemberPipUri(params: AllyMemberPipParams): string {
+  const safeMemberAvatar = safeHttpsAvatarForIntent(params.memberAvatarUrl);
+  const safePresenterAvatar = safeHttpsAvatarForIntent(params.presenterAvatarUrl);
   const query = new URLSearchParams({
     roomId: params.roomId,
     uid: params.uid,
@@ -490,12 +501,23 @@ export function buildAllyMemberPipUri(params: AllyMemberPipParams): string {
     overlay: 'translucent',
     keepWebsiteOpen: 'true',
     returnToWebsite: 'true',
+    closeAction: 'dismiss_pip_only',
+    autoBackgroundSupport: 'true',
+    monitorMeetingHealth: 'true',
     micOwner: 'browser',
     allowDuplicateMic: 'false',
     audioFocusPolicy: 'preserve_browser_audio',
     ...(typeof params.audioEnabled === 'boolean'
       ? { audioEnabled: params.audioEnabled ? 'true' : 'false' }
       : {}),
+    ...(typeof params.participantCount === 'number' && Number.isFinite(params.participantCount)
+      ? { participantCount: String(Math.max(1, Math.floor(params.participantCount))) }
+      : {}),
+    ...(typeof params.isScreenSharing === 'boolean'
+      ? { isScreenSharing: params.isScreenSharing ? 'true' : 'false' }
+      : {}),
+    ...(safeMemberAvatar ? { memberAvatarUrl: safeMemberAvatar } : {}),
+    ...(safePresenterAvatar ? { presenterAvatarUrl: safePresenterAvatar } : {}),
     ...(params.joinUrl ? { joinUrl: params.joinUrl } : {}),
     ...(params.meetingTitle ? { title: params.meetingTitle.slice(0, 120) } : {}),
   });
@@ -511,13 +533,14 @@ export interface AllyMemberAudioAssistParams {
   memberName: string;
   role: string;
   micOwner?: 'browser' | 'ally_member';
+  variationDb?: number;
 }
 
 /**
  * Builds the silent translucent AllyMember audio-assist deep link.
  * Defaults to micOwner=browser and audioFocusPolicy=preserve_browser_audio so
- * AllyMember only handles Android speaker/Bluetooth routing & focus support
- * without opening a duplicate mic or replacing the active Chrome meeting tab.
+ * AllyMember handles Android loudspeaker/Bluetooth routing, native LoudnessEnhancer,
+ * and lock-screen foreground wake focus without opening a duplicate mic or replacing Chrome.
  */
 export function buildAllyMemberAudioAssistUri(params: AllyMemberAudioAssistParams): string {
   const micOwner = params.micOwner || 'browser';
@@ -535,6 +558,17 @@ export function buildAllyMemberAudioAssistUri(params: AllyMemberAudioAssistParam
     micOwner,
     allowDuplicateMic: 'false',
     audioFocusPolicy: 'preserve_browser_audio',
+    audioBalancer: 'true',
+    loudnessEnhancer: 'true',
+    speakerphoneMode: 'loud',
+    targetDbfs: '-14',
+    monitorProblems: 'true',
+    autoRecover: 'true',
+    screenLockKeepAlive: 'true',
+    backgroundSupport: 'true',
+    ...(typeof params.variationDb === 'number' && Number.isFinite(params.variationDb)
+      ? { variationDb: String(Math.max(0, Math.round(params.variationDb))) }
+      : {}),
     companionRole: 'ally_member_audio_assist',
     ...(params.joinUrl ? { joinUrl: params.joinUrl } : {}),
   });

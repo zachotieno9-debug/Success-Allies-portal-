@@ -14,6 +14,67 @@ import {
   getReceiptVerificationSeal,
 } from './receiptSecurity';
 
+async function renderA4QrVerificationCard(params: {
+  doc: JsPdfType;
+  y: number;
+  watermarkUrl: string | null;
+  heading: string;
+  docRef: string;
+  seal: string;
+  line1: string;
+  line2: string;
+  qrPayload: string;
+}): Promise<number> {
+  const { doc, watermarkUrl } = params;
+  const cardHeight = 36;
+  let cardY = Math.max(params.y + 8, 240);
+  if (cardY + cardHeight > 282) {
+    doc.addPage();
+    if (watermarkUrl) {
+      doc.addImage(watermarkUrl, 'PNG', 57.75, 107.25, 94.5, 94.5);
+    }
+    cardY = 20;
+  }
+
+  const qrDataUrl = await generateReceiptQrDataUrl(params.qrPayload).catch(() => null);
+
+  doc.setFillColor(255, 255, 255);
+  doc.setDrawColor(193, 224, 205);
+  doc.setLineWidth(0.45);
+  doc.roundedRect(14, cardY, 182, cardHeight, 2, 2, 'FD');
+
+  if (qrDataUrl) {
+    doc.addImage(qrDataUrl, 'PNG', 16.5, cardY + 2.5, 31, 31);
+  }
+
+  doc.setDrawColor(220, 229, 220);
+  doc.setLineWidth(0.3);
+  doc.line(51, cardY + 4, 51, cardY + cardHeight - 4);
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8.8);
+  doc.setTextColor(14, 107, 56);
+  doc.text(params.heading, 56, cardY + 8.5);
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(7.8);
+  doc.setTextColor(20, 35, 27);
+  doc.text(`Document ID: ${params.docRef}   •   Verification Seal: ${params.seal}`, 56, cardY + 14.5);
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(7.2);
+  doc.setTextColor(75, 94, 82);
+  doc.text(params.line1, 56, cardY + 20.5);
+  doc.text(params.line2, 56, cardY + 25.5);
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(6.6);
+  doc.setTextColor(14, 107, 56);
+  doc.text('A QR scan alone is not proof of payment — confirm live status inside the official portal.', 56, cardY + 31.2);
+
+  return cardY + cardHeight;
+}
+
 async function loadCircularReceiptLogoDataUrl(options: {
   opacity: number;
   goldRing?: boolean;
@@ -417,58 +478,79 @@ export async function exportReceiptPdf(
     );
   }
 
-  // 6. Unboxed Crisp QR Code & Digital Signature Verification Block
-  const qrY = amountBoxY + amountBoxHeight + 4.5;
+  // 6. Redesigned High-Contrast Scannable QR Verification Card (Pure White Quiet Zone)
+  const qrY = amountBoxY + amountBoxHeight + 4;
+  const qrCardSize = 34;
+  const qrImgSize = 30;
+  doc.setFillColor(255, 255, 255);
+  doc.setDrawColor(193, 224, 205);
+  doc.setLineWidth(0.45);
+  doc.roundedRect(10, qrY, 128, qrCardSize, 2, 2, 'FD');
+
   if (qrDataUrl) {
-    doc.addImage(qrDataUrl, 'PNG', 10, qrY, 23, 23);
+    doc.addImage(qrDataUrl, 'PNG', 12, qrY + 2, qrImgSize, qrImgSize);
   }
 
+  doc.setDrawColor(220, 229, 220);
+  doc.setLineWidth(0.3);
+  doc.line(44.5, qrY + 3, 44.5, qrY + qrCardSize - 3);
+
   doc.setFont('helvetica', 'bold');
-  doc.setFontSize(7.8);
+  doc.setFontSize(8.0);
   doc.setTextColor(14, 107, 56);
-  doc.text(isSampleDemo ? 'SCAN TO VIEW DEMO DATA' : 'SCAN TO VERIFY LIVE DATA', 36.5, qrY + 4.2);
+  doc.text(isSampleDemo ? 'SCAN TO VIEW DEMO DATA' : 'SCAN TO VERIFY LIVE DATA', 48, qrY + 6.4);
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(6.8);
+  doc.setTextColor(20, 35, 27);
+  doc.text(`Receipt ID: ${receipt.receiptNumber}   •   Seal: ${shortSeal}`, 48, qrY + 11.2);
 
   doc.setFont('helvetica', 'normal');
-  doc.setFontSize(6.6);
+  doc.setFontSize(6.3);
   doc.setTextColor(75, 94, 82);
   doc.text(
     isSampleDemo
       ? 'This sample QR is NOT connected to the live Success Allies ledger.'
-      : 'This QR code links directly to the official Success Allies verification portal.',
-    36.5,
-    qrY + 8.6
+      : 'Unique QR links directly to the official Success Allies verification portal.',
+    48,
+    qrY + 15.6
   );
   doc.text(
-    'Live receipts must verify online against a server-signed, immutable ledger record.',
-    36.5,
-    qrY + 12.4
+    'Upload this PDF in the Treasurer Verification Desk or scan with any QR reader.',
+    48,
+    qrY + 19.6
   );
 
   doc.setFont('helvetica', 'bold');
-  doc.setFontSize(6.6);
+  doc.setFontSize(6.5);
   if (isSampleDemo) {
     doc.setTextColor(138, 90, 0);
-    doc.text('Signature Status: UNVERIFIED SAMPLE • NOT SIGNED', 36.5, qrY + 17.5);
+    doc.text('Status: UNVERIFIED SAMPLE • NOT SIGNED', 48, qrY + 25.0);
   } else if (isVoided) {
     doc.setTextColor(185, 28, 28);
-    doc.text(`Signature Status: ${statusLabel} (${shortSeal})`, 36.5, qrY + 17.5);
+    doc.text(`Status: ${statusLabel} (${shortSeal})`, 48, qrY + 25.0);
   } else {
     doc.setTextColor(14, 107, 56);
     doc.text(
-      `Signature Status: ${hasBackendHmac ? 'VERIFIED HMAC-SHA256 SEAL' : 'IMMUTABLE LEDGER SEAL'} (${shortSeal})`,
-      36.5,
-      qrY + 17.5
+      `Status: ${hasBackendHmac ? 'VERIFIED HMAC-SHA256 SEAL' : 'IMMUTABLE LEDGER SEAL'}`,
+      48,
+      qrY + 25.0
     );
   }
 
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(5.7);
+  doc.setTextColor(92, 114, 101);
+  doc.text('Verify online before accepting — QR scan alone is not proof of payment.', 48, qrY + 29.4);
+
   // 7. Gold Bottom Divider & Footer Disclaimers
-  const footY = Math.max(193, qrY + 28.5);
+  const footY = Math.max(195, qrY + qrCardSize + 5.5);
   doc.setDrawColor(200, 138, 20);
   doc.setLineWidth(0.4);
   doc.line(10, footY - 3.2, 138, footY - 3.2);
 
   doc.setFont('helvetica', 'normal');
-  doc.setFontSize(6.6);
+  doc.setFontSize(6.5);
   doc.setTextColor(92, 114, 101);
   doc.text(
     `Issued by Success Allies (${receipt.issuedByName || 'Treasurer'}) • Keep this receipt for your records`,
@@ -477,7 +559,7 @@ export async function exportReceiptPdf(
   );
 
   doc.setFont('helvetica', 'bold');
-  doc.setFontSize(6.6);
+  doc.setFontSize(6.5);
   doc.setTextColor(14, 107, 56);
   doc.text('A QR scan alone is not proof of payment. Verify status in the official portal.', 10, footY + 4.8);
 
@@ -496,12 +578,28 @@ export async function exportLoanDisbursementReceiptPdf(params: {
   const { jsPDF } = await import('jspdf');
   const doc = new jsPDF({ unit: 'mm', format: 'a5' }); // 148 x 210 mm
 
-  const verifyPayload =
+  const loanReceiptCore = {
+    receiptNumber: params.receiptNumber,
+    transactionId: params.disbursementRef,
+    mpesaReference: params.disbursementRef,
+    memberUid: params.loan.memberUid,
+    memberName: params.loan.memberName,
+    memberCode: params.memberCode || '',
+    category: 'Loan Disbursement',
+    amountKes: params.disbursedAmountKes,
+    receiptDate: params.disbursedDate,
+    savingsSplitKes: 0,
+    growthSplitKes: 0,
+    issuedByUid: params.treasurerName,
+    status: 'valid' as const,
+  };
+  const { shortSeal: loanSeal } = getReceiptVerificationSeal(loanReceiptCore);
+  const verifyPayload = buildReceiptQrPayload(
+    loanReceiptCore,
     typeof window !== 'undefined' && window.location?.origin
-      ? `${window.location.origin}/verify?receipt=${encodeURIComponent(params.receiptNumber)}&tx=${encodeURIComponent(
-          params.disbursementRef
-        )}&amt=${Math.round(params.disbursedAmountKes)}`
-      : `https://success-allies-2026-za.web.app/verify?receipt=${encodeURIComponent(params.receiptNumber)}`;
+      ? window.location.origin
+      : undefined
+  );
 
   const [watermarkUrl, headerLogoUrl, qrDataUrl] = await Promise.all([
     loadCircularReceiptLogoDataUrl({ opacity: 0.08, goldRing: false }),
@@ -613,41 +711,64 @@ export async function exportLoanDisbursementReceiptPdf(params: {
   doc.setTextColor(75, 94, 82);
   doc.text('KES', 127, amountBoxY + 12.4);
 
-  // 6. Crisp Unboxed QR Code & Portal Verification Note
-  const qrY = amountBoxY + 22;
+  // 6. Redesigned High-Contrast Scannable QR Verification Card
+  const qrY = amountBoxY + 21.5;
+  const qrCardSize = 34;
+  const qrImgSize = 30;
+  doc.setFillColor(255, 255, 255);
+  doc.setDrawColor(193, 224, 205);
+  doc.setLineWidth(0.45);
+  doc.roundedRect(10, qrY, 128, qrCardSize, 2, 2, 'FD');
+
   if (qrDataUrl) {
-    doc.addImage(qrDataUrl, 'PNG', 10, qrY, 23, 23);
+    doc.addImage(qrDataUrl, 'PNG', 12, qrY + 2, qrImgSize, qrImgSize);
   }
+
+  doc.setDrawColor(220, 229, 220);
+  doc.setLineWidth(0.3);
+  doc.line(44.5, qrY + 3, 44.5, qrY + qrCardSize - 3);
+
   doc.setFont('helvetica', 'bold');
-  doc.setFontSize(7.8);
+  doc.setFontSize(8.0);
   doc.setTextColor(14, 107, 56);
-  doc.text('OFFICIAL LEDGER RECORD', 36.5, qrY + 4.2);
+  doc.text('OFFICIAL LEDGER RECORD', 48, qrY + 6.4);
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(6.8);
+  doc.setTextColor(20, 35, 27);
+  doc.text(`Receipt ID: ${params.receiptNumber}   •   Seal: ${loanSeal}`, 48, qrY + 11.2);
 
   doc.setFont('helvetica', 'normal');
-  doc.setFontSize(6.6);
+  doc.setFontSize(6.3);
   doc.setTextColor(75, 94, 82);
   doc.text(
-    'This official receipt confirms loan payout recorded in the Success Allies portal ledger.',
-    36.5,
-    qrY + 8.6
+    'This official receipt confirms loan payout recorded in the Success Allies ledger.',
+    48,
+    qrY + 15.6
   );
   doc.text(
     'Simple reducing-balance interest accrues only on remaining unpaid principal.',
-    36.5,
-    qrY + 12.4
+    48,
+    qrY + 19.6
   );
   doc.setFont('helvetica', 'bold');
+  doc.setFontSize(6.5);
   doc.setTextColor(14, 107, 56);
-  doc.text(`Issued by Treasurer: ${params.treasurerName}`, 36.5, qrY + 17.5);
+  doc.text(`Issued by Treasurer: ${params.treasurerName}`, 48, qrY + 25.0);
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(5.7);
+  doc.setTextColor(92, 114, 101);
+  doc.text('Upload this PDF in the Treasurer Verification Desk or scan with any QR reader.', 48, qrY + 29.4);
 
   // 7. Gold Bottom Divider & Official Disclaimer
-  const footY = Math.max(193, qrY + 28.5);
+  const footY = Math.max(195, qrY + qrCardSize + 5.5);
   doc.setDrawColor(200, 138, 20);
   doc.setLineWidth(0.4);
   doc.line(10, footY - 3.2, 138, footY - 3.2);
 
   doc.setFont('helvetica', 'normal');
-  doc.setFontSize(6.6);
+  doc.setFontSize(6.5);
   doc.setTextColor(92, 114, 101);
   doc.text(
     `Issued by Success Allies (${params.treasurerName}) • Keep this receipt for your records`,
@@ -656,7 +777,7 @@ export async function exportLoanDisbursementReceiptPdf(params: {
   );
 
   doc.setFont('helvetica', 'bold');
-  doc.setFontSize(6.6);
+  doc.setFontSize(6.5);
   doc.setTextColor(14, 107, 56);
   doc.text('Verify loan balances and repayment schedules directly in your official portal.', 10, footY + 4.8);
 
@@ -753,6 +874,38 @@ export async function exportLoanClearanceCertificatePdf(
     166
   );
   doc.text(foot, 22, y);
+
+  const certCore = {
+    receiptNumber: cert.certificateNumber,
+    transactionId: cert.loanId,
+    mpesaReference: cert.certificateNumber,
+    memberUid: cert.memberUid || cert.memberName,
+    memberName: cert.memberName,
+    memberCode: cert.memberCode || '',
+    category: 'Loan Clearance Certificate',
+    amountKes: cert.totalAmountRepaidKes,
+    receiptDate: cert.clearanceDate,
+    savingsSplitKes: 0,
+    growthSplitKes: 0,
+    issuedByUid: cert.authorizedByUid || cert.authorizedByName,
+    status: 'valid' as const,
+  };
+  const { shortSeal: certSeal } = getReceiptVerificationSeal(certCore);
+  const certQrPayload = buildReceiptQrPayload(
+    certCore,
+    typeof window !== 'undefined' && window.location?.origin ? window.location.origin : undefined
+  );
+  await renderA4QrVerificationCard({
+    doc,
+    y: Math.max(y + 6, 238),
+    watermarkUrl,
+    heading: 'SCAN TO VERIFY CERTIFICATE',
+    docRef: cert.certificateNumber,
+    seal: certSeal,
+    line1: `Certifies full loan clearance (${formatKes(cert.totalAmountRepaidKes)} repaid, balance KSh 0).`,
+    line2: 'Upload this PDF in the Treasurer Verification Desk or scan with any QR reader.',
+    qrPayload: certQrPayload,
+  });
 
   addBrandedPageFooter(doc, `Success Allies Official Loan Clearance Certificate • ${cert.certificateNumber}`);
   doc.save(`Success-Allies-Loan-Clearance-${cert.certificateNumber}.pdf`);
@@ -907,26 +1060,74 @@ export async function exportStatementPdf(params: {
   doc.setFontSize(8.5);
   doc.setTextColor(20, 35, 27);
 
-  for (const tx of params.transactions) {
-    if (y > 272) {
-      doc.addPage();
-      if (watermarkUrl) {
-        doc.addImage(watermarkUrl, 'PNG', 57.75, 107.25, 94.5, 94.5);
+  if (params.transactions.length === 0) {
+    doc.setFont('helvetica', 'italic');
+    doc.setFontSize(9);
+    doc.setTextColor(92, 114, 101);
+    doc.text(
+      'No posted ledger transactions recorded for this period yet.',
+      105,
+      y + 6,
+      { align: 'center' }
+    );
+    y += 14;
+  } else {
+    for (const tx of params.transactions) {
+      if (y > 232) {
+        doc.addPage();
+        if (watermarkUrl) {
+          doc.addImage(watermarkUrl, 'PNG', 57.75, 107.25, 94.5, 94.5);
+        }
+        y = 20;
       }
-      y = 20;
+      const sign = tx.direction === 'credit' ? '+' : '-';
+      doc.text(tx.transactionDate, 14, y);
+      doc.text(tx.memberName.slice(0, 18), 38, y);
+      doc.text(`${tx.type}`.slice(0, 24), 76, y);
+      doc.text((tx.receiptNumber || tx.referenceNumber).slice(0, 18), 124, y);
+      doc.text(`${sign}${formatKes(tx.amountKes)}`, 166, y);
+      y += 5.5;
     }
-    const sign = tx.direction === 'credit' ? '+' : '-';
-    doc.text(tx.transactionDate, 14, y);
-    doc.text(tx.memberName.slice(0, 18), 38, y);
-    doc.text(`${tx.type}`.slice(0, 24), 76, y);
-    doc.text((tx.receiptNumber || tx.referenceNumber).slice(0, 18), 124, y);
-    doc.text(`${sign}${formatKes(tx.amountKes)}`, 166, y);
-    y += 5.5;
   }
+
+  const stmtDateStamp = params.dateRangeLabel.replace(/[^0-9]/g, '').slice(0, 8) || new Date().toISOString().slice(0, 10).replace(/-/g, '');
+  const stmtRef = `SA-STMT-${stmtDateStamp}-${String(params.transactions.length).padStart(3, '0')}${String(
+    Math.abs(Math.round(params.closingBalanceKes)) % 1000
+  ).padStart(3, '0')}`;
+  const stmtCore = {
+    receiptNumber: stmtRef,
+    transactionId: `${stmtDateStamp}-${params.transactions.length}`,
+    mpesaReference: stmtRef,
+    memberUid: params.title.slice(0, 48),
+    memberName: params.title.slice(0, 64),
+    category: 'Financial Statement',
+    amountKes: params.closingBalanceKes,
+    receiptDate: params.dateRangeLabel.slice(0, 20),
+    savingsSplitKes: params.creditsKes,
+    growthSplitKes: params.debitsKes,
+    issuedByUid: 'success_allies_ledger',
+    status: 'valid' as const,
+  };
+  const { shortSeal: stmtSeal } = getReceiptVerificationSeal(stmtCore);
+  const stmtQrPayload = buildReceiptQrPayload(
+    stmtCore,
+    typeof window !== 'undefined' && window.location?.origin ? window.location.origin : undefined
+  );
+  await renderA4QrVerificationCard({
+    doc,
+    y,
+    watermarkUrl,
+    heading: 'SCAN TO VERIFY OFFICIAL STATEMENT',
+    docRef: stmtRef,
+    seal: stmtSeal,
+    line1: `Derived from posted ledger (${params.transactions.length} tx · Closing: ${formatKes(params.closingBalanceKes)}).`,
+    line2: 'Each statement carries a unique ID & QR seal. Verify live balances inside the portal.',
+    qrPayload: stmtQrPayload,
+  });
 
   addBrandedPageFooter(
     doc,
-    `Success Allies Official Financial Statement • Derived from Posted Ledger • Period: ${params.dateRangeLabel}`
+    `Success Allies Official Financial Statement • Ref: ${stmtRef} • Period: ${params.dateRangeLabel}`
   );
   doc.save(`Success-Allies-Statement-${params.dateRangeLabel.replace(/\s+/g, '_')}.pdf`);
 }
@@ -1435,7 +1636,42 @@ export async function exportContributionStandingsPdf(params: {
     y += 5.8;
   }
 
-  addBrandedPageFooter(doc, `Success Allies Contribution Standings • Period: ${params.periodLabel}`);
+  const stdDateStamp = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+  const stdRef = `SA-STD-${stdDateStamp}-${String(params.rows.length).padStart(2, '0')}${String(
+    Math.abs(Math.round(params.collectedKes)) % 1000
+  ).padStart(3, '0')}`;
+  const stdCore = {
+    receiptNumber: stdRef,
+    transactionId: `${stdDateStamp}-${params.rows.length}`,
+    mpesaReference: stdRef,
+    memberUid: params.periodLabel.slice(0, 48),
+    memberName: params.title.slice(0, 64),
+    category: 'Contribution Standings',
+    amountKes: params.collectedKes,
+    receiptDate: params.periodLabel.slice(0, 20),
+    savingsSplitKes: paidCount,
+    growthSplitKes: unpaidCount,
+    issuedByUid: 'success_allies_ledger',
+    status: 'valid' as const,
+  };
+  const { shortSeal: stdSeal } = getReceiptVerificationSeal(stdCore);
+  const stdQrPayload = buildReceiptQrPayload(
+    stdCore,
+    typeof window !== 'undefined' && window.location?.origin ? window.location.origin : undefined
+  );
+  await renderA4QrVerificationCard({
+    doc,
+    y,
+    watermarkUrl,
+    heading: 'SCAN TO VERIFY STANDINGS REPORT',
+    docRef: stdRef,
+    seal: stdSeal,
+    line1: `Collected ${formatKes(params.collectedKes)} of ${formatKes(params.expectedKes)} (${paidCount} paid · ${unpaidCount} unpaid).`,
+    line2: 'Unique QR seal ties this report snapshot to the Success Allies verification portal.',
+    qrPayload: stdQrPayload,
+  });
+
+  addBrandedPageFooter(doc, `Success Allies Contribution Standings • Ref: ${stdRef} • Period: ${params.periodLabel}`);
   const safeSlug = params.periodLabel.replace(/[^a-zA-Z0-9_-]+/g, '_').slice(0, 40) || 'standings';
   doc.save(`Success-Allies-Paid-Unpaid-${safeSlug}.pdf`);
 }

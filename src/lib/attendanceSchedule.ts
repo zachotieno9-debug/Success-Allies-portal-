@@ -30,7 +30,8 @@ export interface NairobiClockState {
 
 // Africa/Nairobi is fixed at UTC+3 year-round (no DST)
 const EAT_OFFSET_MS = 3 * 60 * 60 * 1000;
-export const EIGHT_TEN_AM_SECONDS = 8 * 3600 + 10 * 60; // 8:10:00 AM EAT (Agenda + Meeting Link + SMS Notice)
+export const MORNING_DISPATCH_OPEN_SECONDS = 7 * 3600 + 50 * 60; // 7:50:00 AM EAT (ensure dispatch completes before 8:10 AM EAT)
+export const EIGHT_TEN_AM_SECONDS = 8 * 3600 + 10 * 60; // 8:10:00 AM EAT deadline (Agenda + Meeting Link + AllyMember Notice)
 export const REMINDER_OPEN_SECONDS = 19 * 3600; // 7:00:00 PM EAT
 export const EIGHT_THIRTY_PM_SECONDS = 20 * 3600 + 30 * 60; // 8:30:00 PM EAT (Evening Agenda + Link Reminder)
 export const NINE_PM_MEET_SECONDS = 21 * 3600; // 9:00:00 PM EAT (Final Agenda + Link Drop & Link Activation Gate)
@@ -93,9 +94,9 @@ export function getNairobiClockState(nowMs: number = Date.now()): NairobiClockSt
       secondsUntilStart = PRESENT_DEADLINE_SECONDS - secondsOfDay;
       secondsUntilCutoff = CUTOFF_DEADLINE_SECONDS - secondsOfDay;
       countdownLabel =
-        secondsOfDay < EIGHT_TEN_AM_SECONDS
-          ? `Agenda & link publish at 8:10 AM EAT; check-in opens 7:00 PM EAT.`
-          : `Agenda & link published (8:10 AM EAT). Check-in opens at 7:00 PM EAT (in ${formatDurationShort(
+        secondsOfDay < MORNING_DISPATCH_OPEN_SECONDS
+          ? `Agenda & link publish before 8:10 AM EAT; check-in opens 7:00 PM EAT.`
+          : `Agenda & link published (ready before 8:10 AM EAT). Check-in opens at 7:00 PM EAT (in ${formatDurationShort(
               REMINDER_OPEN_SECONDS - secondsOfDay
             )}).`;
     } else if (secondsOfDay <= PRESENT_DEADLINE_SECONDS) {
@@ -129,7 +130,7 @@ export function getNairobiClockState(nowMs: number = Date.now()): NairobiClockSt
     timeFormatted,
     phase,
     isMonday,
-    isEightTenAmWindow: isMonday && secondsOfDay >= EIGHT_TEN_AM_SECONDS,
+    isEightTenAmWindow: isMonday && secondsOfDay >= MORNING_DISPATCH_OPEN_SECONDS,
     isReminderActive: isMonday && secondsOfDay >= REMINDER_OPEN_SECONDS,
     isEightThirtyPmWindow: isMonday && secondsOfDay >= EIGHT_THIRTY_PM_SECONDS,
     isNinePmMeetWindow: isMonday && secondsOfDay >= NINE_PM_MEET_SECONDS,

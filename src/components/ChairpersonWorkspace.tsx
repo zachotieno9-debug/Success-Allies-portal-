@@ -5,11 +5,13 @@ import {
   CheckCircle2,
   ClipboardCheck,
   Clock,
+  Copy,
   Download,
   FileCheck2,
   Lock,
   ScrollText,
   Settings,
+  Share2,
   Shield,
   ShieldAlert,
   Users,
@@ -49,8 +51,10 @@ import {
   OFFICIAL_LOAN_ACTIVATION_DATE_ISO,
   formatKes,
   getTodayNairobiIso,
+  getWhatsAppShareUrl,
   simulateReducingBalanceSchedule,
 } from '../lib/accounting';
+import { formatWhatsAppMinutes } from '../lib/minutesGenerator';
 import {
   AUTO_CUTOFF_ACTIVE_FROM_MONDAY,
   getGoogleCalendarWeeklyMeetUrl,
@@ -823,7 +827,7 @@ export function ChairpersonWorkspace({
       });
 
       if (decision === 'approved') {
-        if (currentUser.role === 'admin') {
+        if (currentUser.role === 'admin' || currentUser.role === 'chairperson') {
           try {
             await syncApprovedMinuteToKb({
               minute: {
@@ -849,7 +853,7 @@ export function ChairpersonWorkspace({
           );
         }
       } else if (decision === 'archived' && minute.id) {
-        if (currentUser.role === 'admin') {
+        if (currentUser.role === 'admin' || currentUser.role === 'chairperson') {
           try {
             await archiveMinuteKbIfExists(minute.id);
           } catch {
@@ -2004,13 +2008,38 @@ export function ChairpersonWorkspace({
                         </>
                       )}
                       {m.status === 'approved' && (
-                        <button
-                          type="button"
-                          onClick={() => void handleReviewMinutesWithKbSync(m, 'archived', '')}
-                          className="px-3 py-2 min-h-[40px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] font-semibold text-[#14231B] dark:text-[#EAF2EC] cursor-pointer"
-                        >
-                          Archive
-                        </button>
+                        <>
+                          <a
+                            href={getWhatsAppShareUrl(formatWhatsAppMinutes(m))}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] rounded-lg bg-[#0E6B38] text-white font-semibold hover:bg-[#0B572D]"
+                          >
+                            <Share2 className="w-3.5 h-3.5" />
+                            Share on WhatsApp
+                          </a>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const shareText = formatWhatsAppMinutes(m);
+                              void navigator.clipboard?.writeText(shareText);
+                              setStatusMsg(
+                                `Copied approved minutes ${m.meetingNumber} — ready to paste to WhatsApp or share elsewhere.`
+                              );
+                            }}
+                            className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] font-semibold text-[#14231B] dark:text-[#EAF2EC] cursor-pointer"
+                          >
+                            <Copy className="w-3.5 h-3.5" />
+                            Copy
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleReviewMinutesWithKbSync(m, 'archived', '')}
+                            className="px-3 py-2 min-h-[40px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] font-semibold text-[#14231B] dark:text-[#EAF2EC] cursor-pointer"
+                          >
+                            Archive
+                          </button>
+                        </>
                       )}
                     </div>
                   </div>

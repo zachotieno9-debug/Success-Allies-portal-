@@ -86,9 +86,16 @@ async function connectFetch<T>(
   if (!resp.ok) {
     const err = new Error(
       String(data.error || `Request failed (${resp.status})`)
-    ) as Error & { status?: number; waitingAdmission?: boolean };
+    ) as Error & {
+      status?: number;
+      waitingAdmission?: boolean;
+      beforeStart?: boolean;
+      expired?: boolean;
+    };
     err.status = resp.status;
     err.waitingAdmission = Boolean(data.waitingAdmission);
+    err.beforeStart = Boolean(data.beforeStart);
+    err.expired = Boolean(data.expired);
     throw err;
   }
   return data as T;
@@ -169,6 +176,17 @@ export async function leaveConnectMeetingApi(
     method: 'POST',
     body: { meetingId },
     keepalive,
+  });
+}
+
+export async function reconcileConnectLiveMeetingsApi(): Promise<{
+  ok: boolean;
+  liveCounts: Record<string, number>;
+  expiredMeetingIds: string[];
+}> {
+  return connectFetch('/api/connect/reconcile-live', {
+    method: 'POST',
+    body: {},
   });
 }
 

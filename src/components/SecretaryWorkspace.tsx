@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Bell,
   BellRing,
+  BookOpen,
   CalendarPlus,
   Clock,
   Copy,
@@ -15,6 +16,7 @@ import {
   Send,
   Share2,
   Sparkles,
+  Users,
   Video,
   Volume2,
 } from 'lucide-react';
@@ -65,6 +67,7 @@ import {
 } from '../lib/portalService';
 import { exportMinutesPdf } from '../lib/pdfExport';
 import { importHistoricalMinutesArchive } from '../lib/historicalMinutesImport';
+import { APPROVED_2027_MEETINGS } from '../lib/fortnightly2027Calendar';
 import { MondayAttendanceMarker } from './MondayAttendanceMarker';
 import { SavaSmsDispatchPanel } from './SavaSmsDispatchPanel';
 
@@ -82,7 +85,7 @@ interface SecretaryWorkspaceProps {
   meetingResponses?: MeetingResponseRecord[];
   smsDispatchLogs?: SmsDispatchLogRecord[];
   clockState: NairobiClockState;
-  focusSubTab?: { tab: 'minutes' | 'meetings' | 'dispatch'; tick: number };
+  focusSubTab?: { tab: 'minutes' | 'meetings' | 'agendas' | 'dispatch'; tick: number };
 }
 
 
@@ -102,7 +105,7 @@ export function SecretaryWorkspace({
   clockState,
   focusSubTab,
 }: SecretaryWorkspaceProps) {
-  const [tab, setTab] = useState<'minutes' | 'meetings' | 'dispatch'>('minutes');
+  const [tab, setTab] = useState<'minutes' | 'meetings' | 'agendas' | 'dispatch'>('minutes');
 
   useEffect(() => {
     if (focusSubTab && focusSubTab.tick > 0) {
@@ -111,6 +114,40 @@ export function SecretaryWorkspace({
   }, [focusSubTab]);
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | MinutesRecord['status']>('all');
+  const [agenda2027Search, setAgenda2027Search] = useState('');
+  const [agenda2027Filter, setAgenda2027Filter] = useState<'all' | '2027' | '2028' | 'synced'>('all');
+
+  const syncedMeetingDates = useMemo(
+    () => new Set(meetings.map((m) => (m.date || '').slice(0, 10)).filter(Boolean)),
+    [meetings]
+  );
+
+  const syncedRoadmapCount = useMemo(
+    () => APPROVED_2027_MEETINGS.filter((slot) => syncedMeetingDates.has(slot.date)).length,
+    [syncedMeetingDates]
+  );
+
+  const filtered2027Agendas = useMemo(() => {
+    const q = agenda2027Search.trim().toLowerCase();
+    return APPROVED_2027_MEETINGS.filter((slot) => {
+      if (agenda2027Filter === '2027' && !slot.date.startsWith('2027-')) return false;
+      if (agenda2027Filter === '2028' && !slot.date.startsWith('2028-')) return false;
+      if (agenda2027Filter === 'synced' && !syncedMeetingDates.has(slot.date)) return false;
+      if (!q) return true;
+      const haystack = [
+        slot.meetingNumber,
+        slot.date,
+        slot.title,
+        slot.phaseLabel,
+        slot.defaultAgenda,
+        slot.expectedDecisionOutput,
+        ...slot.agendaPoints,
+      ]
+        .join(' ')
+        .toLowerCase();
+      return haystack.includes(q);
+    });
+  }, [agenda2027Filter, agenda2027Search, syncedMeetingDates]);
 
   const nextAutoMeetingCode = useMemo(
     () => generateNextMeetingCode(meetings, minutes),
@@ -682,6 +719,70 @@ export function SecretaryWorkspace({
     }
   };
 
+  const draftMinutesReady = useMemo(
+    () => minutes.filter((m) => m.status === 'draft'),
+    [minutes]
+  );
+
+  const handleDirectSubmitDraftToChairperson = async (m: MinutesRecord) => {
+    setMinMsg('');
+    setMinErr('');
+    setMinBusy(true);
+    try {
+      const formatted =
+        m.formattedDocument?.trim() ||
+        formatFormalMinutes({
+          meetingNumber: m.meetingNumber,
+          meetingTitle: m.meetingTitle,
+          meetingDate: m.meetingDate,
+          meetingTime: m.meetingTime,
+          venue: m.venue,
+          attendeesList: m.attendeesList,
+          apologiesList: m.apologiesList,
+          openingPrayerBy: m.openingPrayerBy,
+          agendaItems: m.agendaItems,
+          discussionNotes: m.discussionNotes,
+          resolutions: m.resolutions,
+          aob: m.aob,
+          closingNote: m.closingNote,
+          closingPrayerBy: m.closingPrayerBy,
+          authoredByName: currentUser.displayName,
+        });
+      await saveMinutes(
+        {
+          meetingId: m.meetingId,
+          meetingNumber: m.meetingNumber,
+          meetingTitle: m.meetingTitle,
+          meetingDate: m.meetingDate,
+          meetingTime: m.meetingTime,
+          venue: m.venue,
+          attendeesList: m.attendeesList,
+          apologiesList: m.apologiesList,
+          openingPrayerBy: m.openingPrayerBy,
+          agendaItems: m.agendaItems,
+          discussionNotes: m.discussionNotes,
+          resolutions: m.resolutions,
+          aob: m.aob,
+          closingNote: m.closingNote,
+          closingPrayerBy: m.closingPrayerBy,
+          formattedDocument: formatted,
+          status: 'submitted',
+          rejectionReason: '',
+        },
+        currentUser,
+        m.id,
+        directory
+      );
+      setMinMsg(
+        `Draft minutes ${m.meetingNumber} (${m.meetingTitle}) sent directly to Chairperson for approval.`
+      );
+    } catch (err) {
+      setMinErr(err instanceof Error ? err.message : 'Unable to send draft to Chairperson.');
+    } finally {
+      setMinBusy(false);
+    }
+  };
+
   const editExistingMinute = (m: MinutesRecord) => {
     setEditingMinuteId(m.id);
     setSelectedMeetingId(m.meetingId);
@@ -792,7 +893,7 @@ export function SecretaryWorkspace({
       </div>
 
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-1 p-1 bg-[#F3F6F3] dark:bg-[#132018] border border-[#DCE5DC] dark:border-[#2A3D30] rounded-lg">
+        <div className="flex flex-wrap items-center gap-1 p-1 bg-[#F3F6F3] dark:bg-[#132018] border border-[#DCE5DC] dark:border-[#2A3D30] rounded-lg">
           <button
             type="button"
             onClick={() => setTab('minutes')}
@@ -814,6 +915,18 @@ export function SecretaryWorkspace({
             }`}
           >
             Meetings & Attendance ({meetings.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab('agendas')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[44px] rounded-md text-xs font-semibold cursor-pointer ${
+              tab === 'agendas'
+                ? 'bg-white dark:bg-[#1E3125] text-[#0E6B38] dark:text-[#6EE7A0] shadow-xs'
+                : 'text-[#4B5E52] dark:text-[#9DB0A2]'
+            }`}
+          >
+            <BookOpen className="w-3.5 h-3.5 shrink-0" />
+            <span>2027 Agendas ({APPROVED_2027_MEETINGS.length})</span>
           </button>
           <button
             type="button"
@@ -1238,6 +1351,85 @@ export function SecretaryWorkspace({
               )}
             </div>
 
+            {/* Secretary Visual Attendance & Punctuality Analytics Card */}
+            {(() => {
+              const totalAtt = attendanceRecords.length;
+              const presentAtt = attendanceRecords.filter((r) => r.status === 'present' || r.status === 'late').length;
+              const lateAtt = attendanceRecords.filter((r) => r.status === 'late').length;
+              const absentAtt = attendanceRecords.filter((r) => r.status === 'absent_cutoff').length;
+              const apologyAtt = attendanceRecords.filter((r) => r.status === 'absent_apology').length;
+              const attendanceRate = totalAtt > 0 ? Math.round((presentAtt / totalAtt) * 100) : 0;
+              return (
+                <div className="bg-white dark:bg-[#18271D] border border-[#DCE5DC] dark:border-[#2A3D30] rounded-xl p-5 space-y-4">
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <h3 className="font-display text-base font-bold text-[#14231B] dark:text-[#EAF2EC] flex items-center gap-2">
+                        <Users className="w-4 h-4 text-[#0E6B38] dark:text-[#6EE7A0]" />
+                        Attendance &amp; Punctuality Analytics
+                      </h3>
+                      <p className="text-xs text-[#4B5E52] dark:text-[#9DB0A2]">
+                        Fortnightly attendance compliance and member punctuality distribution across all recorded sittings.
+                      </p>
+                    </div>
+                    <span className="px-3 py-1 rounded-full bg-emerald-100 dark:bg-emerald-900/40 text-[#0E6B38] dark:text-[#6EE7A0] text-xs font-bold font-mono-num">
+                      {attendanceRate}% Present Rate
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                    <div className="p-3 rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-[#FAFAF8] dark:bg-[#132018]">
+                      <div className="text-[11px] text-[#4B5E52] dark:text-[#9DB0A2]">Present / On-Time</div>
+                      <div className="font-display font-bold text-xl text-[#0E6B38] dark:text-[#6EE7A0] mt-1 font-mono-num">
+                        {presentAtt - lateAtt}
+                      </div>
+                    </div>
+                    <div className="p-3 rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-[#FAFAF8] dark:bg-[#132018]">
+                      <div className="text-[11px] text-[#4B5E52] dark:text-[#9DB0A2]">Late Arrivals (KES 50)</div>
+                      <div className="font-display font-bold text-xl text-[#C88A14] dark:text-[#FBBF24] mt-1 font-mono-num">
+                        {lateAtt}
+                      </div>
+                    </div>
+                    <div className="p-3 rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-[#FAFAF8] dark:bg-[#132018]">
+                      <div className="text-[11px] text-[#4B5E52] dark:text-[#9DB0A2]">Absent No Apology</div>
+                      <div className="font-display font-bold text-xl text-rose-600 dark:text-rose-400 mt-1 font-mono-num">
+                        {absentAtt}
+                      </div>
+                    </div>
+                    <div className="p-3 rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-[#FAFAF8] dark:bg-[#132018]">
+                      <div className="text-[11px] text-[#4B5E52] dark:text-[#9DB0A2]">Apologies Registered</div>
+                      <div className="font-display font-bold text-xl text-[#14231B] dark:text-[#EAF2EC] mt-1 font-mono-num">
+                        {apologyAtt}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <div className="flex justify-between text-xs font-semibold text-[#4B5E52] dark:text-[#9DB0A2]">
+                      <span>Overall Presence vs Absence Breakdown</span>
+                      <span className="font-mono-num">{totalAtt} Total Records</span>
+                    </div>
+                    <div className="w-full h-3 bg-[#E5ECE5] dark:bg-[#203427] rounded-full overflow-hidden flex">
+                      <div
+                        className="bg-[#0E6B38] dark:bg-[#6EE7A0] transition-all duration-500"
+                        style={{ width: `${totalAtt > 0 ? (presentAtt / totalAtt) * 100 : 0}%` }}
+                        title="Present & Late"
+                      />
+                      <div
+                        className="bg-amber-500 transition-all duration-500"
+                        style={{ width: `${totalAtt > 0 ? (apologyAtt / totalAtt) * 100 : 0}%` }}
+                        title="Apology"
+                      />
+                      <div
+                        className="bg-rose-500 transition-all duration-500"
+                        style={{ width: `${totalAtt > 0 ? (absentAtt / totalAtt) * 100 : 0}%` }}
+                        title="Absent"
+                      />
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
+
             <MondayAttendanceMarker
               currentUser={currentUser}
               approvedMembers={approvedMembers}
@@ -1362,6 +1554,51 @@ export function SecretaryWorkspace({
 
       {tab === 'minutes' && (
         <div className="space-y-4">
+          {draftMinutesReady.length > 0 && (
+            <div className="bg-emerald-50 dark:bg-emerald-950/35 border border-emerald-200 dark:border-emerald-800 rounded-xl p-4 space-y-2.5 text-xs">
+              <div className="flex items-center gap-2 font-bold text-[#0E6B38] dark:text-[#6EE7A0]">
+                <Sparkles className="w-4 h-4 shrink-0" />
+                <span>
+                  {draftMinutesReady.length} Draft Minute Record{draftMinutesReady.length === 1 ? '' : 's'} Ready to Preview, Edit or Send to Chairperson
+                </span>
+              </div>
+              <div className="space-y-2">
+                {draftMinutesReady.map((draftItem) => (
+                  <div
+                    key={draftItem.id}
+                    className="rounded-lg border border-emerald-200 dark:border-emerald-800 bg-white dark:bg-[#132018] p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                  >
+                    <div className="min-w-0">
+                      <div className="font-semibold text-[#14231B] dark:text-[#EAF2EC] truncate">
+                        {draftItem.meetingNumber} · {draftItem.meetingTitle}
+                      </div>
+                      <div className="text-[11px] text-[#4B5E52] dark:text-[#9DB0A2]">
+                        {draftItem.meetingDate} · {draftItem.meetingTime} · Draft ready for Secretary review
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => editExistingMinute(draftItem)}
+                        className="px-3 py-1.5 rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] text-[#14231B] dark:text-[#EAF2EC] font-semibold hover:bg-[#F3F6F3] dark:hover:bg-[#1E3125] cursor-pointer"
+                      >
+                        Preview &amp; Edit
+                      </button>
+                      <button
+                        type="button"
+                        disabled={minBusy}
+                        onClick={() => void handleDirectSubmitDraftToChairperson(draftItem)}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#0E6B38] hover:bg-[#0B572D] disabled:opacity-50 text-white font-semibold cursor-pointer"
+                      >
+                        <Send className="w-3 h-3" />
+                        Send Directly to Chairperson
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
           <details className="bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/60 rounded-xl p-4 text-xs text-amber-900 dark:text-amber-200">
             <summary className="font-semibold cursor-pointer flex items-center gap-2">
               <AlertTriangle className="w-4 h-4 shrink-0" />
@@ -1736,6 +1973,17 @@ export function SecretaryWorkspace({
                             Edit
                           </button>
                         )}
+                        {m.status === 'draft' && (
+                          <button
+                            type="button"
+                            disabled={minBusy}
+                            onClick={() => void handleDirectSubmitDraftToChairperson(m)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded bg-[#0E6B38] text-white text-xs font-semibold hover:bg-[#0B572D] disabled:opacity-50 cursor-pointer"
+                          >
+                            <Send className="w-3 h-3" />
+                            Send to Chairperson
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => exportMinutesPdf(m)}
@@ -1760,6 +2008,157 @@ export function SecretaryWorkspace({
               )}
             </div>
           </div>
+        </div>
+      )}
+
+      {tab === 'agendas' && (
+        <div className="bg-white dark:bg-[#18271D] border border-[#DCE5DC] dark:border-[#2A3D30] rounded-xl p-5 space-y-4">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div className="space-y-1">
+              <div className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-[#0E6B38] dark:text-[#6EE7A0]">
+                <BookOpen className="w-3.5 h-3.5" />
+                Stored 2027–2028 Fortnightly Agendas ({APPROVED_2027_MEETINGS.length} Sittings)
+              </div>
+              <h2 className="font-display font-bold text-base text-[#14231B] dark:text-[#EAF2EC]">
+                2027 Meeting Agendas (Starting Monday, 4 January 2027)
+              </h2>
+              <p className="text-xs text-[#4B5E52] dark:text-[#9DB0A2]">
+                Stored in the portal codebase: <strong>{APPROVED_2027_MEETINGS.length} agendas</strong> (26 in 2027 + 7 in Q1 2028). Currently synced to your Firestore meetings collection: <strong>{syncedRoadmapCount} / {APPROVED_2027_MEETINGS.length}</strong>.
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={seed2027Busy}
+              onClick={() => void handleSeed2027Fortnightly()}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2.5 min-h-[42px] rounded-xl bg-[#0E6B38] hover:bg-[#0B572D] disabled:opacity-50 text-white text-xs font-semibold shrink-0 cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${seed2027Busy ? 'animate-spin' : ''}`} />
+              {seed2027Busy
+                ? 'Syncing to Firestore...'
+                : syncedRoadmapCount === APPROVED_2027_MEETINGS.length
+                  ? 'Re-Sync All 33 to Firestore'
+                  : `Sync All ${APPROVED_2027_MEETINGS.length} to Firestore`}
+            </button>
+          </div>
+
+          {meetingMsg && (
+            <div className="rounded-lg border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/30 p-3 text-xs text-[#0E6B38] dark:text-[#6EE7A0] font-medium">
+              {meetingMsg}
+            </div>
+          )}
+
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+            <div className="relative flex-1">
+              <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-[#4B5E52] dark:text-[#9DB0A2]" />
+              <input
+                type="search"
+                value={agenda2027Search}
+                onChange={(e) => setAgenda2027Search(e.target.value)}
+                placeholder="Search 2027 agendas by date (2027-01-04), code (SA-2027-01), topic, or decision..."
+                className="w-full pl-9 pr-3 py-2.5 min-h-[42px] rounded-xl border border-[#DCE5DC] dark:border-[#2A3D30] bg-[#FAFAF8] dark:bg-[#132018] text-xs text-[#14231B] dark:text-[#EAF2EC]"
+              />
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+              {(
+                [
+                  { key: 'all', label: `All (${APPROVED_2027_MEETINGS.length})` },
+                  { key: '2027', label: '2027 (26)' },
+                  { key: '2028', label: '2028 (7)' },
+                  { key: 'synced', label: `Synced (${syncedRoadmapCount})` },
+                ] as const
+              ).map((f) => (
+                <button
+                  key={f.key}
+                  type="button"
+                  onClick={() => setAgenda2027Filter(f.key)}
+                  className={`px-3 py-2 rounded-lg text-xs font-semibold cursor-pointer ${
+                    agenda2027Filter === f.key
+                      ? 'bg-[#0E6B38] text-white'
+                      : 'border border-[#DCE5DC] dark:border-[#2A3D30] bg-[#FAFAF8] dark:bg-[#132018] text-[#4B5E52] dark:text-[#9DB0A2]'
+                  }`}
+                >
+                  {f.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {filtered2027Agendas.length === 0 ? (
+            <div className="rounded-xl border border-dashed border-[#DCE5DC] dark:border-[#2A3D30] p-6 text-center text-xs text-[#4B5E52] dark:text-[#9DB0A2]">
+              No agendas match your current search/filter.
+            </div>
+          ) : (
+            <div className="space-y-3">
+              {filtered2027Agendas.map((slot) => {
+                const isSynced = syncedMeetingDates.has(slot.date);
+                return (
+                  <div
+                    key={`${slot.meetingNumber}_${slot.date}`}
+                    className="rounded-xl border border-[#DCE5DC] dark:border-[#2A3D30] bg-[#FAFAF8] dark:bg-[#132018] p-4 space-y-2.5 text-xs"
+                  >
+                    <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2">
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="px-2 py-0.5 rounded bg-emerald-100 dark:bg-emerald-900/50 text-[#0E6B38] dark:text-[#6EE7A0] font-bold text-[10px]">
+                            {slot.meetingNumber}
+                          </span>
+                          <span className="font-mono-num font-semibold text-[11px] text-[#14231B] dark:text-[#EAF2EC]">
+                            {slot.date} · {slot.startEatTime}
+                          </span>
+                          {slot.date === '2027-01-04' && (
+                            <span className="px-2 py-0.5 rounded bg-amber-100 dark:bg-amber-900/40 text-[#A56D0A] dark:text-[#FBBF24] font-bold text-[10px]">
+                              First 2027 Sitting
+                            </span>
+                          )}
+                          <span
+                            className={`px-2 py-0.5 rounded font-semibold text-[10px] ${
+                              isSynced
+                                ? 'bg-emerald-100 dark:bg-emerald-900/40 text-[#0E6B38] dark:text-[#6EE7A0]'
+                                : 'bg-[#ECEFEA] dark:bg-[#223428] text-[#4B5E52] dark:text-[#9DB0A2]'
+                            }`}
+                          >
+                            {isSynced ? 'Synced in Firestore' : 'Stored in App (Not Yet Synced)'}
+                          </span>
+                        </div>
+                        <h3 className="font-display font-bold text-sm text-[#14231B] dark:text-[#EAF2EC]">
+                          {slot.title}
+                        </h3>
+                        <div className="text-[11px] text-[#4B5E52] dark:text-[#9DB0A2]">
+                          {slot.phaseLabel}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingMeetingId(undefined);
+                          setMeetingCodeTouched(true);
+                          setMeetingNumber(slot.meetingNumber);
+                          setMTitle(slot.title);
+                          setMDate(slot.date);
+                          setMTime(slot.startEatTime);
+                          setMAgenda(slot.defaultAgenda);
+                          setTab('meetings');
+                          setMeetingMsg(`Loaded ${slot.meetingNumber} (${slot.date}) into the meeting scheduler.`);
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-[#0E6B38] text-[#0E6B38] dark:text-[#6EE7A0] dark:border-[#6EE7A0]/60 text-[11px] font-semibold hover:bg-emerald-50 dark:hover:bg-emerald-950/30 shrink-0 cursor-pointer"
+                      >
+                        <CalendarPlus className="w-3.5 h-3.5" />
+                        Load into Scheduler
+                      </button>
+                    </div>
+                    <ul className="list-disc pl-5 space-y-1 text-[#14231B] dark:text-[#EAF2EC] leading-relaxed">
+                      {slot.agendaPoints.map((pt, idx) => (
+                        <li key={idx}>{pt}</li>
+                      ))}
+                    </ul>
+                    <div className="pt-1.5 border-t border-[#DCE5DC] dark:border-[#2A3D30] text-[11px] text-[#0E6B38] dark:text-[#6EE7A0]">
+                      <strong>Expected Decision / Output:</strong> {slot.expectedDecisionOutput}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       )}
 

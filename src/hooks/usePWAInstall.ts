@@ -43,6 +43,11 @@ export function detectIsIosSafari(): boolean {
 export async function clearNonStaticRuntimeStateOnLogout(): Promise<void> {
   if (typeof window === 'undefined') return;
   try {
+    window.sessionStorage?.removeItem('sa-external-app-launch-until-ms');
+  } catch {
+    // Ignore storage errors in restricted contexts
+  }
+  try {
     // Only clear transient caches outside Workbox precache if any exist; keep static app shell untouched.
     if ('caches' in window) {
       const cacheNames = await window.caches.keys();

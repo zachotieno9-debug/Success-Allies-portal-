@@ -7,6 +7,7 @@ import { connectCorsMiddleware, createConnectRouter } from './server/connectRout
 import { createWhatsAppRouter } from './server/whatsappRoutes';
 import { createCreditRouter } from './server/creditRoutes';
 import { createReceiptRouter } from './server/receiptRoutes';
+import { createUssdRouter } from './server/ussdRoutes';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 3000);
@@ -22,6 +23,7 @@ async function startServer() {
   app.use('/api/whatsapp', createWhatsAppRouter());
   app.use('/api/credit', createCreditRouter());
   app.use('/api/receipts', createReceiptRouter());
+  app.use('/api/ussd', createUssdRouter());
   app.use('/api/sava', connectCorsMiddleware);
   app.use(express.json({ limit: '10mb' }));
 

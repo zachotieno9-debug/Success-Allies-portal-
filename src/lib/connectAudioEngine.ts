@@ -161,11 +161,16 @@ export function computeEffectivePlaybackVolume(params: {
   participantVolume: number;
   localHold: boolean;
   participantLocallyMuted: boolean;
+  autoLevelMultiplier?: number;
 }): number {
   if (params.localHold || params.participantLocallyMuted) return 0;
-  const master = clampSafeVolume(params.masterVolume, 0.9);
+  const master = clampSafeVolume(params.masterVolume, 1.0);
   const participant = clampSafeVolume(params.participantVolume, 1.0);
-  return clampSafeVolume(master * participant, 0);
+  const autoMult =
+    typeof params.autoLevelMultiplier === 'number' && Number.isFinite(params.autoLevelMultiplier)
+      ? Math.min(1, Math.max(0.55, params.autoLevelMultiplier))
+      : 1.0;
+  return clampSafeVolume(master * participant * autoMult, 0);
 }
 
 /**
@@ -773,12 +778,12 @@ export function saveStoredParticipantVolumes(volumes: Record<string, number>): v
 }
 
 export const ADAPTIVE_MIC_GAIN_MIN = 0.75;
-export const ADAPTIVE_MIC_GAIN_MAX = 2.0;
+export const ADAPTIVE_MIC_GAIN_MAX = 2.6;
 
 /**
  * Compute bounded adaptive digital trim gain for weak Android microphones.
  * Invariants:
- *  - Strictly clamped to [0.75, 2.0] (+6 dB max).
+ *  - Strictly clamped to [0.75, 2.6] (+8.3 dB max).
  *  - NEVER boosts gain when packetLossPct >= 4% or when the room is reconnecting.
  *  - Immediately backs off on clipping peaks (>= 0.90) to avoid distortion.
  */
@@ -802,7 +807,7 @@ export function computeSafeAdaptiveMicGain(params: {
 
   // Always protect against clipping regardless of network state
   if (params.sample.classification === 'clipped' || params.sample.peak >= 0.9) {
-    return Math.max(ADAPTIVE_MIC_GAIN_MIN, Math.round((safeCurrent - 0.18) * 100) / 100);
+    return Math.max(ADAPTIVE_MIC_GAIN_MIN, Math.round((safeCurrent - 0.2) * 100) / 100);
   }
 
   // Never boost microphone gain to compensate for network packet loss or reconnection
@@ -814,28 +819,29 @@ export function computeSafeAdaptiveMicGain(params: {
     return safeCurrent;
   }
 
-  // Only raise gain gently when true vocal speech is sustained weak and well below clipping
+  // Lift quiet/distant speech steadily toward clear conversational loudness
   if (
-    params.consecutiveWeakSamples >= 5 &&
+    params.consecutiveWeakSamples >= 4 &&
     params.sample.rms > 0.0008 &&
-    params.sample.rms < 0.015 &&
-    params.sample.peak < 0.35
+    params.sample.rms < 0.02 &&
+    params.sample.peak < 0.42
   ) {
-    return Math.min(ADAPTIVE_MIC_GAIN_MAX, Math.round((safeCurrent + 0.12) * 100) / 100);
+    return Math.min(ADAPTIVE_MIC_GAIN_MAX, Math.round((safeCurrent + 0.16) * 100) / 100);
   }
 
-  // Gradually normalize back toward 1.0 when input is healthy with strong peaks
-  if (params.sample.classification === 'healthy' && params.sample.peak >= 0.5 && safeCurrent > 1.02) {
-    return Math.max(1.0, Math.round((safeCurrent - 0.06) * 100) / 100);
+  // Gradually normalize back toward 1.0 only when speaker already hits strong healthy peaks
+  if (params.sample.classification === 'healthy' && params.sample.peak >= 0.65 && safeCurrent > 1.05) {
+    return Math.max(1.0, Math.round((safeCurrent - 0.05) * 100) / 100);
   }
 
   return Math.round(safeCurrent * 100) / 100;
 }
 
 /**
- * LiveKit LocalAudioTrack processor that adds gentle 85 Hz rumble filtering,
- * bounded adaptive vocal trim (+6 dB ceiling), mild speech compression,
- * and a -1.5 dBFS brickwall peak limiter while leaving hardware AEC/NS/AGC intact.
+ * LiveKit LocalAudioTrack processor that adds 85 Hz rumble filtering, gentle +2.5 dB
+ * vocal clarity shelf (2.6 kHz), bounded adaptive vocal trim (+8.3 dB ceiling),
+ * consistent broadcast speech compression, and a -1.5 dBFS brickwall peak limiter
+ * while leaving hardware AEC/NS/AGC intact.
  */
 export class AdaptiveSpeechLevelProcessor
   implements TrackProcessor<Track.Kind.Audio, AudioProcessorOptions>
@@ -846,6 +852,7 @@ export class AdaptiveSpeechLevelProcessor
   private audioContext: AudioContext | null = null;
   private sourceNode: MediaStreamAudioSourceNode | null = null;
   private highPassFilter: BiquadFilterNode | null = null;
+  private presenceFilter: BiquadFilterNode | null = null;
   private trimGainNode: GainNode | null = null;
   private compressorNode: DynamicsCompressorNode | null = null;
   private limiterNode: DynamicsCompressorNode | null = null;
@@ -896,16 +903,23 @@ export class AdaptiveSpeechLevelProcessor
     highPass.frequency.value = 85;
     highPass.Q.value = 0.707;
 
+    // Gentle vocal presence lift (+2.5 dB @ 2.6 kHz) improves speech intelligibility on phone speakers
+    const presence = ctx.createBiquadFilter();
+    presence.type = 'peaking';
+    presence.frequency.value = 2600;
+    presence.Q.value = 0.9;
+    presence.gain.value = 2.5;
+
     const trimGain = ctx.createGain();
     trimGain.gain.value = this.targetGain;
 
-    // Subtle vocal leveling without pumping background noise
+    // Consistent broadcast speech compression narrows soft-to-loud word variations cleanly
     const compressor = ctx.createDynamicsCompressor();
-    compressor.threshold.value = -22;
-    compressor.knee.value = 18;
-    compressor.ratio.value = 3;
-    compressor.attack.value = 0.006;
-    compressor.release.value = 0.16;
+    compressor.threshold.value = -24;
+    compressor.knee.value = 12;
+    compressor.ratio.value = 4.5;
+    compressor.attack.value = 0.004;
+    compressor.release.value = 0.14;
 
     // Soft brickwall safety limiter (-1.5 dBFS ceiling) prevents harsh distortion
     const limiter = ctx.createDynamicsCompressor();
@@ -918,13 +932,15 @@ export class AdaptiveSpeechLevelProcessor
     const destination = ctx.createMediaStreamDestination();
 
     source.connect(highPass);
-    highPass.connect(trimGain);
+    highPass.connect(presence);
+    presence.connect(trimGain);
     trimGain.connect(compressor);
     compressor.connect(limiter);
     limiter.connect(destination);
 
     this.sourceNode = source;
     this.highPassFilter = highPass;
+    this.presenceFilter = presence;
     this.trimGainNode = trimGain;
     this.compressorNode = compressor;
     this.limiterNode = limiter;
@@ -940,6 +956,11 @@ export class AdaptiveSpeechLevelProcessor
     }
     try {
       this.highPassFilter?.disconnect();
+    } catch {
+      // Ignore
+    }
+    try {
+      this.presenceFilter?.disconnect();
     } catch {
       // Ignore
     }
@@ -965,12 +986,76 @@ export class AdaptiveSpeechLevelProcessor
     }
     this.sourceNode = null;
     this.highPassFilter = null;
+    this.presenceFilter = null;
     this.trimGainNode = null;
     this.compressorNode = null;
     this.limiterNode = null;
     this.destinationNode = null;
     this.processedTrack = undefined;
   }
+}
+
+export interface RemoteSpeakerEnergySample {
+  identity: string;
+  avgRms: number;
+  dbfs: number;
+  isMuted: boolean;
+}
+
+export interface RemoteSpeakerLevelBalanceResult {
+  multipliers: Record<string, number>;
+  variationDb: number;
+  hasWideVariation: boolean;
+  hasLowVolumeSpeaker: boolean;
+}
+
+/**
+ * Normalizes wide loudness variation across remote speakers without breaking
+ * Android VOICE_COMMUNICATION acoustic echo cancellation:
+ *  - Normal / quiet voices always play at full 1.0 (100%)
+ *  - Abnormally booming speakers (> ceilingRms) are gently trimmed [0.62, 1.0]
+ *  - Flags wide speaker-to-speaker spread (>= 10 dB) or faint input (<-34 dBFS)
+ */
+export function computeRemoteSpeakerLevelBalance(
+  samples: RemoteSpeakerEnergySample[]
+): RemoteSpeakerLevelBalanceResult {
+  const multipliers: Record<string, number> = {};
+  const active = samples.filter((s) => !s.isMuted && Number.isFinite(s.avgRms) && s.avgRms >= 0.002);
+
+  for (const s of samples) {
+    multipliers[s.identity] = 1.0;
+  }
+
+  if (active.length === 0) {
+    return {
+      multipliers,
+      variationDb: 0,
+      hasWideVariation: false,
+      hasLowVolumeSpeaker: false,
+    };
+  }
+
+  const dbfsList = active.map((s) => s.dbfs);
+  const minDb = Math.min(...dbfsList);
+  const maxDb = Math.max(...dbfsList);
+  const variationDb = Math.max(0, Math.round(maxDb - minDb));
+  const minActiveRms = Math.min(...active.map((s) => s.avgRms));
+  // Reference comfortable upper ceiling (~-18.4 dBFS / scaled above softest active talker)
+  const ceilingRms = Math.min(0.16, Math.max(0.1, minActiveRms * 2.2));
+
+  for (const s of active) {
+    if (s.avgRms > ceilingRms && s.avgRms > 0.11) {
+      const trimmed = Math.max(0.62, Math.min(1.0, ceilingRms / s.avgRms));
+      multipliers[s.identity] = Math.round(trimmed * 100) / 100;
+    }
+  }
+
+  return {
+    multipliers,
+    variationDb,
+    hasWideVariation: active.length >= 2 && variationDb >= 10,
+    hasLowVolumeSpeaker: active.some((s) => s.dbfs < -34),
+  };
 }
 
 /**

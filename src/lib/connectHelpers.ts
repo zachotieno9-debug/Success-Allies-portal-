@@ -229,6 +229,7 @@ export interface ConnectFloatingReaction {
 export interface ConnectTranscriptSegment {
   id: string;
   speakerUid: string;
+  speakerCode?: string;
   speakerName: string;
   text: string;
   timestampEat: string;
@@ -236,7 +237,291 @@ export interface ConnectTranscriptSegment {
 }
 
 // -----------------------------------------------------------------------------
-// 1-Hour Meeting Countdown Timer (Blinks during final 10 minutes <= 600s left)
+// EAT (Africa/Nairobi, UTC+3) Time Helpers & Scheduled Window Guards
+// -----------------------------------------------------------------------------
+const EAT_OFFSET_MS = 3 * 60 * 60 * 1000;
+
+export function parseEatScheduledStartMs(scheduledDate: string, startTime: string): number | null {
+  const dateMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec((scheduledDate || '').trim());
+  if (!dateMatch) return null;
+
+  const rawTime = (startTime || '').trim();
+  const timeMatch24 = /^(\d{1,2}):(\d{2})(?::\d{2})?(?:\s*EAT)?$/i.exec(rawTime);
+  const timeMatch12 = /^(\d{1,2}):(\d{2})\s*(AM|PM)(?:\s*EAT)?$/i.exec(rawTime);
+
+  let hour = 0;
+  let minute = 0;
+  if (timeMatch12) {
+    hour = Number(timeMatch12[1]);
+    minute = Number(timeMatch12[2]);
+    const meridiem = timeMatch12[3].toUpperCase();
+    if (meridiem === 'PM' && hour < 12) hour += 12;
+    if (meridiem === 'AM' && hour === 12) hour = 0;
+  } else if (timeMatch24) {
+    hour = Number(timeMatch24[1]);
+    minute = Number(timeMatch24[2]);
+  } else {
+    return null;
+  }
+
+  if (hour < 0 || hour > 23 || minute < 0 || minute > 59) return null;
+
+  const year = Number(dateMatch[1]);
+  const month = Number(dateMatch[2]);
+  const day = Number(dateMatch[3]);
+  // Africa/Nairobi is fixed at UTC+3 year-round (no DST)
+  return Date.UTC(year, month - 1, day, hour - 3, minute, 0, 0);
+}
+
+export function formatIsoToEatTime(iso: string | undefined | null, includeSeconds = false): string {
+  const ms = Date.parse(String(iso || '').trim());
+  if (!Number.isFinite(ms)) return includeSeconds ? '--:--:-- EAT' : '--:-- EAT';
+  const eatIso = new Date(ms + EAT_OFFSET_MS).toISOString();
+  return `${eatIso.slice(11, includeSeconds ? 19 : 16)} EAT`;
+}
+
+export function formatIsoToEatDateTime(iso: string | undefined | null): string {
+  const ms = Date.parse(String(iso || '').trim());
+  if (!Number.isFinite(ms)) return '--:-- EAT';
+  const eatIso = new Date(ms + EAT_OFFSET_MS).toISOString();
+  return `${eatIso.slice(0, 10)} ${eatIso.slice(11, 16)} EAT`;
+}
+
+export function formatNowEatClock(nowMs = Date.now()): string {
+  const eatIso = new Date(nowMs + EAT_OFFSET_MS).toISOString();
+  return `${eatIso.slice(11, 16)} EAT`;
+}
+
+function resolveParticipantHeartbeatMs(p: {
+  updatedAt?: unknown;
+  lastJoinedAtIso?: string;
+}): number {
+  const upd = p.updatedAt as
+    | { toMillis?: () => number; seconds?: number; _seconds?: number }
+    | string
+    | number
+    | undefined;
+  if (upd && typeof upd === 'object') {
+    if (typeof upd.toMillis === 'function') {
+      const m = upd.toMillis();
+      if (Number.isFinite(m)) return m;
+    }
+    const secs = typeof upd.seconds === 'number' ? upd.seconds : upd._seconds;
+    if (typeof secs === 'number' && Number.isFinite(secs)) {
+      return secs * 1000;
+    }
+  } else if (typeof upd === 'string') {
+    const m = Date.parse(upd);
+    if (Number.isFinite(m)) return m;
+  } else if (typeof upd === 'number' && Number.isFinite(upd)) {
+    return upd;
+  }
+
+  const joined = Date.parse(String(p.lastJoinedAtIso || ''));
+  return Number.isFinite(joined) ? joined : 0;
+}
+
+export function isConnectParticipantFresh(
+  participant: {
+    isConnected: boolean;
+    lastJoinedAtIso?: string;
+    updatedAt?: unknown;
+  },
+  nowMs = Date.now(),
+  maxStaleMs = 150_000
+): boolean {
+  if (participant.isConnected !== true) return false;
+  const heartbeatMs = resolveParticipantHeartbeatMs(participant);
+  if (!heartbeatMs) return false;
+  return nowMs - heartbeatMs <= maxStaleMs;
+}
+
+export interface ConnectJoinWindowEvaluation {
+  allowed: boolean;
+  reason: 'open' | 'before_start' | 'expired';
+  startMs: number | null;
+  opensInSeconds: number;
+  message: string;
+}
+
+export function evaluateConnectMeetingJoinWindow(params: {
+  title?: string;
+  description?: string;
+  status: string;
+  scheduledDate: string;
+  startTime: string;
+  endedByName?: string;
+  nowMs?: number;
+}): ConnectJoinWindowEvaluation {
+  const nowMs = params.nowMs ?? Date.now();
+  const status = String(params.status || 'scheduled');
+  const titleLabel = params.title ? `"${params.title}"` : 'This meeting';
+
+  if (status === 'ended' || status === 'cancelled') {
+    return {
+      allowed: false,
+      reason: 'expired',
+      startMs: parseEatScheduledStartMs(params.scheduledDate, params.startTime),
+      opensInSeconds: 0,
+      message: params.endedByName?.includes('Auto-expired')
+        ? `${titleLabel} has expired because everyone left the meeting room. Schedule a new meeting to meet again.`
+        : `${titleLabel} has already ${status} and its link has expired. Schedule a new meeting to meet again.`,
+    };
+  }
+
+  // Auto-scheduled fortnightly Monday links open early at 9:00 PM EAT (21:00 EAT)
+  if (params.description && String(params.description).includes(AUTO_SCHEDULED_MEETING_MARKER)) {
+    const activationGate = evaluateConnectMeetingActivationGate(
+      {
+        description: params.description,
+        scheduledDate: params.scheduledDate,
+        startTime: params.startTime,
+        status,
+      },
+      nowMs
+    );
+    const gateStartMs = activationGate.opensAtIso
+      ? Date.parse(activationGate.opensAtIso)
+      : parseEatScheduledStartMs(params.scheduledDate, params.startTime);
+    if (!activationGate.isOpen) {
+      return {
+        allowed: false,
+        reason: 'before_start',
+        startMs: Number.isFinite(gateStartMs) ? gateStartMs : null,
+        opensInSeconds: activationGate.secondsUntilOpen,
+        message: activationGate.reason,
+      };
+    }
+    return {
+      allowed: true,
+      reason: 'open',
+      startMs: Number.isFinite(gateStartMs) ? gateStartMs : null,
+      opensInSeconds: 0,
+      message: '',
+    };
+  }
+
+  // Manual / Secretary-created meetings work at any given time unless already ended/expired
+  const startMs = parseEatScheduledStartMs(params.scheduledDate, params.startTime);
+  return {
+    allowed: true,
+    reason: 'open',
+    startMs,
+    opensInSeconds: 0,
+    message: '',
+  };
+}
+
+export type ConnectDashboardBucket = 'live' | 'scheduled' | 'ended';
+
+export function classifyConnectMeetingForDashboard(params: {
+  meeting: Pick<
+    ConnectMeetingRecord,
+    'meetingId' | 'title' | 'status' | 'scheduledDate' | 'startTime' | 'startedAtIso' | 'endedByName'
+  > & { description?: string };
+  participants: Array<{
+    meetingId: string;
+    memberUid: string;
+    isConnected: boolean;
+    lastJoinedAtIso?: string;
+    updatedAt?: unknown;
+  }>;
+  nowMs?: number;
+  serverLiveCount?: number;
+}): {
+  bucket: ConnectDashboardBucket;
+  liveCount: number;
+  isStaleGhostLive: boolean;
+  joinWindow: ConnectJoinWindowEvaluation;
+} {
+  const nowMs = params.nowMs ?? Date.now();
+  const { meeting, participants, serverLiveCount } = params;
+
+  const activeMemberUids = new Set<string>();
+  for (const p of participants) {
+    if (p.meetingId !== meeting.meetingId) continue;
+    if (isConnectParticipantFresh(p, nowMs)) {
+      const normalizedUid = String(p.memberUid || '').replace(/__allymember$/, '');
+      if (normalizedUid) activeMemberUids.add(normalizedUid);
+    }
+  }
+
+  const freshCount = activeMemberUids.size;
+  const effectiveLiveCount =
+    typeof serverLiveCount === 'number' && Number.isFinite(serverLiveCount)
+      ? Math.max(0, serverLiveCount)
+      : freshCount;
+
+  if (meeting.status === 'ended' || meeting.status === 'cancelled') {
+    return {
+      bucket: 'ended',
+      liveCount: 0,
+      isStaleGhostLive: false,
+      joinWindow: evaluateConnectMeetingJoinWindow({
+        title: meeting.title,
+        description: meeting.description,
+        status: meeting.status,
+        scheduledDate: meeting.scheduledDate,
+        startTime: meeting.startTime,
+        endedByName: meeting.endedByName,
+        nowMs,
+      }),
+    };
+  }
+
+  if (meeting.status === 'live') {
+    if (effectiveLiveCount > 0) {
+      return {
+        bucket: 'live',
+        liveCount: effectiveLiveCount,
+        isStaleGhostLive: false,
+        joinWindow: evaluateConnectMeetingJoinWindow({
+          title: meeting.title,
+          description: meeting.description,
+          status: 'live',
+          scheduledDate: meeting.scheduledDate,
+          startTime: meeting.startTime,
+          nowMs,
+        }),
+      };
+    }
+
+    // Empty room marked "live": never display an empty room as LIVE NOW; treat as ended/expired
+    return {
+      bucket: 'ended',
+      liveCount: 0,
+      isStaleGhostLive: true,
+      joinWindow: evaluateConnectMeetingJoinWindow({
+        title: meeting.title,
+        description: meeting.description,
+        status: 'ended',
+        scheduledDate: meeting.scheduledDate,
+        startTime: meeting.startTime,
+        endedByName: 'Auto-expired (Empty room)',
+        nowMs,
+      }),
+    };
+  }
+
+  return {
+    bucket: 'scheduled',
+    liveCount: 0,
+    isStaleGhostLive: false,
+    joinWindow: evaluateConnectMeetingJoinWindow({
+      title: meeting.title,
+      description: meeting.description,
+      status: 'scheduled',
+      scheduledDate: meeting.scheduledDate,
+      startTime: meeting.startTime,
+      nowMs,
+    }),
+  };
+}
+
+// -----------------------------------------------------------------------------
+// 1-Hour Meeting Countdown Timer
+// Blinking red warning appears ONLY from 50:00 to 59:59 after meeting start,
+// then disappears automatically after that 10-minute wind-up window (>= 60:00).
 // -----------------------------------------------------------------------------
 export interface ConnectMeetingCountdownState {
   status: 'before_start' | 'active' | 'warning_10min' | 'overtime';
@@ -263,16 +548,16 @@ export function computeConnectMeetingCountdown(params: {
   scheduledDate: string; // YYYY-MM-DD in EAT (+03:00)
   startTime: string; // HH:mm in EAT (+03:00)
   expectedDurationMinutes?: number;
+  startedAtIso?: string;
   nowMs?: number;
 }): ConnectMeetingCountdownState {
   const durationMins = Math.max(10, Math.min(480, Math.round(params.expectedDurationMinutes || 60)));
   const totalDurationSeconds = durationMins * 60;
   const nowMs = params.nowMs ?? Date.now();
 
-  const dateMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec((params.scheduledDate || '').trim());
-  const timeMatch = /^(\d{1,2}):(\d{2})$/.exec((params.startTime || '').trim());
+  const scheduledStartMs = parseEatScheduledStartMs(params.scheduledDate, params.startTime);
 
-  if (!dateMatch || !timeMatch) {
+  if (scheduledStartMs === null) {
     return {
       status: 'active',
       remainingSeconds: totalDurationSeconds,
@@ -284,24 +569,17 @@ export function computeConnectMeetingCountdown(params: {
     };
   }
 
-  const year = Number(dateMatch[1]);
-  const month = Number(dateMatch[2]);
-  const day = Number(dateMatch[3]);
-  const hour = Number(timeMatch[1]);
-  const minute = Number(timeMatch[2]);
-
-  // Convert EAT (+03:00) wall time to UTC milliseconds
-  const startMs = Date.UTC(year, month - 1, day, hour - 3, minute, 0, 0);
-  const endMs = startMs + totalDurationSeconds * 1000;
-
-  const endEatTotalMins = (hour * 60 + minute + durationMins) % (24 * 60);
+  const startEatDate = new Date(scheduledStartMs + EAT_OFFSET_MS);
+  const startHour = startEatDate.getUTCHours();
+  const startMinute = startEatDate.getUTCMinutes();
+  const endEatTotalMins = (startHour * 60 + startMinute + durationMins) % (24 * 60);
   const endHourStr = String(Math.floor(endEatTotalMins / 60)).padStart(2, '0');
   const endMinStr = String(endEatTotalMins % 60).padStart(2, '0');
-  const startLabel = `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
+  const startLabel = `${String(startHour).padStart(2, '0')}:${String(startMinute).padStart(2, '0')}`;
   const scheduledRangeLabel = `${startLabel} – ${endHourStr}:${endMinStr} EAT`;
 
-  if (nowMs < startMs) {
-    const secsUntilStart = Math.max(0, Math.round((startMs - nowMs) / 1000));
+  if (nowMs < scheduledStartMs) {
+    const secsUntilStart = Math.max(0, Math.round((scheduledStartMs - nowMs) / 1000));
     return {
       status: 'before_start',
       remainingSeconds: secsUntilStart,
@@ -313,22 +591,34 @@ export function computeConnectMeetingCountdown(params: {
     };
   }
 
-  if (nowMs >= endMs) {
-    const overtimeSecs = Math.max(0, Math.round((nowMs - endMs) / 1000));
+  const parsedStartedAtMs = params.startedAtIso ? Date.parse(params.startedAtIso) : NaN;
+  const effectiveStartMs =
+    Number.isFinite(parsedStartedAtMs) && parsedStartedAtMs >= scheduledStartMs
+      ? parsedStartedAtMs
+      : scheduledStartMs;
+
+  const elapsedSeconds = Math.max(0, Math.round((nowMs - effectiveStartMs) / 1000));
+  const warningWindowSeconds = Math.min(600, totalDurationSeconds);
+  const warningStartSeconds = Math.max(0, totalDurationSeconds - warningWindowSeconds);
+
+  if (elapsedSeconds >= totalDurationSeconds) {
+    const overtimeSecs = elapsedSeconds - totalDurationSeconds;
     return {
       status: 'overtime',
       remainingSeconds: 0,
-      elapsedSeconds: totalDurationSeconds + overtimeSecs,
+      elapsedSeconds,
       totalDurationSeconds,
       formattedRemaining: `+${formatMmSs(overtimeSecs)} OT`,
       scheduledRangeLabel,
-      isFinalTenMinutesWarning: true,
+      // Disappear after the 10-minute warning window completes (>= 60m after start)
+      isFinalTenMinutesWarning: false,
     };
   }
 
-  const remainingSeconds = Math.max(0, Math.round((endMs - nowMs) / 1000));
-  const elapsedSeconds = Math.max(0, Math.round((nowMs - startMs) / 1000));
-  const isFinalTenMinutesWarning = remainingSeconds <= 600;
+  const remainingSeconds = Math.max(0, totalDurationSeconds - elapsedSeconds);
+  // Appear only 50 minutes after start (last 10 minutes of 1-hour slot)
+  const isFinalTenMinutesWarning =
+    elapsedSeconds >= warningStartSeconds && elapsedSeconds < totalDurationSeconds;
 
   return {
     status: isFinalTenMinutesWarning ? 'warning_10min' : 'active',
@@ -453,5 +743,11 @@ export function evaluateConnectMeetingActivationGate(
     formattedUntilOpen,
     reason: `This scheduled meeting link is not active yet. It activates automatically at 9:00 PM EAT on ${dateStr} (meeting starts 9:10 PM EAT; opens in ${formattedUntilOpen}).`,
   };
+}
+
+export function formatTranscriptSegmentLine(seg: ConnectTranscriptSegment): string {
+  const code = (seg.speakerCode || '').trim();
+  const codeTag = code ? ` [${code}]` : '';
+  return `[${seg.timestampEat}]${codeTag} ${seg.speakerName}: ${seg.text}`;
 }
 
