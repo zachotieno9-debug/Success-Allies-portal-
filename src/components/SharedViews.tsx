@@ -41,10 +41,12 @@ import {
 import {
   APPROVED_2027_MEETINGS,
   build2027FortnightlyMeetingsIcs,
+  dedupeMeetingsByDate,
   getNextApproved2027Meeting,
   RECOMMENDED_ADDITIONAL_AGENDA_ITEMS,
 } from '../lib/fortnightly2027Calendar';
-import { formatKes, getTodayNairobiIso } from '../lib/accounting';
+import { formatKes, formatPortalDateTimeEat, getTodayNairobiIso } from '../lib/accounting';
+import { PortalEmptyState, StatusIndicator } from './PortalUI';
 import {
   acknowledgeNoticeRead,
   archiveNoticeManually,
@@ -104,6 +106,8 @@ export function AnnouncementsAndCalendarView({
     () => getNextApproved2027Meeting(getTodayNairobiIso()),
     []
   );
+
+  const uniqueMeetings = useMemo(() => dedupeMeetingsByDate(meetings), [meetings]);
 
   const avatarByUid = useMemo(() => {
     const map = new Map<string, string>();
@@ -375,9 +379,11 @@ export function AnnouncementsAndCalendarView({
 
           {noticeSubTab === 'active' ? (
             activeNotices.length === 0 ? (
-              <p className="text-xs text-[#4B5E52] dark:text-[#9DB0A2] py-6">
-                All caught up — no unread active notices for you right now. Check Viewed &amp; Archived History to review past notices.
-              </p>
+              <PortalEmptyState
+                icon={Bell}
+                title="All caught up"
+                description="No unread active notices right now. Switch to Viewed & Archived to review past notices."
+              />
             ) : (
               <div className="divide-y divide-[#DCE5DC] dark:divide-[#2A3D30]">
                 {activeNotices.map((a) => {
@@ -444,7 +450,18 @@ export function AnnouncementsAndCalendarView({
                             <>
                               <button
                                 type="button"
-                                onClick={() => void updateAnnouncementPin(id, !a.pinned)}
+                                onClick={async () => {
+                                  setNoticeErr('');
+                                  try {
+                                    await updateAnnouncementPin(id, !a.pinned);
+                                  } catch (err) {
+                                    setNoticeErr(
+                                      err instanceof Error
+                                        ? err.message
+                                        : 'Unable to update announcement pin status.'
+                                    );
+                                  }
+                                }}
                                 className="text-xs text-[#4B5E52] dark:text-[#9DB0A2] hover:text-[#0E6B38] dark:hover:text-[#6EE7A0] inline-flex items-center gap-1 min-h-[36px] px-2 rounded border border-[#DCE5DC] dark:border-[#2A3D30] cursor-pointer"
                               >
                                 <Pin className="w-3.5 h-3.5" />
@@ -826,21 +843,41 @@ export function AnnouncementsAndCalendarView({
             </div>
           )}
         </div>
-        {meetings.length === 0 ? (
-          <p className="text-xs text-[#4B5E52] dark:text-[#9DB0A2] py-6">
-            No scheduled meetings yet.
-          </p>
+        {uniqueMeetings.length === 0 ? (
+          <PortalEmptyState
+            icon={Calendar}
+            title="No scheduled meetings yet"
+            description="Fortnightly Monday sittings published by the Secretary will appear here automatically."
+          />
         ) : (
           <div className="divide-y divide-[#DCE5DC] dark:divide-[#2A3D30]">
-            {meetings.map((m) => (
-              <div key={m.id} className="py-3 text-xs space-y-1">
-                <div className="font-semibold text-sm text-[#14231B] dark:text-[#EAF2EC]">
-                  {m.meetingNumber} — {m.title}
+            {uniqueMeetings.map((m) => (
+              <div key={m.id} className="py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                <div className="space-y-0.5 min-w-0">
+                  <div className="font-semibold text-sm text-[#14231B] dark:text-[#EAF2EC]">
+                    {m.meetingNumber} — {m.title}
+                  </div>
+                  <div className="text-[#4B5E52] dark:text-[#9DB0A2]">
+                    <span className="font-mono-num">{formatPortalDateTimeEat(m.date, m.time)}</span>
+                    {m.venue ? ` · ${m.venue}` : ''}
+                  </div>
                 </div>
-                <div className="text-[#4B5E52] dark:text-[#9DB0A2]">
-                  {m.date} · {m.time} · {m.venue}
-                </div>
-                <div className="text-[#0E6B38] dark:text-[#6EE7A0] font-medium">{m.status}</div>
+                <StatusIndicator
+                  tone={
+                    m.status === 'completed'
+                      ? 'emerald'
+                      : m.status === 'archived'
+                        ? 'slate'
+                        : 'amber'
+                  }
+                  label={
+                    m.status === 'completed'
+                      ? 'Completed'
+                      : m.status === 'archived'
+                        ? 'Archived'
+                        : 'Scheduled'
+                  }
+                />
               </div>
             ))}
           </div>

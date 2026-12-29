@@ -216,6 +216,7 @@ export function extractMeetingInsightsFromTranscript(
     /((?:Member\s+)?SA-?\d{1,6}|[A-Za-z][A-Za-z .'-]{1,40})\s+(?:led|said|offered|gave)\s+(?:the\s+)?opening\s+prayer/i,
     /((?:Member\s+)?SA-?\d{1,6}|[A-Za-z][A-Za-z .'-]{1,40})\s+prayed\s+(?:to\s+open|for\s+the\s+opening)/i,
     /((?:Member\s+)?SA-?\d{1,6}|[A-Za-z][A-Za-z .'-]{1,40})\s+(?:opened|is\s+opening)\s+(?:the\s+meeting\s+)?with\s+(?:a\s+)?(?:word\s+of\s+)?prayer/i,
+    /maombi\s+ya\s+(?:kufungua|mwanzo)\s+(?:yaliongozwa\s+na|na|kutoka\s+kwa)\s*[:\-]?\s*((?:Member\s+)?SA-?\d{1,6}|[A-Za-z][A-Za-z .'-]{1,50})/i,
   ];
   const closingPatterns = [
     /closing\s+prayer\s+(?:was\s+)?(?:led\s+by|by|from|said\s+by|given\s+by)\s*[:\-]?\s*((?:Member\s+)?SA-?\d{1,6}|[A-Za-z][A-Za-z .'-]{1,50})/i,
@@ -223,6 +224,7 @@ export function extractMeetingInsightsFromTranscript(
     /((?:Member\s+)?SA-?\d{1,6}|[A-Za-z][A-Za-z .'-]{1,40})\s+(?:led|said|offered|gave)\s+(?:the\s+)?closing\s+prayer/i,
     /((?:Member\s+)?SA-?\d{1,6}|[A-Za-z][A-Za-z .'-]{1,40})\s+prayed\s+(?:to\s+close|for\s+the\s+closing)/i,
     /((?:Member\s+)?SA-?\d{1,6}|[A-Za-z][A-Za-z .'-]{1,40})\s+(?:closed|ended|is\s+closing)\s+(?:the\s+meeting\s+)?with\s+(?:a\s+)?(?:word\s+of\s+)?prayer/i,
+    /maombi\s+ya\s+(?:kufunga|mwisho)\s+(?:yaliongozwa\s+na|na|kutoka\s+kwa)\s*[:\-]?\s*((?:Member\s+)?SA-?\d{1,6}|[A-Za-z][A-Za-z .'-]{1,50})/i,
   ];
 
   const stopWords = new Set([
@@ -323,7 +325,7 @@ export function extractMeetingInsightsFromTranscript(
       if (foundInUtterance) {
         openingPrayerBy = foundInUtterance;
       } else if (
-        /\b(?:opening\s+prayer|word\s+of\s+prayer|let\s+us\s+pray\s+to\s+open|praying\s+to\s+open|opened\s+(?:the\s+meeting\s+)?with\s+(?:a\s+)?(?:word\s+of\s+)?prayer)\b/i.test(
+        /\b(?:opening\s+prayer|word\s+of\s+prayer|let\s+us\s+pray\s+to\s+open|praying\s+to\s+open|opened\s+(?:the\s+meeting\s+)?with\s+(?:a\s+)?(?:word\s+of\s+)?prayer|maombi\s+ya\s+(?:kufungua|mwanzo)|tuanze\s+na\s+maombi|tuombe\s+(?:kuanza|kufungua))\b/i.test(
           utteranceText
         ) &&
         speakerLabel
@@ -344,7 +346,7 @@ export function extractMeetingInsightsFromTranscript(
       if (foundInUtterance) {
         closingPrayerBy = foundInUtterance;
       } else if (
-        /\b(?:closing\s+prayer|word\s+of\s+prayer\s+to\s+close|let\s+us\s+pray\s+to\s+close|closed\s+(?:the\s+meeting\s+)?with\s+(?:a\s+)?(?:word\s+of\s+)?prayer)\b/i.test(
+        /\b(?:closing\s+prayer|word\s+of\s+prayer\s+to\s+close|let\s+us\s+pray\s+to\s+close|closed\s+(?:the\s+meeting\s+)?with\s+(?:a\s+)?(?:word\s+of\s+)?prayer|maombi\s+ya\s+(?:kufunga|mwisho)|tufunge\s+na\s+maombi|tuombe\s+kufunga)\b/i.test(
           utteranceText
         ) &&
         speakerLabel

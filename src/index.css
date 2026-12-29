@@ -31,6 +31,111 @@
   }
 }
 
+@layer components {
+  .portal-card {
+    background-color: #ffffff;
+    border: 1px solid #dce5dc;
+    border-radius: 0.875rem;
+    box-shadow: 0 1px 2px rgba(20, 35, 27, 0.04);
+  }
+
+  html.dark .portal-card {
+    background-color: #18271d;
+    border-color: #2a3d30;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+  }
+
+  .portal-card-elevated {
+    background-color: #ffffff;
+    border: 1px solid #dce5dc;
+    border-radius: 0.875rem;
+    box-shadow: 0 4px 16px rgba(20, 35, 27, 0.06);
+  }
+
+  html.dark .portal-card-elevated {
+    background-color: #18271d;
+    border-color: #2a3d30;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.32);
+  }
+
+  .portal-btn-primary {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.375rem;
+    min-height: 40px;
+    padding: 0.5rem 1rem;
+    border-radius: 0.625rem;
+    background-color: #0e6b38;
+    color: #ffffff;
+    font-size: 0.75rem;
+    font-weight: 600;
+    white-space: nowrap;
+    flex-shrink: 0;
+    cursor: pointer;
+    transition: background-color 150ms cubic-bezier(0.16, 1, 0.3, 1), transform 150ms cubic-bezier(0.16, 1, 0.3, 1);
+  }
+
+  .portal-btn-primary:hover:not(:disabled) {
+    background-color: #0b572d;
+  }
+
+  .portal-btn-primary:focus-visible {
+    outline: 2px solid #0e6b38;
+    outline-offset: 2px;
+  }
+
+  .portal-btn-primary:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
+
+  .portal-btn-secondary {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.375rem;
+    min-height: 40px;
+    padding: 0.5rem 0.875rem;
+    border-radius: 0.625rem;
+    background-color: #ffffff;
+    border: 1px solid #dce5dc;
+    color: #14231b;
+    font-size: 0.75rem;
+    font-weight: 600;
+    white-space: nowrap;
+    flex-shrink: 0;
+    cursor: pointer;
+    transition: background-color 150ms cubic-bezier(0.16, 1, 0.3, 1), border-color 150ms cubic-bezier(0.16, 1, 0.3, 1);
+  }
+
+  .portal-btn-secondary:hover:not(:disabled) {
+    background-color: #f3f6f3;
+    border-color: #c5d4c6;
+  }
+
+  html.dark .portal-btn-secondary {
+    background-color: #132018;
+    border-color: #2a3d30;
+    color: #eaf2ec;
+  }
+
+  html.dark .portal-btn-secondary:hover:not(:disabled) {
+    background-color: #1e3125;
+    border-color: #3a5543;
+  }
+
+  .portal-btn-secondary:focus-visible {
+    outline: 2px solid #0e6b38;
+    outline-offset: 2px;
+  }
+
+  .portal-btn-secondary:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;

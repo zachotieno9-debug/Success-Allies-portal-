@@ -37,8 +37,10 @@ import {
   saveMinutes,
 } from './portalService';
 
+const DEFAULT_CONNECT_API_BASE = 'https://success-allies-portal-8.onrender.com';
+
 function getConnectApiUrl(path: string): string {
-  const base = (import.meta.env.VITE_CONNECT_API_BASE || '').replace(/\/+$/, '');
+  const base = (import.meta.env.VITE_CONNECT_API_BASE || DEFAULT_CONNECT_API_BASE).replace(/\/+$/, '');
   return `${base}${path}`;
 }
 
@@ -165,16 +167,18 @@ export async function executeConnectControlApi(params: {
 
 export async function leaveConnectMeetingApi(
   meetingId: string,
-  keepalive = false
+  keepalive = false,
+  passiveDisconnect = false
 ): Promise<{
   ok: boolean;
   expired: boolean;
   alreadyEnded?: boolean;
+  companionStillActive?: boolean;
   remainingParticipants: number;
 }> {
   return connectFetch('/api/connect/leave', {
     method: 'POST',
-    body: { meetingId },
+    body: { meetingId, passiveDisconnect },
     keepalive,
   });
 }

@@ -1902,7 +1902,9 @@ export function createConnectRouter(deps: ConnectRouterDeps = {}): express.Route
   // 4b. Leave Meeting & Auto-Expire Link Immediately When Last Participant Leaves
   router.post('/leave', authMiddleware, async (req: AuthenticatedRequest, res) => {
     const caller = req.caller!;
-    const meetingId = String((req.body || {}).meetingId || '').trim();
+    const body = (req.body || {}) as { meetingId?: string; passiveDisconnect?: boolean };
+    const meetingId = String(body.meetingId || '').trim();
+    const passiveDisconnect = Boolean(body.passiveDisconnect);
     if (!/^[a-zA-Z0-9_-]{8,128}$/.test(meetingId)) {
       res.status(400).json({ error: 'Valid meetingId is required.' });
       return;
@@ -1917,6 +1919,28 @@ export function createConnectRouter(deps: ConnectRouterDeps = {}): express.Route
           () => null
         ),
       ]);
+
+      const cfg = getLiveKitConfig();
+      const roomName = String(meeting?.roomName || meetingId);
+      const preCheck = meeting ? await listRoomParticipantsSafe(cfg, roomName) : { reachable: false, participants: [] };
+      const companionStillInRoom =
+        preCheck.reachable &&
+        preCheck.participants.some((p) => String(p.identity || '') === `${caller.uid}__allymember`);
+
+      if (passiveDisconnect && companionStillInRoom) {
+        const remainingUids = new Set<string>();
+        for (const p of preCheck.participants) {
+          const normalized = String(p.identity || '').replace(/__allymember$/, '');
+          if (normalized) remainingUids.add(normalized);
+        }
+        res.json({
+          ok: true,
+          expired: false,
+          companionStillActive: true,
+          remainingParticipants: Math.max(1, remainingUids.size),
+        });
+        return;
+      }
 
       // Mark caller disconnected immediately in connectParticipants so no ghost "1 live" lingers
       if (callerParticipant && callerParticipant.isConnected === true) {
@@ -1965,9 +1989,7 @@ export function createConnectRouter(deps: ConnectRouterDeps = {}): express.Route
         return;
       }
 
-      const roomName = String(meeting.roomName || meetingId);
-      const cfg = getLiveKitConfig();
-      const roomCheck = await listRoomParticipantsSafe(cfg, roomName);
+      const roomCheck = preCheck;
       let remainingParticipants = 0;
 
       if (roomCheck.reachable) {
@@ -3000,6 +3022,7 @@ export function createConnectRouter(deps: ConnectRouterDeps = {}): express.Route
           '5. Identify who led the OPENING PRAYER and who led the CLOSING PRAYER strictly from the transcript/chat. Leave empty string "" if not mentioned.',
           '6. Summarize notable member activities (who opened with prayer, presented, proposed, seconded, asked questions, or closed with prayer) strictly from the transcript/chat.',
           '7. Clearly separate CONFIRMED DECISIONS (explicitly agreed in the transcript) from SUGGESTED ACTION ITEMS / SECRETARY NOTES.',
+          '8. LANGUAGE SUPPORT: Understand meetings spoken in English, Kiswahili, Kenyan Sheng, or mixed code-switching (e.g., "tuanze na maombi", "maombi ya kufunga", "na-second", "mchango", "pesa"). Write clear, accurate formal minutes preserving exact member names, member codes, and key quotes/intent.',
           '',
           `MEETING CODE: ${nextMeetingCode}`,
           `MEETING TITLE: ${String(meeting.title || '')}`,
@@ -3097,7 +3120,7 @@ export function createConnectRouter(deps: ConnectRouterDeps = {}): express.Route
               model,
               input: prompt,
               system_instruction:
-                'You are SAVA (Success Allies Visual Assistant) for Success Allies Group. Draft structured, accurate group minutes strictly grounded in the meeting transcript, room chat, day agenda, and attendance records. Identify speakers by member code (SA001, SA002, SA003) and full name, extract prayer leaders if stated, and return valid JSON.',
+                'You are SAVA (Success Allies Visual Assistant) for Success Allies Group. Understand English, Kiswahili, and current Kenyan Sheng transcripts accurately. Draft structured, accurate group minutes strictly grounded in the meeting transcript, room chat, day agenda, and attendance records. Identify speakers by member code (SA001, SA002, SA003) and full name, extract opening/closing prayer leaders and member points if stated, and return valid JSON.',
               store: false,
               response_format: {
                 type: 'text',

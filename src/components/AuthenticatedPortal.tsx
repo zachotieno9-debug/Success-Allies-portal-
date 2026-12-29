@@ -86,9 +86,11 @@ import {
 import { OFFICIAL_WHATSAPP_GROUP_URL, resolveOfficialTreasurerPhone } from '../lib/savaDirectory';
 import {
   computeMemberFinancialSummary,
+  formatPortalDateTimeEat,
   getWhatsAppShareUrl,
   normalizeEffectiveGroupConfig,
 } from '../lib/accounting';
+import { StatusIndicator } from './PortalUI';
 import {
   buildMemberUssdProfileSummary,
   computeUssdSummarySignature,
@@ -2447,7 +2449,6 @@ export function AuthenticatedPortal({
   const navItems: Array<{ key: PortalNavKey; label: string; icon: typeof Wallet; visible: boolean }> = [
     { key: 'member', label: 'My Member Account', icon: Wallet, visible: true },
     { key: 'connect', label: 'Success Allies Connect', icon: Video, visible: true },
-    { key: 'sava', label: 'Ask SAVA', icon: Sparkles, visible: true },
     { key: 'secretary', label: 'Secretary Desk', icon: BookOpen, visible: canSecretary },
     { key: 'treasurer', label: 'Treasurer Finance', icon: Landmark, visible: canTreasurer },
     { key: 'chairperson', label: 'Chairperson Oversight', icon: ShieldCheck, visible: canChairperson },
@@ -2589,7 +2590,54 @@ export function AuthenticatedPortal({
 
   const visibleNav = navItems.filter((n) => n.visible);
 
-  const mobilePrimaryNav = visibleNav.slice(0, 5);
+  const mobileBottomItems = [
+    {
+      key: 'home',
+      label: 'Home',
+      icon: Wallet,
+      active: activeNav === 'member',
+      onClick: () => {
+        setActiveNav('member');
+        setMemberSubTab('overview');
+        setMobileMenuOpen(false);
+      },
+    },
+    {
+      key: 'pay',
+      label: 'Pay',
+      icon: CreditCard,
+      active: false,
+      onClick: () => {
+        setActiveNav('member');
+        setMemberSubTab('overview');
+        setMobileMenuOpen(false);
+        window.setTimeout(() => {
+          const el = document.getElementById('pay-contribution-section');
+          if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }, 120);
+      },
+    },
+    {
+      key: 'connect',
+      label: 'Connect',
+      icon: Video,
+      active: activeNav === 'connect',
+      onClick: () => {
+        setActiveNav('connect');
+        setMobileMenuOpen(false);
+      },
+    },
+    {
+      key: 'profile',
+      label: 'Profile',
+      icon: UserCheck,
+      active: activeNav === 'profile',
+      onClick: () => {
+        setActiveNav('profile');
+        setMobileMenuOpen(false);
+      },
+    },
+  ];
 
   return (
     <div className="min-h-screen bg-[#FAFAF8] dark:bg-[#0F1A13] text-[#14231B] dark:text-[#EAF2EC] flex flex-col lg:flex-row">
@@ -2892,27 +2940,29 @@ export function AuthenticatedPortal({
           </div>
         )}
 
-        <main className="flex-1 p-4 sm:p-6 pb-24 lg:pb-6 max-w-6xl w-full mx-auto space-y-5">
+        <main className="flex-1 p-4 sm:p-6 pb-24 lg:pb-8 max-w-6xl w-full mx-auto space-y-6">
           {isActiveMeetingMonday &&
             clockState.isEightTenAmWindow &&
             !clockState.isNinePmMeetWindow && (
               <div
                 role="status"
-                className="rounded-xl border border-[#0E6B38]/40 dark:border-[#6EE7A0]/40 bg-emerald-50/80 dark:bg-emerald-950/35 p-4 flex flex-col gap-3"
+                className="portal-card px-4 py-3.5 flex flex-col gap-3"
               >
                 <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
                   <div className="flex items-start gap-3">
-                    <Clock className="w-5 h-5 text-[#0E6B38] dark:text-[#6EE7A0] shrink-0 mt-0.5" />
+                    <Clock className="w-4 h-4 text-[#0E6B38] dark:text-[#6EE7A0] shrink-0 mt-1" />
                     <div className="text-xs space-y-1">
-                      <div className="font-semibold text-sm text-[#14231B] dark:text-[#EAF2EC]">
-                        8:10 AM EAT Fortnightly Meeting Notice — Starts Tonight at 9:10 PM EAT ({clockState.mondayIso})
+                      <div className="flex flex-wrap items-center gap-2">
+                        <StatusIndicator tone="emerald" label="Meeting Today" />
+                        <span className="text-[#4B5E52] dark:text-[#9DB0A2] font-mono-num">
+                          {formatPortalDateTimeEat(clockState.mondayIso, '9:10 PM EAT')}
+                        </span>
                       </div>
-                      <p className="text-[#14231B] dark:text-[#D5E3D9] font-medium">
-                        Topic:{' '}
+                      <div className="font-display font-semibold text-sm text-[#14231B] dark:text-[#EAF2EC]">
                         {activeMondayMeeting?.title ||
                           activeApproved2027Slot?.title ||
                           'Fortnightly Cooperative Meeting'}
-                      </p>
+                      </div>
                       {(activeMondayMeeting?.agenda || activeApproved2027Slot?.defaultAgenda) && (
                         <p className="text-[#4B5E52] dark:text-[#9DB0A2] whitespace-pre-line leading-relaxed">
                           {activeMondayMeeting?.agenda || activeApproved2027Slot?.defaultAgenda}
@@ -3019,23 +3069,32 @@ export function AuthenticatedPortal({
           {isActiveMeetingMonday && clockState.isNinePmMeetWindow && activePrimaryJoinLink && (
             <div
               role="status"
-              className="rounded-xl border border-[#0E6B38] dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/50 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+              className="portal-card-elevated px-4 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
             >
               <div className="flex items-start gap-3">
-                <Video className="w-5 h-5 text-[#0E6B38] dark:text-[#6EE7A0] shrink-0 mt-0.5" />
+                <Video className="w-4 h-4 text-[#0E6B38] dark:text-[#6EE7A0] shrink-0 mt-1" />
                 <div className="text-xs space-y-1">
-                  <div className="font-semibold text-sm text-[#14231B] dark:text-[#EAF2EC]">
-                    {clockState.isNineTenMeetStartWindow
-                      ? `9:10 PM EAT Fortnightly Meeting Starting Now — Bell Active (${clockState.mondayIso})`
-                      : clockState.isFiveMinutesToNineTenWindow
-                        ? `5-Minute Final Call — 9:10 PM EAT Bell Next (${clockState.mondayIso})`
-                        : `Monday 9:00 PM EAT Agenda & Link Drop — Starts 9:10 PM EAT (${clockState.mondayIso})`}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <StatusIndicator
+                      tone={clockState.isNineTenMeetStartWindow ? 'emerald' : 'amber'}
+                      label={
+                        clockState.isNineTenMeetStartWindow
+                          ? 'Starting Now'
+                          : clockState.isFiveMinutesToNineTenWindow
+                            ? '5-Minute Final Call'
+                            : 'Meeting Window Open'
+                      }
+                    />
+                    <span className="text-[#4B5E52] dark:text-[#9DB0A2] font-mono-num">
+                      {formatPortalDateTimeEat(clockState.mondayIso, '9:10 PM EAT')}
+                    </span>
                   </div>
-                  <p className="text-[#4B5E52] dark:text-[#9DB0A2]">
+                  <div className="font-display font-semibold text-sm text-[#14231B] dark:text-[#EAF2EC]">
                     {activeMondayMeeting?.title ||
                       activeApproved2027Slot?.title ||
-                      'Fortnightly Cooperative Meeting'}{' '}
-                    —{' '}
+                      'Fortnightly Cooperative Meeting'}
+                  </div>
+                  <p className="text-[#4B5E52] dark:text-[#9DB0A2]">
                     {clockState.isNineTenMeetStartWindow
                       ? 'AllyMember & Allies Dispatch alerts active. Join now and verify attendance.'
                       : '8:10 AM & 9:00 PM EAT notices + Allies Dispatch SMS sent. Join & register Present before 9:10 PM EAT.'}
@@ -3184,6 +3243,7 @@ export function AuthenticatedPortal({
 
           {isActiveMeetingMonday &&
             clockState.isMonday &&
+            clockState.isoDate >= '2027-01-04' &&
             !myCurrentAttendance &&
             bannerDismissedWeek !== clockState.mondayIso && (
               <div
@@ -3205,12 +3265,12 @@ export function AuthenticatedPortal({
                   <div className="text-xs space-y-0.5">
                     <div className="font-semibold text-sm">
                       {clockState.phase === 'open_on_time'
-                        ? 'Monday Meeting Alert — Google Meet Starts at 9:00 PM EAT'
+                        ? 'Fortnightly Monday Meeting — Check In Before 9:10 PM EAT'
                         : clockState.phase === 'late_window'
                           ? 'Late Check-In Window (9:10 PM – 9:15 PM EAT)'
                           : clockState.phase === 'past_cutoff'
                             ? 'Past 9:15 PM EAT Cutoff'
-                            : 'Monday Meeting Day — Check In or Submit Apology'}
+                            : 'Fortnightly Monday Meeting Day — Check In or Submit Apology'}
                     </div>
                     <p className="text-[#4B5E52] dark:text-[#9DB0A2]">
                       {clockState.countdownLabel} Current time:{' '}
@@ -3554,50 +3614,38 @@ export function AuthenticatedPortal({
             )}
 
             {activeNav === 'sava' && (
-              <div className="space-y-3">
-                <div className="flex items-center gap-2.5 px-1">
-                  <div className="p-2 rounded-lg bg-emerald-100 dark:bg-emerald-900/50 text-[#0E6B38] dark:text-[#6EE7A0]">
-                    <Sparkles className="w-5 h-5" />
-                  </div>
-                  <div>
-                    <h2 className="text-base font-bold text-[#14231B] dark:text-[#EAF2EC]">Ask SAVA · AI Cooperative Assistant</h2>
-                    <p className="text-xs text-[#4B5E52] dark:text-[#9DB0A2]">
-                      Full conversation view powered by Gemini — ask about accounts, contributions, meetings, loans, and rules.
-                    </p>
-                  </div>
-                </div>
-                <Suspense fallback={null}>
-                  <SavaChatbot
-                    userAccount={userAccount}
-                    allUsers={allUsers}
-                    directory={directory}
-                    groupConfig={effectiveGroupConfig}
-                    meetings={meetings}
-                    minutes={minutes}
-                    contributions={contributions}
-                    transactions={transactions}
-                    receipts={receipts}
-                    loans={loans}
-                    repayments={repayments}
-                    announcements={announcements}
-                    attendanceRecords={attendanceRecords}
-                    auditLogs={auditLogs}
-                    clockState={clockState}
-                    officialContacts={officialContacts}
-                    approvedKbChunks={approvedKbChunks}
-                    fraudAlerts={fraudAlerts}
-                    clearanceCertificates={clearanceCertificates}
-                    notifications={notifications}
-                    noticeReceipts={noticeReceipts}
-                    meetingResponses={meetingResponses}
-                    paymentRequests={paymentRequests}
-                    treasurerSubmissions={treasurerSubmissions}
-                    onNavigate={handleSavaNavigate}
-                    defaultOpen={true}
-                    embedded={true}
-                  />
-                </Suspense>
-              </div>
+              <Suspense fallback={null}>
+                <SavaChatbot
+                  userAccount={userAccount}
+                  allUsers={allUsers}
+                  directory={directory}
+                  groupConfig={effectiveGroupConfig}
+                  meetings={meetings}
+                  minutes={minutes}
+                  contributions={contributions}
+                  transactions={transactions}
+                  receipts={receipts}
+                  loans={loans}
+                  repayments={repayments}
+                  announcements={announcements}
+                  attendanceRecords={attendanceRecords}
+                  auditLogs={auditLogs}
+                  clockState={clockState}
+                  officialContacts={officialContacts}
+                  approvedKbChunks={approvedKbChunks}
+                  fraudAlerts={fraudAlerts}
+                  clearanceCertificates={clearanceCertificates}
+                  notifications={notifications}
+                  noticeReceipts={noticeReceipts}
+                  meetingResponses={meetingResponses}
+                  paymentRequests={paymentRequests}
+                  treasurerSubmissions={treasurerSubmissions}
+                  onNavigate={handleSavaNavigate}
+                  defaultOpen={true}
+                  embedded={true}
+                  onCloseRequest={() => setActiveNav('member')}
+                />
+              </Suspense>
             )}
 
             {activeNav === 'profile' && (
@@ -3609,47 +3657,33 @@ export function AuthenticatedPortal({
           </Suspense>
         </main>
 
-        {/* Android-Friendly Fixed Bottom Tab Bar */}
+        {/* Mobile Sticky Bottom Navigation (Home · Pay · Connect · Profile) */}
         <nav
           aria-label="Mobile quick navigation"
           className="lg:hidden fixed bottom-0 left-0 right-0 z-30 bg-white/95 dark:bg-[#18271D]/95 backdrop-blur-md border-t border-[#DCE5DC] dark:border-[#2A3D30] pb-[env(safe-area-inset-bottom,0px)]"
         >
-          <div className="grid grid-flow-col auto-cols-fr items-center h-16">
-            {mobilePrimaryNav.map((item) => {
+          <div className="grid grid-cols-4 items-center h-15">
+            {mobileBottomItems.map((item) => {
               const Icon = item.icon;
-              const active = activeNav === item.key;
-              const shortLabel =
-                item.key === 'member'
-                  ? 'Home'
-                  : item.key === 'connect'
-                    ? 'Connect'
-                    : item.key === 'secretary'
-                      ? 'Secretary'
-                      : item.key === 'treasurer'
-                        ? 'Treasury'
-                        : item.key === 'chairperson'
-                          ? 'Chair'
-                          : item.key === 'announcements'
-                            ? 'Notice'
-                            : item.key === 'directory'
-                              ? 'Members'
-                              : 'Account';
               return (
                 <button
                   key={item.key}
                   type="button"
-                  onClick={() => {
-                    setActiveNav(item.key);
-                    setMobileMenuOpen(false);
-                  }}
-                  className={`flex flex-col items-center justify-center min-h-[44px] px-1 text-[10px] font-semibold tracking-tight transition-colors cursor-pointer ${
-                    active
-                      ? 'text-[#0E6B38] dark:text-[#4FBF7A]'
+                  onClick={item.onClick}
+                  className={`relative flex flex-col items-center justify-center min-h-[48px] px-1 text-[11px] font-semibold tracking-tight transition-colors cursor-pointer ${
+                    item.active
+                      ? 'text-[#0E6B38] dark:text-[#6EE7A0]'
                       : 'text-[#4B5E52] dark:text-[#9DB0A2]'
                   }`}
                 >
-                  <Icon className="w-5 h-5 mb-0.5 shrink-0" />
-                  <span className="truncate max-w-[68px]">{shortLabel}</span>
+                  {item.active && (
+                    <span
+                      aria-hidden="true"
+                      className="absolute top-0 left-4 right-4 h-0.5 rounded-full bg-[#0E6B38] dark:bg-[#6EE7A0]"
+                    />
+                  )}
+                  <Icon className="w-[18px] h-[18px] mb-0.5 shrink-0" />
+                  <span className="truncate max-w-[68px]">{item.label}</span>
                 </button>
               );
             })}

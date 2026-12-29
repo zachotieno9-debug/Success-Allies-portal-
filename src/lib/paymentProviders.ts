@@ -24,12 +24,74 @@ export type PaymentPreparationStage =
 
 export interface PaymentPreparationDisplay {
   stage: PaymentPreparationStage;
+  stageLabel: string;
   headline: string;
   detail: string;
   tone: 'info' | 'waiting' | 'success' | 'warning' | 'error';
   isPreparing: boolean;
   isLedgerVerified: boolean;
   showRetry: boolean;
+}
+
+export interface PersistedPaymentSession {
+  memberUid: string;
+  requestId: string;
+  startedAtMs: number;
+  createdAtIso: string;
+  activeSubTab?: string;
+  wasBackgrounded?: boolean;
+}
+
+const ACTIVE_PAYMENT_SESSION_KEY = 'sa_active_payment_session_v1';
+
+export function saveActivePaymentSession(session: PersistedPaymentSession): void {
+  if (typeof window === 'undefined' || !session.memberUid || !session.requestId) return;
+  try {
+    window.sessionStorage?.setItem(ACTIVE_PAYMENT_SESSION_KEY, JSON.stringify(session));
+  } catch {
+    // Ignore storage quota or private browsing errors
+  }
+}
+
+export function readActivePaymentSession(memberUid: string): PersistedPaymentSession | null {
+  if (typeof window === 'undefined' || !memberUid) return null;
+  try {
+    const raw = window.sessionStorage?.getItem(ACTIVE_PAYMENT_SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PersistedPaymentSession> | null;
+    if (
+      !parsed ||
+      parsed.memberUid !== memberUid ||
+      typeof parsed.requestId !== 'string' ||
+      !parsed.requestId.trim()
+    ) {
+      return null;
+    }
+    const ageMs = Date.now() - Number(parsed.startedAtMs || 0);
+    if (!Number.isFinite(ageMs) || ageMs > 12 * 60 * 60 * 1000) {
+      clearActivePaymentSession();
+      return null;
+    }
+    return {
+      memberUid: parsed.memberUid,
+      requestId: parsed.requestId,
+      startedAtMs: Number(parsed.startedAtMs || Date.now()),
+      createdAtIso: typeof parsed.createdAtIso === 'string' ? parsed.createdAtIso : '',
+      activeSubTab: typeof parsed.activeSubTab === 'string' ? parsed.activeSubTab : undefined,
+      wasBackgrounded: Boolean(parsed.wasBackgrounded),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function clearActivePaymentSession(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.sessionStorage?.removeItem(ACTIVE_PAYMENT_SESSION_KEY);
+  } catch {
+    // Ignore storage errors
+  }
 }
 
 export interface AuthoritativePaymentInput {
@@ -188,6 +250,7 @@ export function resolvePaymentPreparationDisplay(params: {
   if (params.status === 'verified') {
     return {
       stage: 'payment_confirmed',
+      stageLabel: 'Payment confirmed & verified',
       headline: 'Verified & Posted to Ledger',
       detail: 'Confirmed by Treasurer M-Pesa SMS verification and posted to your account.',
       tone: 'success',
@@ -200,6 +263,7 @@ export function resolvePaymentPreparationDisplay(params: {
   if (params.status === 'rejected') {
     return {
       stage: 'failed',
+      stageLabel: 'Payment failed',
       headline: 'Payment Verification Rejected',
       detail: note || 'The Treasurer marked this payment request as rejected.',
       tone: 'error',
@@ -212,6 +276,7 @@ export function resolvePaymentPreparationDisplay(params: {
   if (params.status === 'cancelled' || ussd === 'cancelled') {
     return {
       stage: 'cancelled',
+      stageLabel: 'Payment cancelled',
       headline: 'Payment cancelled',
       detail:
         note ||
@@ -226,6 +291,7 @@ export function resolvePaymentPreparationDisplay(params: {
   if (ussd === 'failed') {
     return {
       stage: 'failed',
+      stageLabel: 'Payment failed',
       headline: 'Payment failed',
       detail:
         note ||
@@ -251,6 +317,7 @@ export function resolvePaymentPreparationDisplay(params: {
   if (ussd === 'timed_out' || (isPrepInProgress && anchorMs !== null && elapsedMs >= timeoutMs)) {
     return {
       stage: 'timed_out',
+      stageLabel: 'Preparation timed out',
       headline: 'Preparation timed out',
       detail:
         note ||
@@ -269,6 +336,7 @@ export function resolvePaymentPreparationDisplay(params: {
   ) {
     return {
       stage: 'payment_confirmed',
+      stageLabel: 'Payment confirmed',
       headline: 'Payment confirmed — awaiting Treasurer verification',
       detail:
         note ||
@@ -283,6 +351,7 @@ export function resolvePaymentPreparationDisplay(params: {
   if (ussd === 'waiting_mpesa_confirmation' || ussd === 'member_confirmed') {
     return {
       stage: 'waiting_mpesa_confirmation',
+      stageLabel: 'Waiting for M-Pesa confirmation',
       headline: 'Waiting for M-Pesa confirmation',
       detail:
         note ||
@@ -297,10 +366,11 @@ export function resolvePaymentPreparationDisplay(params: {
   if (ussd === 'preparing_ussd' || ussd === 'ussd_triggered') {
     return {
       stage: 'preparing_ussd',
+      stageLabel: 'Payment preparation started',
       headline: PAYMENT_PREPARING_MESSAGE,
       detail:
         note ||
-        'Payment preparation started in AllyMember. Stay on this page while *334# prepares your M-Pesa confirmation prompt.',
+        'Payment preparation started in AllyMember. Wait while *334# prepares your M-Pesa confirmation prompt.',
       tone: 'waiting',
       isPreparing: true,
       isLedgerVerified: false,
@@ -311,10 +381,11 @@ export function resolvePaymentPreparationDisplay(params: {
   if (ussd === 'request_received') {
     return {
       stage: 'request_received',
+      stageLabel: 'Payment request received',
       headline: PAYMENT_PREPARING_MESSAGE,
       detail:
         note ||
-        'Payment request received by AllyMember. Preparing *334# USSD payment in background.',
+        'Payment request received by AllyMember. Preparing *334# USSD payment.',
       tone: 'waiting',
       isPreparing: true,
       isLedgerVerified: false,
@@ -324,6 +395,7 @@ export function resolvePaymentPreparationDisplay(params: {
 
   return {
     stage: 'not_started',
+    stageLabel: 'Ready',
     headline: 'Ready to launch AllyMember',
     detail: 'Tap the payment button to open AllyMember *334# payment preparation.',
     tone: 'info',

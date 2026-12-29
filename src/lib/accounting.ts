@@ -854,6 +854,33 @@ export function formatKes(amount: number): string {
   })}`;
 }
 
+const PORTAL_WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const;
+const PORTAL_MONTHS = [
+  'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+  'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+] as const;
+
+export function formatPortalDateEat(isoOrDate?: string): string {
+  const raw = (isoOrDate || '').trim();
+  if (!raw) return 'Date TBD';
+  const parts = parseIsoDateParts(raw);
+  if (!parts) return raw;
+  const d = new Date(Date.UTC(parts.year, parts.month - 1, parts.day));
+  if (Number.isNaN(d.getTime())) return raw;
+  const weekday = PORTAL_WEEKDAYS[d.getUTCDay()];
+  const month = PORTAL_MONTHS[d.getUTCMonth()];
+  return `${weekday}, ${parts.day} ${month} ${parts.year}`;
+}
+
+export function formatPortalDateTimeEat(isoOrDate?: string, timeStr?: string): string {
+  const dateLabel = formatPortalDateEat(isoOrDate);
+  const cleanedTime = (timeStr || '').trim();
+  if (!cleanedTime) return dateLabel;
+  const hasEat = /\bEAT\b/i.test(cleanedTime);
+  const normalizedTime = hasEat ? cleanedTime : `${cleanedTime} EAT`;
+  return dateLabel === 'Date TBD' ? normalizedTime : `${dateLabel} · ${normalizedTime}`;
+}
+
 export function calculateContributionSplit(
   totalAmountKes: number,
   growthPercentage: number,

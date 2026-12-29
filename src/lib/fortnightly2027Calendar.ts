@@ -658,11 +658,31 @@ export function isScheduledMeetingMonday(
   );
   if (hasExplicitFirestoreMeeting) return true;
 
-  if (normalized >= '2027-01-04') {
-    return isFortnightlyCadenceMonday(normalized);
+  // Strictly fortnightly starting Monday 2027-01-04; suppress pre-launch & off-week Mondays.
+  if (normalized < '2027-01-04') {
+    return false;
   }
 
-  return true;
+  return isFortnightlyCadenceMonday(normalized);
+}
+
+/**
+ * Returns the next scheduled fortnightly Monday meeting date (YYYY-MM-DD, anchored at 2027-01-04)
+ * on or after `fromIso`.
+ */
+export function getNextFortnightlyMeetingDateIso(fromIso: string): string {
+  const normalized = (fromIso || '').slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(normalized) || normalized <= '2027-01-04') {
+    return '2027-01-04';
+  }
+  const [y, m, d] = normalized.split('-').map(Number);
+  const utc = Date.UTC(y, m - 1, d);
+  const diffDays = Math.ceil((utc - FIRST_2027_MEETING_UTC) / 86400000);
+  const steps = Math.ceil(diffDays / 14);
+  const nextUtc = FIRST_2027_MEETING_UTC + steps * 14 * 86400000;
+  const dt = new Date(nextUtc);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${dt.getUTCFullYear()}-${pad(dt.getUTCMonth() + 1)}-${pad(dt.getUTCDate())}`;
 }
 
 export function getNextApproved2027Meeting(fromIsoDate: string): Approved2027MeetingSlot | null {
@@ -736,6 +756,42 @@ export interface UpcomingAgendaCatalogItem {
   isYearEndSpecial?: boolean;
 }
 
+export function dedupeMeetingsByDate(meetings: MeetingRecord[]): MeetingRecord[] {
+  const rankStatus = (status: MeetingRecord['status']): number => {
+    if (status === 'completed') return 3;
+    if (status === 'scheduled') return 2;
+    return 1; // archived
+  };
+  const scoreMeeting = (m: MeetingRecord): number => {
+    let score = rankStatus(m.status) * 100;
+    if (m.id && /^monday_\d{4}_\d{4}-\d{2}-\d{2}$/.test(m.id)) score += 20;
+    if (m.agenda && m.agenda.trim() && !/^none(\s+specified)?$/i.test(m.agenda.trim())) score += 10;
+    if (m.meetLink && m.meetLink.trim()) score += 5;
+    if ((m.attendeesCount || 0) > 0) score += 5;
+    return score;
+  };
+
+  const result: MeetingRecord[] = [];
+  const indexByDate = new Map<string, number>();
+
+  for (const m of meetings) {
+    const dateKey = (m.date || '').slice(0, 10);
+    if (!dateKey) {
+      result.push(m);
+      continue;
+    }
+    const existingIdx = indexByDate.get(dateKey);
+    if (existingIdx === undefined) {
+      indexByDate.set(dateKey, result.length);
+      result.push(m);
+    } else if (scoreMeeting(m) > scoreMeeting(result[existingIdx])) {
+      result[existingIdx] = m;
+    }
+  }
+
+  return result;
+}
+
 export function buildUpcomingAgendasCatalog(params: {
   fromDateIso: string;
   searchQuery?: string;
@@ -754,8 +810,69 @@ export function buildUpcomingAgendasCatalog(params: {
 }): UpcomingAgendaCatalogItem[] {
   const fromDate = (params.fromDateIso || '').slice(0, 10);
   const filterMode = params.sourceFilter || 'all';
-  const items: UpcomingAgendaCatalogItem[] = [];
-  const seenKeys = new Set<string>();
+  const sourceRank: Record<UpcomingAgendaCatalogItem['source'], number> = {
+    connect_room: 0,
+    governance_meeting: 1,
+    stored_2027_roadmap: 2,
+  };
+  const isMeaningfulAgenda = (text?: string): boolean =>
+    Boolean(text && text.trim() && !/^none(\s+specified)?$/i.test(text.trim()));
+
+  const itemsByKey = new Map<string, UpcomingAgendaCatalogItem>();
+  const keyByDate = new Map<string, string>();
+
+  const upsertCatalogItem = (candidate: UpcomingAgendaCatalogItem) => {
+    const dateKey = (candidate.date || '').slice(0, 10);
+    if (!dateKey) {
+      if (!itemsByKey.has(candidate.key)) {
+        itemsByKey.set(candidate.key, candidate);
+      }
+      return;
+    }
+
+    const dateSourceKey = `${candidate.source}:${dateKey}`;
+    const existingKey = keyByDate.get(dateSourceKey);
+    if (!existingKey) {
+      keyByDate.set(dateSourceKey, candidate.key);
+      itemsByKey.set(candidate.key, candidate);
+      return;
+    }
+
+    const existing = itemsByKey.get(existingKey)!;
+    const candidateWins = sourceRank[candidate.source] < sourceRank[existing.source];
+    const winner = candidateWins ? candidate : existing;
+    const fallback = candidateWins ? existing : candidate;
+
+    const merged: UpcomingAgendaCatalogItem = {
+      ...winner,
+      meetingNumber:
+        winner.meetingNumber && winner.meetingNumber !== 'CONNECT' && winner.meetingNumber !== 'MTG'
+          ? winner.meetingNumber
+          : fallback.meetingNumber || winner.meetingNumber,
+      phaseLabel:
+        winner.phaseLabel &&
+        winner.phaseLabel !== 'Scheduled Connect Session' &&
+        winner.phaseLabel !== 'Scheduled Governance Sitting'
+          ? winner.phaseLabel
+          : fallback.phaseLabel || winner.phaseLabel,
+      agendaText: isMeaningfulAgenda(winner.agendaText)
+        ? winner.agendaText
+        : fallback.agendaText || winner.agendaText,
+      agendaPoints: winner.agendaPoints.length > 0 ? winner.agendaPoints : fallback.agendaPoints,
+      expectedDecisionOutput:
+        winner.expectedDecisionOutput || fallback.expectedDecisionOutput || '',
+      isRecommendedAddition: winner.isRecommendedAddition ?? fallback.isRecommendedAddition,
+      isYearEndSpecial: winner.isYearEndSpecial ?? fallback.isYearEndSpecial,
+    };
+
+    if (candidateWins) {
+      itemsByKey.delete(existingKey);
+      keyByDate.set(dateSourceKey, merged.key);
+      itemsByKey.set(merged.key, merged);
+    } else {
+      itemsByKey.set(existingKey, merged);
+    }
+  };
 
   if (filterMode === 'all' || filterMode === 'scheduled') {
     for (const cm of params.connectMeetings || []) {
@@ -763,14 +880,11 @@ export function buildUpcomingAgendasCatalog(params: {
       if (cm.status === 'ended' || cm.status === 'expired' || cm.status === 'cancelled') continue;
       if (fromDate && date && date < fromDate) continue;
       const roadmapMatch = getApproved2027MeetingByDate(date);
-      const agendaText =
-        cm.agenda && !/^none(\s+specified)?$/i.test(cm.agenda.trim())
-          ? cm.agenda.trim()
-          : roadmapMatch?.defaultAgenda || cm.title;
-      const k = `connect_${cm.meetingId}`;
-      seenKeys.add(k);
-      items.push({
-        key: k,
+      const agendaText = isMeaningfulAgenda(cm.agenda)
+        ? cm.agenda!.trim()
+        : roadmapMatch?.defaultAgenda || cm.title;
+      upsertCatalogItem({
+        key: `connect_${cm.meetingId}`,
         source: 'connect_room',
         sourceLabel: 'Upcoming Connect Room',
         meetingNumber: roadmapMatch?.meetingNumber || 'CONNECT',
@@ -779,8 +893,10 @@ export function buildUpcomingAgendasCatalog(params: {
         title: cm.title,
         phaseLabel: roadmapMatch?.phaseLabel || 'Scheduled Connect Session',
         agendaText,
-        agendaPoints: roadmapMatch?.agendaPoints || [],
+        agendaPoints: roadmapMatch?.agendaPoints ? [...roadmapMatch.agendaPoints] : [],
         expectedDecisionOutput: roadmapMatch?.expectedDecisionOutput || '',
+        isRecommendedAddition: roadmapMatch?.isRecommendedAddition,
+        isYearEndSpecial: roadmapMatch?.isYearEndSpecial,
       });
     }
 
@@ -789,15 +905,11 @@ export function buildUpcomingAgendasCatalog(params: {
       if (gm.status === 'completed' || gm.status === 'archived') continue;
       if (fromDate && date && date < fromDate) continue;
       const roadmapMatch = getApproved2027MeetingByDate(date);
-      const agendaText =
-        gm.agenda && !/^none(\s+specified)?$/i.test(gm.agenda.trim())
-          ? gm.agenda.trim()
-          : roadmapMatch?.defaultAgenda || gm.title;
-      const k = `gov_${gm.id || `${gm.meetingNumber}_${date}`}`;
-      if (seenKeys.has(k)) continue;
-      seenKeys.add(k);
-      items.push({
-        key: k,
+      const agendaText = isMeaningfulAgenda(gm.agenda)
+        ? gm.agenda!.trim()
+        : roadmapMatch?.defaultAgenda || gm.title;
+      upsertCatalogItem({
+        key: `gov_${gm.id || `${gm.meetingNumber}_${date}`}`,
         source: 'governance_meeting',
         sourceLabel: 'Secretary Scheduled Meeting',
         meetingNumber: gm.meetingNumber || roadmapMatch?.meetingNumber || 'MTG',
@@ -806,8 +918,10 @@ export function buildUpcomingAgendasCatalog(params: {
         title: gm.title,
         phaseLabel: roadmapMatch?.phaseLabel || 'Scheduled Governance Sitting',
         agendaText,
-        agendaPoints: roadmapMatch?.agendaPoints || [],
+        agendaPoints: roadmapMatch?.agendaPoints ? [...roadmapMatch.agendaPoints] : [],
         expectedDecisionOutput: roadmapMatch?.expectedDecisionOutput || '',
+        isRecommendedAddition: roadmapMatch?.isRecommendedAddition,
+        isYearEndSpecial: roadmapMatch?.isYearEndSpecial,
       });
     }
   }
@@ -818,10 +932,8 @@ export function buildUpcomingAgendasCatalog(params: {
         // In 'all' mode, show future roadmap agendas; in 'roadmap' mode, always show all 33 agendas
         continue;
       }
-      const k = `roadmap_${slot.meetingNumber}_${slot.date}`;
-      seenKeys.add(k);
-      items.push({
-        key: k,
+      upsertCatalogItem({
+        key: `roadmap_${slot.meetingNumber}_${slot.date}`,
         source: 'stored_2027_roadmap',
         sourceLabel: 'Stored 2027–2028 Agenda',
         meetingNumber: slot.meetingNumber,
@@ -838,6 +950,7 @@ export function buildUpcomingAgendasCatalog(params: {
     }
   }
 
+  const items = Array.from(itemsByKey.values());
   const q = (params.searchQuery || '').trim().toLowerCase();
   const filtered = q
     ? items.filter((item) => {
@@ -861,8 +974,7 @@ export function buildUpcomingAgendasCatalog(params: {
     const d = (a.date || '').localeCompare(b.date || '');
     if (d !== 0) return d;
     if (a.source !== b.source) {
-      const rank = { connect_room: 0, governance_meeting: 1, stored_2027_roadmap: 2 };
-      return rank[a.source] - rank[b.source];
+      return sourceRank[a.source] - sourceRank[b.source];
     }
     return a.meetingNumber.localeCompare(b.meetingNumber);
   });

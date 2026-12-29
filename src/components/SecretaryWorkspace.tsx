@@ -42,7 +42,13 @@ import {
   HISTORICAL_RECORD_CAUTIONS,
   SAMPLE_HISTORICAL_MEETING_TEMPLATES,
 } from '../lib/minutesGenerator';
-import { formatKes, getTodayNairobiIso, getWhatsAppShareUrl } from '../lib/accounting';
+import {
+  formatKes,
+  formatPortalDateTimeEat,
+  getTodayNairobiIso,
+  getWhatsAppShareUrl,
+} from '../lib/accounting';
+import { PortalEmptyState, StatusIndicator } from './PortalUI';
 import {
   AUTO_CUTOFF_ACTIVE_FROM_MONDAY,
   buildMondayMeetWhatsAppText,
@@ -67,7 +73,7 @@ import {
 } from '../lib/portalService';
 import { exportMinutesPdf } from '../lib/pdfExport';
 import { importHistoricalMinutesArchive } from '../lib/historicalMinutesImport';
-import { APPROVED_2027_MEETINGS } from '../lib/fortnightly2027Calendar';
+import { APPROVED_2027_MEETINGS, dedupeMeetingsByDate } from '../lib/fortnightly2027Calendar';
 import { MondayAttendanceMarker } from './MondayAttendanceMarker';
 import { SavaSmsDispatchPanel } from './SavaSmsDispatchPanel';
 
@@ -117,9 +123,11 @@ export function SecretaryWorkspace({
   const [agenda2027Search, setAgenda2027Search] = useState('');
   const [agenda2027Filter, setAgenda2027Filter] = useState<'all' | '2027' | '2028' | 'synced'>('all');
 
+  const uniqueMeetings = useMemo(() => dedupeMeetingsByDate(meetings), [meetings]);
+
   const syncedMeetingDates = useMemo(
-    () => new Set(meetings.map((m) => (m.date || '').slice(0, 10)).filter(Boolean)),
-    [meetings]
+    () => new Set(uniqueMeetings.map((m) => (m.date || '').slice(0, 10)).filter(Boolean)),
+    [uniqueMeetings]
   );
 
   const syncedRoadmapCount = useMemo(
@@ -1451,20 +1459,41 @@ export function SecretaryWorkspace({
                 </span>
               </div>
 
-            {meetings.length === 0 ? (
-              <p className="text-xs text-[#4B5E52] dark:text-[#9DB0A2] py-8 text-center border border-dashed border-[#DCE5DC] dark:border-[#2A3D30] rounded-lg">
-                No meetings recorded yet. Create your first meeting on the left.
-              </p>
+            {uniqueMeetings.length === 0 ? (
+              <PortalEmptyState
+                icon={CalendarPlus}
+                title="No meetings scheduled yet"
+                description="Schedule your first fortnightly Monday sitting on the left or sync the stored 2027–2028 agenda roadmap."
+              />
             ) : (
               <div className="divide-y divide-[#DCE5DC] dark:divide-[#2A3D30]">
-                {meetings.map((mtg) => (
+                {uniqueMeetings.map((mtg) => (
                   <div key={mtg.id} className="py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                     <div className="space-y-1 text-xs">
-                      <div className="font-semibold text-sm text-[#14231B] dark:text-[#EAF2EC]">
-                        {mtg.meetingNumber} — {mtg.title}
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-semibold text-sm text-[#14231B] dark:text-[#EAF2EC]">
+                          {mtg.meetingNumber} — {mtg.title}
+                        </span>
+                        <StatusIndicator
+                          tone={
+                            mtg.status === 'completed'
+                              ? 'emerald'
+                              : mtg.status === 'archived'
+                                ? 'slate'
+                                : 'amber'
+                          }
+                          label={
+                            mtg.status === 'completed'
+                              ? 'Completed'
+                              : mtg.status === 'archived'
+                                ? 'Archived'
+                                : 'Scheduled'
+                          }
+                        />
                       </div>
                       <div className="text-[#4B5E52] dark:text-[#9DB0A2]">
-                        {mtg.date} · {mtg.time} · {mtg.venue} · Attendees: {mtg.attendeesCount}
+                        <span className="font-mono-num">{formatPortalDateTimeEat(mtg.date, mtg.time)}</span>
+                        {mtg.venue ? ` · ${mtg.venue}` : ''} · Attendees: {mtg.attendeesCount}
                       </div>
                       {normalizeGoogleMeetUrl(mtg.meetLink) && (
                         <div>
@@ -1665,7 +1694,7 @@ export function SecretaryWorkspace({
                   className="w-full px-3 py-2 min-h-[42px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] text-xs bg-white dark:bg-[#121F17] text-[#14231B] dark:text-[#EAF2EC]"
                 >
                   <option value="">-- Select a meeting (create one in Meetings tab first) --</option>
-                  {meetings.map((m) => (
+                  {uniqueMeetings.map((m) => (
                     <option key={m.id} value={m.id}>
                       {m.meetingNumber} · {m.title} ({m.date})
                     </option>
@@ -2130,7 +2159,10 @@ export function SecretaryWorkspace({
                       <button
                         type="button"
                         onClick={() => {
-                          setEditingMeetingId(undefined);
+                          const existingForDate = uniqueMeetings.find(
+                            (m) => (m.date || '').slice(0, 10) === slot.date && m.status !== 'archived'
+                          );
+                          setEditingMeetingId(existingForDate?.id);
                           setMeetingCodeTouched(true);
                           setMeetingNumber(slot.meetingNumber);
                           setMTitle(slot.title);

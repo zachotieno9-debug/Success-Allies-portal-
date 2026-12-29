@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { GoogleGenAI, ThinkingLevel, type Content } from '@google/genai';
 import {
   AlertTriangle,
@@ -121,7 +121,8 @@ import {
   submitSelfAttendanceCheckIn,
 } from '../lib/portalService';
 import {
-  assistedUssdPaymentProvider,
+  detectUntrustedBrowserPaymentQueryOverrides,
+  getActivePaymentProvider,
   PAYMENT_PREPARING_MESSAGE,
 } from '../lib/paymentProviders';
 import {
@@ -137,6 +138,11 @@ import {
   exportUserManualPdf,
 } from '../lib/pdfExport';
 import { importHistoricalMinutesArchive } from '../lib/historicalMinutesImport';
+import {
+  advanceSavaPaymentGuide,
+  evaluateSavaPaymentEntry,
+  type SavaPaymentGuidePayload,
+} from '../lib/savaPaymentFlow';
 
 export interface SavaPaymentDraft {
   category: PaymentCategory;
@@ -173,6 +179,7 @@ interface ChatMessageItem {
   navigationActions?: SavaNavigationTarget[];
   workflowTrigger?: SavaWorkflowTrigger | null;
   paymentDraft?: SavaPaymentDraft | null;
+  paymentGuide?: SavaPaymentGuidePayload | null;
   hasMinutesDraft?: boolean;
   minutesDraftPayload?: SavaMinutesDraftPayload | null;
   minutesSavedStatus?: 'draft' | 'submitted';
@@ -293,10 +300,201 @@ function getSavaGeminiModelForRole(role: UserRole): {
   return {
     model: 'gemini-3.5-flash-lite',
     isLeadership,
-    label: isLeadership
-      ? 'Gemini 3.5 Flash-Lite (Leadership Fast Free Tier)'
-      : 'Gemini 3.5 Flash-Lite (Member Free Tier)',
+    label: isLeadership ? 'Leadership Assistant' : 'Member Assistant',
   };
+}
+
+/**
+ * Safely parses inline markdown (**bold**, __bold__, *italic*, _italic_, `code`)
+ * into React nodes without dangerouslySetInnerHTML or raw asterisk noise.
+ */
+function renderInlineRichText(text: string, isUser: boolean, keyPrefix: string): ReactNode[] {
+  const nodes: ReactNode[] = [];
+  const tokenRegex = /(\*\*[^*\n]+\*\*|__[^_\n]+__|`[^`\n]+`|\*(?!\s)[^*\n]+(?<!\s)\*|_(?!\s)[^_\n]+(?<!\s)_)/g;
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  let tokenIdx = 0;
+
+  while ((match = tokenRegex.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      nodes.push(text.slice(lastIndex, match.index));
+    }
+    const raw = match[0];
+    const tokenKey = `${keyPrefix}-${tokenIdx++}`;
+    if ((raw.startsWith('**') && raw.endsWith('**')) || (raw.startsWith('__') && raw.endsWith('__'))) {
+      nodes.push(
+        <strong
+          key={tokenKey}
+          className={
+            isUser
+              ? 'font-bold text-white'
+              : 'font-semibold text-[#0B1F14] dark:text-[#F4FAF6]'
+          }
+        >
+          {raw.slice(2, -2)}
+        </strong>
+      );
+    } else if (raw.startsWith('`') && raw.endsWith('`')) {
+      nodes.push(
+        <code
+          key={tokenKey}
+          className={
+            isUser
+              ? 'px-1.5 py-0.5 rounded bg-white/20 font-mono text-[12px] text-white'
+              : 'px-1.5 py-0.5 rounded bg-[#EBF2EC] dark:bg-[#233829] font-mono text-[12px] text-[#0E6B38] dark:text-[#86EFAC]'
+          }
+        >
+          {raw.slice(1, -1)}
+        </code>
+      );
+    } else if ((raw.startsWith('*') && raw.endsWith('*')) || (raw.startsWith('_') && raw.endsWith('_'))) {
+      nodes.push(
+        <em key={tokenKey} className="italic">
+          {raw.slice(1, -1)}
+        </em>
+      );
+    } else {
+      nodes.push(raw);
+    }
+    lastIndex = tokenRegex.lastIndex;
+  }
+
+  if (lastIndex < text.length) {
+    nodes.push(text.slice(lastIndex));
+  }
+  return nodes;
+}
+
+/**
+ * Renders assistant and user chat messages with neat headings, bold/italic,
+ * bullet/numbered lists, dividers, and comfortable SMS-style spacing.
+ */
+function renderFormattedSavaText(text: string, isUser: boolean): ReactNode {
+  if (!text) return null;
+  const lines = text.replace(/\r\n/g, '\n').split('\n');
+  const blocks: ReactNode[] = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const rawLine = lines[i];
+    const trimmed = rawLine.trim();
+
+    if (!trimmed) {
+      i += 1;
+      continue;
+    }
+
+    // Horizontal rule
+    if (/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
+      blocks.push(
+        <hr
+          key={`hr-${i}`}
+          className={
+            isUser
+              ? 'my-2 border-white/25'
+              : 'my-2 border-[#DCE5DC] dark:border-[#2C4233]'
+          }
+        />
+      );
+      i += 1;
+      continue;
+    }
+
+    // Heading (# / ## / ###)
+    const headingMatch = /^(#{1,3})\s+(.+)$/.exec(trimmed);
+    if (headingMatch) {
+      const level = headingMatch[1].length;
+      const content = headingMatch[2].replace(/\*\*/g, '');
+      blocks.push(
+        <div
+          key={`h-${i}`}
+          className={`font-display font-bold tracking-tight ${
+            blocks.length > 0 ? 'mt-2.5' : ''
+          } ${
+            level === 1 ? 'text-[14px]' : 'text-[13px]'
+          } ${isUser ? 'text-white' : 'text-[#0E6B38] dark:text-[#6EE7A0]'}`}
+        >
+          {content}
+        </div>
+      );
+      i += 1;
+      continue;
+    }
+
+    // Unordered list (- , * , • )
+    if (/^[-*•]\s+/.test(trimmed)) {
+      const items: string[] = [];
+      const startIdx = i;
+      while (i < lines.length && /^[-*•]\s+/.test(lines[i].trim())) {
+        items.push(lines[i].trim().replace(/^[-*•]\s+/, ''));
+        i += 1;
+      }
+      blocks.push(
+        <ul key={`ul-${startIdx}`} className="space-y-1 pl-4 list-disc marker:text-[#0E6B38] dark:marker:text-[#6EE7A0]">
+          {items.map((item, idx) => (
+            <li key={`li-${startIdx}-${idx}`} className="leading-relaxed">
+              {renderInlineRichText(item, isUser, `ul-${startIdx}-${idx}`)}
+            </li>
+          ))}
+        </ul>
+      );
+      continue;
+    }
+
+    // Ordered list (1. , 2. )
+    if (/^\d+[.)]\s+/.test(trimmed)) {
+      const items: string[] = [];
+      const startIdx = i;
+      while (i < lines.length && /^\d+[.)]\s+/.test(lines[i].trim())) {
+        items.push(lines[i].trim().replace(/^\d+[.)]\s+/, ''));
+        i += 1;
+      }
+      blocks.push(
+        <ol
+          key={`ol-${startIdx}`}
+          className="space-y-1 pl-4 list-decimal marker:font-semibold marker:text-[#0E6B38] dark:marker:text-[#6EE7A0]"
+        >
+          {items.map((item, idx) => (
+            <li key={`oli-${startIdx}-${idx}`} className="leading-relaxed">
+              {renderInlineRichText(item, isUser, `ol-${startIdx}-${idx}`)}
+            </li>
+          ))}
+        </ol>
+      );
+      continue;
+    }
+
+    // Regular paragraph (group consecutive non-empty plain lines)
+    const paraLines: string[] = [];
+    const startIdx = i;
+    while (i < lines.length) {
+      const l = lines[i].trim();
+      if (
+        !l ||
+        /^(#{1,3})\s+/.test(l) ||
+        /^[-*•]\s+/.test(l) ||
+        /^\d+[.)]\s+/.test(l) ||
+        /^(-{3,}|\*{3,}|_{3,})$/.test(l)
+      ) {
+        break;
+      }
+      paraLines.push(lines[i].trim());
+      i += 1;
+    }
+
+    blocks.push(
+      <p key={`p-${startIdx}`} className="leading-relaxed break-words">
+        {paraLines.map((pl, idx) => (
+          <Fragment key={`pl-${startIdx}-${idx}`}>
+            {idx > 0 && <br />}
+            {renderInlineRichText(pl, isUser, `p-${startIdx}-${idx}`)}
+          </Fragment>
+        ))}
+      </p>
+    );
+  }
+
+  return <div className="space-y-1.5">{blocks}</div>;
 }
 
 function detectSavaPaymentIntent(params: {
@@ -558,6 +756,12 @@ export function SavaChatbot({
   const [histBusy, setHistBusy] = useState(false);
   const [actionNotice, setActionNotice] = useState('');
   const [payNowMs, setPayNowMs] = useState(() => Date.now());
+  const [guideCustomAmountByMsgId, setGuideCustomAmountByMsgId] = useState<Record<string, string>>({});
+  const activePaymentProvider = useMemo(() => getActivePaymentProvider(), []);
+  const untrustedPaymentQueryFlags = useMemo(
+    () => detectUntrustedBrowserPaymentQueryOverrides(),
+    []
+  );
 
   // Treasurer M-Pesa SMS Wizard State
   const [mpesaSmsText, setMpesaSmsText] = useState('');
@@ -622,7 +826,11 @@ export function SavaChatbot({
   const [wizError, setWizError] = useState('');
   const [wizSavedMinute, setWizSavedMinute] = useState<MinutesRecord | null>(null);
 
+  const [showSuggestions, setShowSuggestions] = useState(false);
+
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
+  const chatScrollRef = useRef<HTMLDivElement | null>(null);
+  const hadAutoScrolledOnOpenRef = useRef(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -677,17 +885,32 @@ export function SavaChatbot({
   }, [messages, userAccount.uid]);
 
   useEffect(() => {
-    if (isPanelOpen && activeTab === 'chat') {
-      scrollEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    if (!isPanelOpen || activeTab !== 'chat') {
+      hadAutoScrolledOnOpenRef.current = false;
+      return;
     }
-  }, [messages, isPanelOpen, activeTab]);
+    const raf = window.requestAnimationFrame(() => {
+      const el = chatScrollRef.current;
+      if (el) {
+        if (!hadAutoScrolledOnOpenRef.current) {
+          el.scrollTop = el.scrollHeight;
+          hadAutoScrolledOnOpenRef.current = true;
+        } else {
+          el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+        }
+      } else {
+        scrollEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+      }
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [messages, isThinking, isPanelOpen, activeTab]);
 
   useEffect(() => {
-    if (isPanelOpen && activeTab === 'chat') {
+    if (isPanelOpen && activeTab === 'chat' && !embedded) {
       const id = window.setTimeout(() => inputRef.current?.focus(), 80);
       return () => window.clearTimeout(id);
     }
-  }, [isPanelOpen, activeTab]);
+  }, [isPanelOpen, activeTab, embedded]);
 
   const hasPendingTriggeredPayCard = useMemo(
     () =>
@@ -705,7 +928,16 @@ export function SavaChatbot({
     if (!hasPendingTriggeredPayCard) return;
     setPayNowMs(Date.now());
     const id = window.setInterval(() => setPayNowMs(Date.now()), 1000);
-    return () => window.clearInterval(id);
+    const onVis = () => {
+      if (document.visibilityState === 'visible') {
+        setPayNowMs(Date.now());
+      }
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener('visibilitychange', onVis);
+    };
   }, [hasPendingTriggeredPayCard]);
 
   useEffect(() => {
@@ -1147,7 +1379,7 @@ export function SavaChatbot({
         treasurerName: draft.treasurerName,
         treasurerPhone: draft.treasurerPhone,
         selectedSimSlot: draft.simSlot,
-        paymentProvider: 'assisted_ussd_ally_member',
+        paymentProvider: activePaymentProvider.id,
         requestCreatedAtIso: createdIso,
         existingRequests: myRequests,
         customRequestId: preRequestId,
@@ -1382,6 +1614,185 @@ export function SavaChatbot({
       }
     }
 
+    const resolveGuideMessage = (msgId: string) => {
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === msgId && m.paymentGuide
+            ? { ...m, paymentGuide: { ...m.paymentGuide, resolved: true } }
+            : m
+        )
+      );
+    };
+
+    const launchResolvedGuidedPayment = async (params: {
+      category: PaymentCategory;
+      amountKes: number;
+      notes: string;
+      simSlot?: PaymentSimSlot;
+    }) => {
+      const myRequests = paymentRequests.filter((r) => r.memberUid === userAccount.uid);
+      const { reusableRequest, awaitingRequest } = findReusableOpenPaymentRequest({
+        existingRequests: myRequests,
+        memberUid: userAccount.uid,
+        category: params.category,
+        amountKes: Math.round(params.amountKes),
+        relatedEntityType: '',
+        relatedEntityId: '',
+      });
+      if (awaitingRequest?.id && !reusableRequest?.id) {
+        const waitMsg = `You already have an active ${params.category.replace(/_/g, ' ')} request (${awaitingRequest.mpesaCode || awaitingRequest.id}) awaiting Treasurer verification. Please wait for verification or cancel it in Pay Contribution before starting a duplicate.`;
+        setActionNotice(waitMsg);
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `pay_dup_${Date.now()}`,
+            role: 'assistant',
+            text: waitMsg,
+            timestamp: nowTimeLabel(),
+            status: 'answered',
+          },
+        ]);
+        return;
+      }
+
+      const preReqId = reusableRequest?.id || generatePaymentRequestId();
+      const resolvedTargetFund =
+        params.category === 'contribution'
+          ? '25_75_split'
+          : params.category === 'fine'
+            ? 'penalty_income'
+            : params.category === 'loan_repayment'
+              ? 'loan_repayment'
+              : 'individual_savings';
+      const nowTs = Date.now();
+      const createdIso = new Date(nowTs).toISOString();
+      const simSlot: PaymentSimSlot = params.simSlot ?? 0;
+
+      const allyUri = buildAllyMemberPayUri({
+        requestId: preReqId,
+        category: params.category,
+        targetFund: resolvedTargetFund,
+        amountKes: Math.round(params.amountKes),
+        simSlot,
+        treasurerPhone: officialTreasurerPhone,
+        treasurerName: officialTreasurerName,
+        memberUid: userAccount.uid,
+        memberCode: userAccount.memberCode,
+        memberName: userAccount.displayName,
+        mode: 'background',
+        createdAtIso: createdIso,
+      });
+
+      markExternalAppLaunchWindow(180_000);
+      launchAllyMemberApp(allyUri);
+      setPayNowMs(nowTs);
+
+      const newMsgId = `pay_g_${nowTs}`;
+      const draftPayload: SavaPaymentDraft = {
+        category: params.category,
+        amountKes: Math.round(params.amountKes),
+        simSlot,
+        treasurerName: officialTreasurerName,
+        treasurerPhone: officialTreasurerPhone,
+        notes: params.notes,
+        triggered: true,
+        requestId: preReqId,
+        triggeredAtMs: nowTs,
+      };
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: newMsgId,
+          role: 'assistant',
+          text: `Triggered AllyMember (*334#) for ${formatKes(draftPayload.amountKes)} (${params.category.replace(/_/g, ' ')}) to ${officialTreasurerName} (${officialTreasurerPhone}). The translucent payment screen will run automatically — just enter your M-Pesa PIN when Safaricom prompts.`,
+          timestamp: nowTimeLabel(),
+          status: 'answered',
+          citedSources: ['AllyMember *334# Bridge', 'Live Payment Requests'],
+          paymentDraft: draftPayload,
+        },
+      ]);
+
+      try {
+        const { requestId } = await createPaymentRequest({
+          actor: userAccount,
+          category: params.category,
+          amountKes: draftPayload.amountKes,
+          configuredTreasurerPhone: officialContacts?.treasurerPhone,
+          notes: params.notes,
+          relatedEntityType: '',
+          relatedEntityId: '',
+          treasurerName: officialTreasurerName,
+          treasurerPhone: officialTreasurerPhone,
+          selectedSimSlot: simSlot,
+          paymentProvider: activePaymentProvider.id,
+          requestCreatedAtIso: createdIso,
+          existingRequests: myRequests,
+          customRequestId: preReqId,
+        });
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === newMsgId && m.paymentDraft
+              ? { ...m, paymentDraft: { ...m.paymentDraft, requestId, triggered: true } }
+              : m
+          )
+        );
+        setActionNotice(
+          `AllyMember *334# triggered for ${formatKes(draftPayload.amountKes)} to ${officialTreasurerName} (${officialTreasurerPhone}). Enter your M-Pesa PIN when Safaricom prompts.`
+        );
+      } catch (err) {
+        setActionNotice(
+          err instanceof Error ? err.message : 'Unable to save payment request.'
+        );
+      }
+    };
+
+    // Guided step-by-step SAVA payment conversation continuation (category -> 200 vs custom -> amount -> AllyMember)
+    const lastPaymentGuideMsg = [...priorMessages]
+      .reverse()
+      .find((m) => m.role === 'assistant' && m.paymentGuide && !m.paymentGuide.resolved);
+    if (lastPaymentGuideMsg?.paymentGuide) {
+      const guideDecision = advanceSavaPaymentGuide(lastPaymentGuideMsg.paymentGuide, clean);
+      if (guideDecision.kind === 'cancelled') {
+        resolveGuideMessage(lastPaymentGuideMsg.id);
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `pay_cancel_${Date.now()}`,
+            role: 'assistant',
+            text: 'No problem — payment cancelled. Ask me anytime you want to pay via AllyMember (*334#).',
+            timestamp: nowTimeLabel(),
+            status: 'answered',
+          },
+        ]);
+        return;
+      }
+      if (guideDecision.kind === 'ready') {
+        resolveGuideMessage(lastPaymentGuideMsg.id);
+        await launchResolvedGuidedPayment({
+          category: guideDecision.category,
+          amountKes: guideDecision.amountKes,
+          notes: guideDecision.notes,
+          simSlot: /\bsim\s*1\b/i.test(clean) ? 1 : /\bsim\s*2\b/i.test(clean) ? 2 : 0,
+        });
+        return;
+      }
+      if (guideDecision.kind !== 'none') {
+        resolveGuideMessage(lastPaymentGuideMsg.id);
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `pay_guide_${Date.now()}`,
+            role: 'assistant',
+            text: guideDecision.promptText,
+            timestamp: nowTimeLabel(),
+            status: 'answered',
+            paymentGuide: guideDecision.guide,
+          },
+        ]);
+        return;
+      }
+    }
+
     // Conversational confirmation for an open un-submitted minutes draft card
     const lastPendingMinutesMsg = [...priorMessages]
       .reverse()
@@ -1450,33 +1861,62 @@ export function SavaChatbot({
       attendanceRecords
     );
     const netFinesOwedKes = Math.max(0, mySummary.penaltiesAssessedKes - mySummary.penaltiesPaidKes);
-    const paymentDraft = !isBlockedByGuard
-      ? detectSavaPaymentIntent({
+    const paymentDecision = !isBlockedByGuard
+      ? evaluateSavaPaymentEntry({
           query: clean,
           groupConfig,
           netFinesOwedKes,
           outstandingLoanKes: mySummary.outstandingLoanKes,
-          treasurerName: officialTreasurerName,
-          treasurerPhone: officialTreasurerPhone,
         })
-      : null;
+      : { kind: 'none' as const };
 
-    // Auto-execute *334# synchronously BEFORE awaiting Gemini if the user gave a direct command,
-    // so Android Chrome preserves the user activation gesture for allymember://pay.
+    if (
+      paymentDecision.kind === 'ask_category' ||
+      paymentDecision.kind === 'ask_weekly_choice' ||
+      paymentDecision.kind === 'ask_weekly_custom_amount' ||
+      paymentDecision.kind === 'ask_penalty_type' ||
+      paymentDecision.kind === 'ask_amount'
+    ) {
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `pay_guide_${Date.now()}`,
+          role: 'assistant',
+          text: paymentDecision.promptText,
+          timestamp: nowTimeLabel(),
+          status: 'answered',
+          citedSources: ['AllyMember *334# Bridge', 'Group Payment Policy'],
+          paymentGuide: paymentDecision.guide,
+        },
+      ]);
+      return;
+    }
+
+    const paymentDraft: SavaPaymentDraft | null =
+      paymentDecision.kind === 'ready'
+        ? {
+            category: paymentDecision.category,
+            amountKes: paymentDecision.amountKes,
+            simSlot: /\bsim\s*1\b/i.test(clean) ? 1 : /\bsim\s*2\b/i.test(clean) ? 2 : 0,
+            treasurerName: officialTreasurerName,
+            treasurerPhone: officialTreasurerPhone,
+            notes: paymentDecision.notes,
+            triggered: false,
+            requestId: generatePaymentRequestId(),
+          }
+        : null;
+
+    // Auto-execute *334# synchronously BEFORE awaiting Gemini if the user gave a direct command
+    // WITH an explicit category + amount (or fixed penalty), preserving Chrome's user gesture.
     const isInformationalQuestion =
       /\b(how|what|why|when|who|which|explain|guide|help\s+me\s+understand|check|status|balance|how\s+much)\b/i.test(
         clean
       );
     const wantsImmediateExecute =
       Boolean(paymentDraft) &&
-      !isInformationalQuestion &&
-      (/\b(trigger|pay\s+now|help\s+(?:me\s+)?pay|assist\s+(?:me\s+)?(?:to\s+)?pay|want\s+to\s+pay|need\s+to\s+pay|top\s*up|make\s+(?:a\s+)?payment|send\s+(?:contribution|money|payment)|launch\s+ally\s*member|open\s+ally\s*member|use\s+ally\s*member)\b/i.test(
-        clean
-      ) ||
-        /\bpay\s+(?:my\s+)?(?:weekly|contribution|top\s*up|fine|penalty|loan|ksh|kes|\d+)\b/i.test(
-          clean
-        ) ||
-        /\bdial(?:\s+\*?334#?)?(?=\s|$|[.,!?])/i.test(clean));
+      paymentDecision.kind === 'ready' &&
+      paymentDecision.immediateAllowed &&
+      !isInformationalQuestion;
 
     let preTriggeredDraft: SavaPaymentDraft | null = paymentDraft;
     let immediateCreatePromise: Promise<{ requestId: string; reusedExisting: boolean }> | null = null;
@@ -1536,7 +1976,7 @@ export function SavaChatbot({
           treasurerName: paymentDraft.treasurerName,
           treasurerPhone: paymentDraft.treasurerPhone,
           selectedSimSlot: paymentDraft.simSlot,
-          paymentProvider: 'assisted_ussd_ally_member',
+          paymentProvider: activePaymentProvider.id,
           requestCreatedAtIso: createdIso,
           existingRequests: myRequests,
           customRequestId: preReqId,
@@ -1691,7 +2131,7 @@ Group Policy: Weekly contribution KSh ${groupConfig.weeklyContributionKes} (${gr
 Credit & Privacy Rules:
 1. Before ${groupConfig.loanActivationDateIso || '2027-10-26'} (Africa/Nairobi), loan applications and disbursements are strictly disabled and EVERY member's Current Available Loan Limit is KSh 0.00. Only quote future loan limits as simulation-only projections.
 2. Explain credit scores using the 100-point rubric (Repayment History 30, Savings Consistency 25, Weekly Contribution Reliability 20, Debt & Affordability 15, Info Reliability 10). Never ask for, accept, or display raw SMS text, personal chats, OTPs, PINs, or passwords, and never disclose another member's private financial amounts unless the user is Treasurer, Assistant Treasurer, Chairperson, or Admin.
-3. Answer clearly in the user's language (English, Kiswahili, or Kenyan Sheng). Politely decline completely unrelated topics (like sports scores, cooking recipes, or celebrity gossip).
+3. Answer clearly, warmly, and concisely in the user's language (English, Kiswahili, or Kenyan Sheng). Format key points cleanly with **bold** labels and short bullet lists when helpful. Never mention Gemini, Google AI, APIs, or underlying model names — you are simply SAVA, the Success Allies Virtual Assistant. Politely decline completely unrelated topics (like sports scores, cooking recipes, or celebrity gossip).
 4. If the user asks to pay or settle fees/loans via *334# or AllyMember, guide them warmly and confirm that the interactive AllyMember *334# payment card is ready right below your reply—they can click "Confirm & Dial *334#" or reply "Yes, confirm" to launch Safaricom *334# immediately.
 Local Portal Lookup Reference:
 ${result.answer}
@@ -1742,9 +2182,11 @@ ${roleContextParts.join('\n')}`;
 
         // 1. Prefer server-side proxy (/api/sava/generate) on Node servers or configured Render backend (VITE_CONNECT_API_BASE)
         const connectApiBase = (
-          typeof import.meta !== 'undefined' && typeof import.meta.env?.VITE_CONNECT_API_BASE === 'string'
+          typeof import.meta !== 'undefined' &&
+          typeof import.meta.env?.VITE_CONNECT_API_BASE === 'string' &&
+          import.meta.env.VITE_CONNECT_API_BASE.trim()
             ? import.meta.env.VITE_CONNECT_API_BASE
-            : ''
+            : 'https://success-allies-portal-8.onrender.com'
         ).replace(/\/+$/, '');
         const savaGenerateUrl = `${connectApiBase}/api/sava/generate`;
         let usedServerProxy = false;
@@ -1769,7 +2211,7 @@ ${roleContextParts.join('\n')}`;
                 error?: string;
               };
               if (!proxyRes.ok) {
-                throw new Error(payload.error || `Gemini API returned HTTP ${proxyRes.status}`);
+                throw new Error(payload.error || `Assistant returned HTTP ${proxyRes.status}`);
               }
               if (payload.text && payload.text.trim()) {
                 aiAnswer = payload.text.trim();
@@ -1813,9 +2255,10 @@ ${roleContextParts.join('\n')}`;
                 contents,
                 config: {
                   systemInstruction,
-                  ...(m === 'gemini-4-hydrogen'
-                    ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
-                    : {}),
+                  thinkingConfig: {
+                    thinkingLevel:
+                      m === 'gemini-4-hydrogen' ? ThinkingLevel.LOW : ThinkingLevel.MINIMAL,
+                  },
                 },
               });
               const timeoutPromise = new Promise<never>((_, reject) => {
@@ -1839,7 +2282,7 @@ ${roleContextParts.join('\n')}`;
               try {
                 response = await callClientWithTimeout(
                   candidate,
-                  candidate === 'gemini-4-hydrogen' ? 10000 : 18000
+                  candidate === 'gemini-4-hydrogen' ? 8000 : 10000
                 );
                 if (response.text && response.text.trim()) {
                   break;
@@ -1853,7 +2296,7 @@ ${roleContextParts.join('\n')}`;
                   throw err;
                 }
                 if (i < modelChain.length - 1) {
-                  await new Promise((resolve) => setTimeout(resolve, 250));
+                  await new Promise((resolve) => setTimeout(resolve, 150));
                 }
               }
             }
@@ -1872,7 +2315,7 @@ ${roleContextParts.join('\n')}`;
           }
         }
       } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Unable to reach Gemini AI service.';
+        const msg = err instanceof Error ? err.message : 'Unable to reach assistant service.';
         console.warn('[SAVA Assistant]', msg);
       } finally {
         setIsThinking(false);
@@ -1886,9 +2329,7 @@ ${roleContextParts.join('\n')}`;
       : [];
     const baseSources =
       !usedGemini || result.status === 'answered' ? result.citedSources : [];
-    const finalSources = usedGemini
-      ? Array.from(new Set([`Gemini AI (${usedGeminiModel})`, ...baseSources]))
-      : result.citedSources;
+    const finalSources = baseSources;
 
     const hasMinutesDraft =
       isSecretary &&
@@ -2413,66 +2854,88 @@ ${roleContextParts.join('\n')}`;
       aria-label="Success Allies Virtual Assistant (SAVA)"
       className={
         embedded
-          ? 'no-print w-full h-[calc(100dvh-13.5rem)] min-h-[540px] bg-white dark:bg-[#18271D] border border-[#DCE5DC] dark:border-[#2A3D30] rounded-2xl shadow-sm flex flex-col overflow-hidden'
-          : `no-print fixed ${positionClass} z-50 w-[calc(100vw-2rem)] sm:w-[440px] max-h-[calc(100dvh-6.5rem)] lg:max-h-[650px] bg-white dark:bg-[#18271D] border border-[#DCE5DC] dark:border-[#2A3D30] rounded-2xl shadow-2xl flex flex-col overflow-hidden`
+          ? 'no-print fixed inset-0 z-50 h-[100dvh] w-full bg-[#F2F5F2] dark:bg-[#0F1912] flex flex-col overflow-hidden'
+          : `no-print fixed ${positionClass} z-50 w-[calc(100vw-2rem)] sm:w-[440px] max-h-[calc(100dvh-6.5rem)] lg:max-h-[650px] bg-[#F2F5F2] dark:bg-[#0F1912] border border-[#DCE5DC] dark:border-[#2A3D30] rounded-2xl shadow-2xl flex flex-col overflow-hidden`
       }
     >
       {/* Header */}
-      <header className="bg-[#0E6B38] text-white px-4 py-3 flex items-center justify-between gap-2 shrink-0">
-        <div className="min-w-0">
-          <h2 className="font-display text-sm font-bold truncate">
-            Success Allies Virtual Assistant
-          </h2>
-          <p className="text-[11px] text-emerald-100 truncate">
-            SAVA · {userAccount.role.toUpperCase()} · {activeModelMeta.model} · Fast Gemini API
-          </p>
+      <header className="bg-[#0E6B38] text-white px-3 py-2.5 pt-[max(0.625rem,env(safe-area-inset-top))] flex items-center justify-between gap-2 shrink-0 shadow-xs">
+        <div className="flex items-center gap-2 min-w-0">
+          {embedded && onCloseRequest && (
+            <button
+              type="button"
+              onClick={onCloseRequest}
+              aria-label="Back to dashboard"
+              title="Back to dashboard"
+              className="p-2 min-h-[40px] min-w-[40px] -ml-1 rounded-full hover:bg-white/15 active:bg-white/25 flex items-center justify-center cursor-pointer shrink-0 transition-colors"
+            >
+              <ArrowLeft className="w-5 h-5" />
+            </button>
+          )}
+          <div className="w-9 h-9 rounded-full bg-white/15 border border-white/20 flex items-center justify-center shrink-0">
+            <Sparkles className="w-4 h-4 text-emerald-100" />
+          </div>
+          <div className="min-w-0">
+            <h2 className="font-display text-sm sm:text-[15px] font-bold leading-tight truncate">
+              SAVA
+            </h2>
+            <p className="text-[11px] text-emerald-100/95 flex items-center gap-1.5 truncate">
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-300 shrink-0" />
+              <span className="truncate">
+                Online · {activeModelMeta.label}
+              </span>
+            </p>
+          </div>
         </div>
         <div className="flex items-center gap-1 shrink-0">
           <button
             type="button"
             onClick={handleReset}
             aria-label="Clear conversation"
-            title="Clear conversation"
-            className="p-2 min-h-[38px] min-w-[38px] rounded-lg hover:bg-white/15 flex items-center justify-center cursor-pointer"
+            title="Start new conversation"
+            className="p-2 min-h-[40px] min-w-[40px] rounded-full hover:bg-white/15 flex items-center justify-center cursor-pointer transition-colors"
           >
             <RotateCcw className="w-4 h-4" />
           </button>
-          {!embedded && (
+          {(!embedded || onCloseRequest) && (
             <button
               type="button"
               onClick={() => {
-                setOpen(false);
+                if (!embedded) {
+                  setOpen(false);
+                }
                 onCloseRequest?.();
               }}
               aria-label="Close SAVA assistant"
-              className="p-2 min-h-[38px] min-w-[38px] rounded-lg hover:bg-white/15 flex items-center justify-center cursor-pointer"
+              title="Exit SAVA"
+              className="p-2 min-h-[40px] min-w-[40px] rounded-full hover:bg-white/15 active:bg-white/25 flex items-center justify-center cursor-pointer transition-colors"
             >
-              <X className="w-4 h-4" />
+              <X className="w-5 h-5" />
             </button>
           )}
         </div>
       </header>
 
-      {/* Primary Mode Bar */}
-      <div className="px-3 py-2 border-b border-[#DCE5DC] dark:border-[#2A3D30] bg-[#FAFAF8] dark:bg-[#142219] flex flex-wrap items-center gap-1.5 shrink-0">
+      {/* Primary Mode Bar — Single Compact Scrollable Row */}
+      <div className="px-3 py-1.5 border-b border-[#DCE5DC] dark:border-[#24382A] bg-white dark:bg-[#15231A] flex items-center gap-1.5 overflow-x-auto flex-nowrap shrink-0">
         <button
           type="button"
           onClick={() => setActiveTab('chat')}
-          className={`flex-1 py-1.5 px-2.5 min-h-[34px] rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+          className={`px-3 py-1.5 min-h-[34px] rounded-lg text-xs font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
             activeTab === 'chat'
-              ? 'bg-white dark:bg-[#18271D] text-[#14231B] dark:text-[#EAF2EC] border border-[#DCE5DC] dark:border-[#2A3D30]'
-              : 'text-[#4B5E52] dark:text-[#9DB0A2] hover:text-[#14231B]'
+              ? 'bg-[#0E6B38] text-white'
+              : 'text-[#4B5E52] dark:text-[#9DB0A2] hover:bg-[#F3F6F3] dark:hover:bg-[#1F3125]'
           }`}
         >
-          Assistant Chat
+          Chat
         </button>
         <button
           type="button"
           onClick={() => setActiveTab('directory')}
-          className={`flex-1 py-1.5 px-2.5 min-h-[34px] rounded-lg text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+          className={`px-3 py-1.5 min-h-[34px] rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
             activeTab === 'directory'
-              ? 'bg-white dark:bg-[#18271D] text-[#14231B] dark:text-[#EAF2EC] border border-[#DCE5DC] dark:border-[#2A3D30]'
-              : 'text-[#4B5E52] dark:text-[#9DB0A2] hover:text-[#14231B]'
+              ? 'bg-[#0E6B38] text-white'
+              : 'text-[#4B5E52] dark:text-[#9DB0A2] hover:bg-[#F3F6F3] dark:hover:bg-[#1F3125]'
           }`}
         >
           <Users className="w-3.5 h-3.5 shrink-0" />
@@ -2482,7 +2945,7 @@ ${roleContextParts.join('\n')}`;
           <button
             type="button"
             onClick={() => setActiveTab(activeTab === 'mpesa' ? 'chat' : 'mpesa')}
-            className={`py-1.5 px-2.5 min-h-[34px] rounded-lg text-[11px] font-semibold transition-colors cursor-pointer ${
+            className={`px-3 py-1.5 min-h-[34px] rounded-lg text-xs font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
               activeTab === 'mpesa' || activeTab === 'reversal'
                 ? 'bg-[#0E6B38] text-white'
                 : 'border border-[#DCE5DC] dark:border-[#2A3D30] text-[#0E6B38] dark:text-[#6EE7A0]'
@@ -2495,7 +2958,7 @@ ${roleContextParts.join('\n')}`;
           <button
             type="button"
             onClick={() => setActiveTab(activeTab === 'minutes' ? 'chat' : 'minutes')}
-            className={`py-1.5 px-2.5 min-h-[34px] rounded-lg text-[11px] font-semibold transition-colors cursor-pointer ${
+            className={`px-3 py-1.5 min-h-[34px] rounded-lg text-xs font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
               activeTab === 'minutes'
                 ? 'bg-[#0E6B38] text-white'
                 : 'border border-[#DCE5DC] dark:border-[#2A3D30] text-[#0E6B38] dark:text-[#6EE7A0]'
@@ -2508,7 +2971,7 @@ ${roleContextParts.join('\n')}`;
           <button
             type="button"
             onClick={() => handleSend('Show live Chairperson oversight queue')}
-            className="py-1.5 px-2.5 min-h-[34px] rounded-lg text-[11px] font-semibold border border-[#DCE5DC] dark:border-[#2A3D30] text-[#0E6B38] dark:text-[#6EE7A0] hover:bg-emerald-50 dark:hover:bg-emerald-950/30 transition-colors cursor-pointer"
+            className="px-3 py-1.5 min-h-[34px] rounded-lg text-xs font-semibold whitespace-nowrap shrink-0 border border-[#DCE5DC] dark:border-[#2A3D30] text-[#0E6B38] dark:text-[#6EE7A0] hover:bg-emerald-50 dark:hover:bg-emerald-950/30 transition-colors cursor-pointer"
           >
             Oversight
           </button>
@@ -3345,7 +3808,10 @@ ${roleContextParts.join('\n')}`;
       {/* ===================================================================== */}
       {activeTab === 'chat' && (
         <>
-          <div className="flex-1 overflow-y-auto p-3.5 space-y-3.5">
+          <div
+            ref={chatScrollRef}
+            className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-3.5 py-4 space-y-3"
+          >
             {messages.map((msg) => {
               const isUser = msg.role === 'user';
               return (
@@ -3354,20 +3820,20 @@ ${roleContextParts.join('\n')}`;
                   className={`flex flex-col ${isUser ? 'items-end' : 'items-start'} space-y-1`}
                 >
                   <div
-                    className={`max-w-[92%] rounded-xl px-3.5 py-2.5 text-xs sm:text-[13px] leading-relaxed whitespace-pre-wrap ${
+                    className={`max-w-[88%] sm:max-w-[78%] rounded-2xl px-3.5 py-2.5 text-[13px] sm:text-sm leading-relaxed shadow-xs ${
                       isUser
-                        ? 'bg-[#0E6B38] text-white'
-                        : 'bg-[#F3F6F3] dark:bg-[#223528] text-[#14231B] dark:text-[#EAF2EC] border border-[#DCE5DC] dark:border-[#2A3D30]'
+                        ? 'rounded-br-sm bg-[#0E6B38] text-white'
+                        : 'rounded-bl-sm bg-white dark:bg-[#19281E] text-[#14231B] dark:text-[#EAF2EC] border border-[#DCE5DC] dark:border-[#2A3D30]'
                     }`}
                   >
                     {msg.imageDataUrl && (
                       <img
                         src={msg.imageDataUrl}
                         alt="Uploaded attachment"
-                        className="mb-2 max-h-40 rounded-lg border border-white/25 object-cover"
+                        className="mb-2 max-h-44 rounded-xl border border-white/25 object-cover"
                       />
                     )}
-                    {msg.text}
+                    {renderFormattedSavaText(msg.text, isUser)}
 
                     {msg.hasMinutesDraft && isSecretary && (
                       <div className="mt-2.5 space-y-2 border-t border-[#DCE5DC] dark:border-[#2A3D30] pt-2.5">
@@ -3514,6 +3980,316 @@ ${roleContextParts.join('\n')}`;
                       </div>
                     )}
 
+                    {msg.paymentGuide && !msg.paymentGuide.resolved && (() => {
+                      const guide = msg.paymentGuide;
+                      const customVal = guideCustomAmountByMsgId[msg.id] || '';
+                      const parsedCustom = Math.round(Number(customVal));
+                      const resolveAndSend = (reply: string) => {
+                        void handleSend(reply);
+                      };
+                      const resolveAndLaunchDirect = (
+                        category: PaymentCategory,
+                        amountKes: number,
+                        notes: string
+                      ) => {
+                        const myRequests = paymentRequests.filter((r) => r.memberUid === userAccount.uid);
+                        const { reusableRequest, awaitingRequest } = findReusableOpenPaymentRequest({
+                          existingRequests: myRequests,
+                          memberUid: userAccount.uid,
+                          category,
+                          amountKes: Math.round(amountKes),
+                          relatedEntityType: '',
+                          relatedEntityId: '',
+                        });
+                        setMessages((prev) =>
+                          prev.map((m) =>
+                            m.id === msg.id && m.paymentGuide
+                              ? { ...m, paymentGuide: { ...m.paymentGuide, resolved: true } }
+                              : m
+                          )
+                        );
+                        if (awaitingRequest?.id && !reusableRequest?.id) {
+                          setMessages((prev) => [
+                            ...prev,
+                            {
+                              id: `pay_dup_${Date.now()}`,
+                              role: 'assistant',
+                              text: `You already have an active ${category.replace(/_/g, ' ')} request (${awaitingRequest.mpesaCode || awaitingRequest.id}) awaiting Treasurer verification.`,
+                              timestamp: nowTimeLabel(),
+                              status: 'answered',
+                            },
+                          ]);
+                          return;
+                        }
+                        const preReqId = reusableRequest?.id || generatePaymentRequestId();
+                        const resolvedTargetFund =
+                          category === 'contribution'
+                            ? '25_75_split'
+                            : category === 'fine'
+                              ? 'penalty_income'
+                              : category === 'loan_repayment'
+                                ? 'loan_repayment'
+                                : 'individual_savings';
+                        const nowTs = Date.now();
+                        const createdIso = new Date(nowTs).toISOString();
+                        const allyUri = buildAllyMemberPayUri({
+                          requestId: preReqId,
+                          category,
+                          targetFund: resolvedTargetFund,
+                          amountKes: Math.round(amountKes),
+                          simSlot: 0,
+                          treasurerPhone: officialTreasurerPhone,
+                          treasurerName: officialTreasurerName,
+                          memberUid: userAccount.uid,
+                          memberCode: userAccount.memberCode,
+                          memberName: userAccount.displayName,
+                          mode: 'background',
+                          createdAtIso: createdIso,
+                        });
+                        markExternalAppLaunchWindow(180_000);
+                        launchAllyMemberApp(allyUri);
+                        setPayNowMs(nowTs);
+                        const cardId = `pay_g_${nowTs}`;
+                        setMessages((prev) => [
+                          ...prev,
+                          {
+                            id: cardId,
+                            role: 'assistant',
+                            text: `Triggered AllyMember (*334#) for ${formatKes(Math.round(amountKes))} (${category.replace(/_/g, ' ')}) to ${officialTreasurerName} (${officialTreasurerPhone}). The translucent payment screen will run automatically — just enter your M-Pesa PIN when Safaricom prompts.`,
+                            timestamp: nowTimeLabel(),
+                            status: 'answered',
+                            citedSources: ['AllyMember *334# Bridge', 'Live Payment Requests'],
+                            paymentDraft: {
+                              category,
+                              amountKes: Math.round(amountKes),
+                              simSlot: 0,
+                              treasurerName: officialTreasurerName,
+                              treasurerPhone: officialTreasurerPhone,
+                              notes,
+                              triggered: true,
+                              requestId: preReqId,
+                              triggeredAtMs: nowTs,
+                            },
+                          },
+                        ]);
+                        void createPaymentRequest({
+                          actor: userAccount,
+                          category,
+                          amountKes: Math.round(amountKes),
+                          configuredTreasurerPhone: officialContacts?.treasurerPhone,
+                          notes,
+                          relatedEntityType: '',
+                          relatedEntityId: '',
+                          treasurerName: officialTreasurerName,
+                          treasurerPhone: officialTreasurerPhone,
+                          selectedSimSlot: 0,
+                          paymentProvider: activePaymentProvider.id,
+                          requestCreatedAtIso: createdIso,
+                          existingRequests: myRequests,
+                          customRequestId: preReqId,
+                        })
+                          .then(({ requestId }) => {
+                            setMessages((prev) =>
+                              prev.map((m) =>
+                                m.id === cardId && m.paymentDraft
+                                  ? { ...m, paymentDraft: { ...m.paymentDraft, requestId, triggered: true } }
+                                  : m
+                              )
+                            );
+                          })
+                          .catch((err) => {
+                            setActionNotice(err instanceof Error ? err.message : 'Unable to save payment request.');
+                          });
+                      };
+
+                      return (
+                        <div className="mt-2.5 rounded-xl border border-[#0E6B38]/35 bg-white dark:bg-[#142219] p-3 space-y-2 text-xs text-[#14231B] dark:text-[#EAF2EC]">
+                          {guide.step === 'select_category' && (
+                            <div className="flex flex-wrap gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => resolveAndSend('Weekly Contribution')}
+                                className="px-3 py-1.5 rounded-lg bg-[#0E6B38] hover:bg-[#0B572D] text-white font-semibold text-[11px] cursor-pointer"
+                              >
+                                Weekly Contribution (KSh {guide.defaultWeeklyKes} / Custom)
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => resolveAndSend('Penalty Fee')}
+                                className="px-3 py-1.5 rounded-lg border border-amber-500/60 bg-amber-50 dark:bg-amber-950/30 text-amber-900 dark:text-amber-200 font-semibold text-[11px] cursor-pointer"
+                              >
+                                Penalty Fee (Fixed)
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => resolveAndSend('Loan Repayment')}
+                                className="px-3 py-1.5 rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#18271D] font-semibold text-[11px] cursor-pointer"
+                              >
+                                Loan Repayment
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => resolveAndSend('Other / Savings')}
+                                className="px-3 py-1.5 rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#18271D] font-semibold text-[11px] cursor-pointer"
+                              >
+                                Other / Savings
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => resolveAndSend('cancel')}
+                                className="px-2.5 py-1.5 rounded-lg text-[11px] text-[#617568] dark:text-[#9DB0A2] hover:underline cursor-pointer"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          )}
+
+                          {guide.step === 'weekly_amount_choice' && (
+                            <div className="flex flex-wrap gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  resolveAndLaunchDirect(
+                                    'contribution',
+                                    guide.defaultWeeklyKes,
+                                    'Weekly contribution via SAVA *334#'
+                                  )
+                                }
+                                className="px-3 py-1.5 rounded-lg bg-[#0E6B38] hover:bg-[#0B572D] text-white font-semibold text-[11px] cursor-pointer"
+                              >
+                                Pay KSh {guide.defaultWeeklyKes}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => resolveAndSend('Customize')}
+                                className="px-3 py-1.5 rounded-lg border border-[#0E6B38] text-[#0E6B38] dark:text-[#6EE7A0] bg-white dark:bg-[#18271D] font-semibold text-[11px] cursor-pointer"
+                              >
+                                Customize Amount
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => resolveAndSend('cancel')}
+                                className="px-2.5 py-1.5 rounded-lg text-[11px] text-[#617568] dark:text-[#9DB0A2] hover:underline cursor-pointer"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          )}
+
+                          {guide.step === 'select_penalty_type' && (
+                            <div className="space-y-1.5">
+                              <p className="text-[10px] text-amber-800 dark:text-amber-300 font-semibold">
+                                Penalty fees are fixed and cannot be customized.
+                              </p>
+                              <div className="flex flex-wrap gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    resolveAndLaunchDirect(
+                                      'fine',
+                                      guide.absencePenaltyKes,
+                                      'Fixed absence penalty settlement via SAVA *334#'
+                                    )
+                                  }
+                                  className="px-3 py-1.5 rounded-lg bg-[#0E6B38] hover:bg-[#0B572D] text-white font-semibold text-[11px] cursor-pointer"
+                                >
+                                  Absence Penalty (KSh {guide.absencePenaltyKes})
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    resolveAndLaunchDirect(
+                                      'fine',
+                                      guide.latePenaltyKes,
+                                      'Fixed late arrival penalty settlement via SAVA *334#'
+                                    )
+                                  }
+                                  className="px-3 py-1.5 rounded-lg border border-[#0E6B38] text-[#0E6B38] dark:text-[#6EE7A0] bg-white dark:bg-[#18271D] font-semibold text-[11px] cursor-pointer"
+                                >
+                                  Late Penalty (KSh {guide.latePenaltyKes})
+                                </button>
+                                {guide.netFinesOwedKes > 0 &&
+                                  guide.netFinesOwedKes !== guide.latePenaltyKes &&
+                                  guide.netFinesOwedKes !== guide.absencePenaltyKes && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        resolveAndLaunchDirect(
+                                          'fine',
+                                          guide.netFinesOwedKes,
+                                          'Attendance penalty balance settlement via SAVA *334#'
+                                        )
+                                      }
+                                      className="px-3 py-1.5 rounded-lg border border-amber-500/60 bg-amber-50 dark:bg-amber-950/30 text-amber-900 dark:text-amber-200 font-semibold text-[11px] cursor-pointer"
+                                    >
+                                      Owed Balance (KSh {guide.netFinesOwedKes})
+                                    </button>
+                                  )}
+                                <button
+                                  type="button"
+                                  onClick={() => resolveAndSend('cancel')}
+                                  className="px-2.5 py-1.5 rounded-lg text-[11px] text-[#617568] dark:text-[#9DB0A2] hover:underline cursor-pointer"
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                            </div>
+                          )}
+
+                          {(guide.step === 'weekly_custom_amount' ||
+                            guide.step === 'custom_loan_amount' ||
+                            guide.step === 'custom_other_amount') && (
+                            <div className="flex flex-wrap items-center gap-2">
+                              <input
+                                type="number"
+                                min={10}
+                                inputMode="numeric"
+                                placeholder="Enter amount (KSh)"
+                                value={customVal}
+                                onChange={(e) =>
+                                  setGuideCustomAmountByMsgId((prev) => ({
+                                    ...prev,
+                                    [msg.id]: e.target.value,
+                                  }))
+                                }
+                                className="w-40 px-2.5 py-1.5 rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#18271D] text-xs font-mono-num"
+                              />
+                              <button
+                                type="button"
+                                disabled={!Number.isFinite(parsedCustom) || parsedCustom < 10}
+                                onClick={() => {
+                                  if (!Number.isFinite(parsedCustom) || parsedCustom < 10) return;
+                                  const cat: PaymentCategory =
+                                    guide.step === 'custom_loan_amount'
+                                      ? 'loan_repayment'
+                                      : guide.step === 'custom_other_amount'
+                                        ? 'other'
+                                        : 'contribution';
+                                  const notes =
+                                    cat === 'contribution'
+                                      ? `Custom weekly contribution (KSh ${parsedCustom}) via SAVA *334#`
+                                      : cat === 'loan_repayment'
+                                        ? 'Loan repayment via SAVA *334#'
+                                        : 'Voluntary group/savings deposit via SAVA *334#';
+                                  resolveAndLaunchDirect(cat, parsedCustom, notes);
+                                }}
+                                className="px-3 py-1.5 rounded-lg bg-[#0E6B38] hover:bg-[#0B572D] disabled:opacity-50 text-white font-semibold text-[11px] cursor-pointer"
+                              >
+                                Pay via *334#
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => resolveAndSend('cancel')}
+                                className="px-2 py-1.5 rounded-lg text-[11px] text-[#617568] dark:text-[#9DB0A2] hover:underline cursor-pointer"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
+
                     {msg.paymentDraft && (() => {
                       const draft = msg.paymentDraft;
                       const myDraftReqs = paymentRequests.filter((r) => r.memberUid === userAccount.uid);
@@ -3584,6 +4360,11 @@ ${roleContextParts.join('\n')}`;
                               {draft.category.replace(/_/g, ' ')}
                             </strong>
                           </div>
+                          {untrustedPaymentQueryFlags.length > 0 && (
+                            <div className="p-2 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 text-[10px] text-amber-900 dark:text-amber-200">
+                              Security lock: Untrusted URL parameters ({untrustedPaymentQueryFlags.join(', ')}) were ignored.
+                            </div>
+                          )}
                           {isVerifiedPosted ? (
                             <div className="p-2.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-[11px] text-[#0E6B38] dark:text-[#6EE7A0] font-semibold">
                               Payment received &amp; auto-posted to your dashboard!
@@ -3601,7 +4382,10 @@ ${roleContextParts.join('\n')}`;
                                     type="number"
                                     min={1}
                                     value={draft.amountKes}
+                                    readOnly={draft.category === 'fine'}
+                                    disabled={draft.category === 'fine'}
                                     onChange={(e) => {
+                                      if (draft.category === 'fine') return;
                                       const nextVal = Math.max(1, Number(e.target.value) || 0);
                                       setMessages((prev) =>
                                         prev.map((m) =>
@@ -3617,8 +4401,17 @@ ${roleContextParts.join('\n')}`;
                                         )
                                       );
                                     }}
-                                    className="w-full px-2 py-1.5 rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#18271D] text-xs font-mono-num"
+                                    className={`w-full px-2 py-1.5 rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] text-xs font-mono-num ${
+                                      draft.category === 'fine'
+                                        ? 'bg-amber-50 dark:bg-amber-950/30 opacity-85 cursor-not-allowed'
+                                        : 'bg-white dark:bg-[#18271D]'
+                                    }`}
                                   />
+                                  {draft.category === 'fine' && (
+                                    <p className="mt-0.5 text-[9px] font-semibold text-amber-800 dark:text-amber-300">
+                                      Fixed penalty fee — cannot be customized.
+                                    </p>
+                                  )}
                                 </div>
                                 <div>
                                   <label className="block text-[10px] font-semibold mb-0.5">
@@ -3689,7 +4482,7 @@ ${roleContextParts.join('\n')}`;
                               </div>
                             </div>
                           ) : (() => {
-                            const savaPrepDisplay = assistedUssdPaymentProvider.describePreparation({
+                            const savaPrepDisplay = getActivePaymentProvider(livePayReq?.paymentProvider).describePreparation({
                               status: livePayReq?.status || 'initiated',
                               ussdStatus: livePayReq?.ussdStatus || 'ussd_triggered',
                               preparationNote: livePayReq?.preparationNote,
@@ -3709,8 +4502,13 @@ ${roleContextParts.join('\n')}`;
                                       : 'bg-emerald-50/80 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-800 text-[#0E6B38] dark:text-[#6EE7A0]'
                                 }`}
                               >
-                                <div className="font-semibold">
-                                  {savaPrepDisplay.headline || PAYMENT_PREPARING_MESSAGE} (Request {draft.requestId})
+                                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                                  <span className="font-semibold">
+                                    {savaPrepDisplay.headline || PAYMENT_PREPARING_MESSAGE} (Request {draft.requestId})
+                                  </span>
+                                  <span className="font-mono-num text-[10px] px-1.5 py-0.5 rounded bg-white/80 dark:bg-[#121F17] border border-[#DCE5DC] dark:border-[#2A3D30]">
+                                    {savaPrepDisplay.stageLabel}
+                                  </span>
                                 </div>
                                 <div className="text-[10px] opacity-90">
                                   {savaPrepDisplay.detail}
@@ -3987,50 +4785,83 @@ ${roleContextParts.join('\n')}`;
             })}
 
             {isThinking && (
-              <div className="flex items-start">
-                <div className="inline-flex items-center gap-2 rounded-xl px-3.5 py-2.5 text-xs bg-[#F3F6F3] dark:bg-[#223528] text-[#14231B] dark:text-[#EAF2EC] border border-[#DCE5DC] dark:border-[#2A3D30]">
-                  <Loader2 className="w-3.5 h-3.5 animate-spin text-[#0E6B38] dark:text-[#6EE7A0]" />
-                  <span>Thinking...</span>
+              <div className="flex items-start" role="status" aria-live="polite">
+                <div className="inline-flex items-center gap-2 rounded-2xl rounded-bl-sm px-4 py-2.5 text-[13px] bg-white dark:bg-[#19281E] text-[#14231B] dark:text-[#EAF2EC] border border-[#DCE5DC] dark:border-[#2A3D30] shadow-xs">
+                  <span className="inline-flex items-center gap-1" aria-hidden="true">
+                    <span className="w-1.5 h-1.5 rounded-full bg-[#0E6B38] dark:bg-[#6EE7A0] animate-bounce [animation-delay:-0.25s]" />
+                    <span className="w-1.5 h-1.5 rounded-full bg-[#0E6B38] dark:bg-[#6EE7A0] animate-bounce [animation-delay:-0.12s]" />
+                    <span className="w-1.5 h-1.5 rounded-full bg-[#0E6B38] dark:bg-[#6EE7A0] animate-bounce" />
+                  </span>
+                  <span className="text-xs font-medium text-[#4B5E52] dark:text-[#9DB0A2]">
+                    Typing...
+                  </span>
                 </div>
               </div>
             )}
 
             {actionNotice && (
               <div
-                className={`rounded-lg px-2.5 py-2 text-[11px] border ${
-                  actionNotice.startsWith('Gemini AI')
+                className={`rounded-xl px-3 py-2 text-[11px] border ${
+                  /^(Gemini AI|Unable|Assistant)/i.test(actionNotice)
                     ? 'border-amber-300 bg-amber-50 dark:bg-amber-950/30 text-amber-800 dark:text-amber-200'
-                    : 'border-emerald-200 bg-emerald-50/60 dark:bg-emerald-950/20 text-[#0E6B38] dark:text-[#6EE7A0]'
+                    : 'border-emerald-200 bg-emerald-50/70 dark:bg-emerald-950/25 text-[#0E6B38] dark:text-[#6EE7A0]'
                 }`}
               >
                 {actionNotice}
               </div>
             )}
 
-            {/* Role-Tailored Quick Actions & Suggested Questions */}
-            <div className="space-y-1.5 pt-1">
-              <div className="text-[11px] font-semibold text-[#4B5E52] dark:text-[#9DB0A2]">
-                Role Quick Actions ({userAccount.role.toUpperCase()})
+            <div ref={scrollEndRef} className="h-1" />
+          </div>
+
+          {/* Compact Quick Actions Strip (kept outside scroll area so messages never clip) */}
+          {(messages.length <= 2 || showSuggestions) ? (
+            <div className="px-3 py-2 border-t border-[#DCE5DC] dark:border-[#24382A] bg-white/95 dark:bg-[#15231A] shrink-0">
+              <div className="flex items-center justify-between mb-1.5">
+                <span className="text-[11px] font-semibold text-[#4B5E52] dark:text-[#9DB0A2]">
+                  Quick actions
+                </span>
+                {messages.length > 2 && (
+                  <button
+                    type="button"
+                    onClick={() => setShowSuggestions(false)}
+                    className="text-[11px] font-medium text-[#0E6B38] dark:text-[#6EE7A0] hover:underline cursor-pointer"
+                  >
+                    Hide
+                  </button>
+                )}
               </div>
-              <div className="flex flex-wrap gap-1.5">
+              <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 flex-nowrap">
                 {suggestedQuestions.map((q) => (
                   <button
                     key={q}
                     type="button"
-                    onClick={() => handleSend(q)}
-                    className="text-left px-2.5 py-1.5 min-h-[32px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#142219] hover:bg-[#F3F6F3] dark:hover:bg-[#223528] text-[11px] font-medium text-[#14231B] dark:text-[#EAF2EC] transition-colors cursor-pointer"
+                    onClick={() => {
+                      setShowSuggestions(false);
+                      void handleSend(q);
+                    }}
+                    className="px-3 py-1.5 min-h-[34px] rounded-xl border border-[#DCE5DC] dark:border-[#2A3D30] bg-[#F6F9F6] dark:bg-[#1C2D22] hover:bg-emerald-50 dark:hover:bg-[#243B2C] text-[12px] font-medium text-[#14231B] dark:text-[#EAF2EC] whitespace-nowrap shrink-0 transition-colors cursor-pointer"
                   >
                     {q}
                   </button>
                 ))}
               </div>
             </div>
-
-            <div ref={scrollEndRef} />
-          </div>
+          ) : (
+            <div className="px-3 pt-1.5 pb-1 bg-white dark:bg-[#15231A] border-t border-[#DCE5DC]/70 dark:border-[#24382A] flex items-center justify-start shrink-0">
+              <button
+                type="button"
+                onClick={() => setShowSuggestions(true)}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-medium text-[#0E6B38] dark:text-[#6EE7A0] hover:bg-emerald-50 dark:hover:bg-[#1F3125] transition-colors cursor-pointer"
+              >
+                <Sparkles className="w-3 h-3" />
+                <span>Quick actions</span>
+              </button>
+            </div>
+          )}
 
           {attachedImage && (
-            <div className="px-3 py-2 border-t border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#18271D] flex items-center justify-between gap-2">
+            <div className="px-3 py-2 border-t border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#18271D] flex items-center justify-between gap-2 shrink-0">
               <div className="flex items-center gap-2 min-w-0">
                 <img
                   src={attachedImage}
@@ -4038,7 +4869,7 @@ ${roleContextParts.join('\n')}`;
                   className="w-10 h-10 rounded-lg object-cover border border-[#DCE5DC] dark:border-[#2A3D30]"
                 />
                 <span className="text-[11px] text-[#4B5E52] dark:text-[#9DB0A2] truncate">
-                  Photo ready for SAVA multimodal analysis
+                  Photo ready to send
                 </span>
               </div>
               <button
@@ -4057,7 +4888,7 @@ ${roleContextParts.join('\n')}`;
               e.preventDefault();
               void handleSend(input);
             }}
-            className="p-2.5 border-t border-[#DCE5DC] dark:border-[#2A3D30] bg-[#FAFAF8] dark:bg-[#142219] flex items-center gap-1.5 shrink-0"
+            className="px-2.5 pt-2 pb-[max(0.625rem,env(safe-area-inset-bottom))] bg-white dark:bg-[#15231A] flex items-center gap-1.5 shrink-0"
           >
             <input
               ref={fileInputRef}
@@ -4076,7 +4907,7 @@ ${roleContextParts.join('\n')}`;
               onClick={() => void openInPageCamera()}
               aria-label="Take or attach photo"
               title="In-app camera / Upload photo"
-              className="p-2.5 min-h-[42px] min-w-[40px] rounded-xl border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#18271D] text-[#14231B] dark:text-[#EAF2EC] hover:bg-[#F3F6F3] dark:hover:bg-[#223528] flex items-center justify-center cursor-pointer shrink-0"
+              className="p-2.5 min-h-[44px] min-w-[42px] rounded-xl border border-[#DCE5DC] dark:border-[#2A3D30] bg-[#F6F9F6] dark:bg-[#1C2D22] text-[#14231B] dark:text-[#EAF2EC] hover:bg-[#ECF2EC] dark:hover:bg-[#243B2C] flex items-center justify-center cursor-pointer shrink-0"
             >
               <Camera className="w-4 h-4" />
             </button>
@@ -4085,10 +4916,10 @@ ${roleContextParts.join('\n')}`;
               onClick={handleToggleVoiceInput}
               aria-label={isListening ? 'Stop voice input' : 'Start voice input'}
               title={isListening ? 'Listening... tap to stop' : 'Speak to SAVA'}
-              className={`p-2.5 min-h-[42px] min-w-[40px] rounded-xl border flex items-center justify-center cursor-pointer shrink-0 transition-colors ${
+              className={`p-2.5 min-h-[44px] min-w-[42px] rounded-xl border flex items-center justify-center cursor-pointer shrink-0 transition-colors ${
                 isListening
                   ? 'border-red-500 bg-red-600 text-white animate-pulse'
-                  : 'border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#18271D] text-[#14231B] dark:text-[#EAF2EC] hover:bg-[#F3F6F3] dark:hover:bg-[#223528]'
+                  : 'border-[#DCE5DC] dark:border-[#2A3D30] bg-[#F6F9F6] dark:bg-[#1C2D22] text-[#14231B] dark:text-[#EAF2EC] hover:bg-[#ECF2EC] dark:hover:bg-[#243B2C]'
               }`}
             >
               {isListening ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
@@ -4100,16 +4931,16 @@ ${roleContextParts.join('\n')}`;
               maxLength={500}
               onChange={(e) => setInput(e.target.value)}
               placeholder={
-                isListening ? 'Listening in English/Swahili...' : `Ask SAVA as ${userAccount.role}...`
+                isListening ? 'Listening in English/Swahili...' : 'Message SAVA...'
               }
-              aria-label="Ask SAVA a question"
-              className="flex-1 min-w-0 px-3 py-2.5 min-h-[42px] rounded-xl border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#18271D] text-xs sm:text-sm text-[#14231B] dark:text-[#EAF2EC] placeholder:text-[#4B5E52]/70 focus:outline-none focus:ring-2 focus:ring-[#0E6B38]"
+              aria-label="Message SAVA"
+              className="flex-1 min-w-0 px-3.5 py-2.5 min-h-[44px] rounded-xl border border-[#DCE5DC] dark:border-[#2A3D30] bg-[#F6F9F6] dark:bg-[#1C2D22] text-sm text-[#14231B] dark:text-[#EAF2EC] placeholder:text-[#4B5E52]/70 focus:outline-none focus:ring-2 focus:ring-[#0E6B38]"
             />
             <button
               type="submit"
               disabled={(!input.trim() && !attachedImage) || isThinking}
               aria-label="Send message to SAVA"
-              className="px-3.5 py-2.5 min-h-[42px] min-w-[44px] rounded-xl bg-[#0E6B38] hover:bg-[#0B572D] disabled:opacity-50 text-white flex items-center justify-center cursor-pointer transition-colors shrink-0"
+              className="px-3.5 py-2.5 min-h-[44px] min-w-[46px] rounded-xl bg-[#0E6B38] hover:bg-[#0B572D] disabled:opacity-45 text-white flex items-center justify-center cursor-pointer transition-colors shrink-0"
             >
               <Send className="w-4 h-4" />
             </button>

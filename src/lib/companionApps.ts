@@ -45,9 +45,10 @@ function readEnvString(value: unknown): string {
 }
 
 const OFFICIAL_ALLY_MEMBER_APK_URL =
-  'https://github.com/zachotieno9-debug/Success-allies-apps/releases/download/v1.3.1/AllyMember.apk';
+  'https://github.com/zachotieno9-debug/Success-allies-apps/releases/download/v1.3.2/AllyMember.apk';
 const OFFICIAL_ALLIES_TREASURER_APK_URL =
-  'https://github.com/zachotieno9-debug/Success-allies-apps/releases/download/v1.1.2/AlliesTreasurer.apk';
+  'https://github.com/zachotieno9-debug/Success-allies-apps/releases/download/v1.1.3/AlliesTreasurer.apk';
+const DEFAULT_CONNECT_API_BASE = 'https://success-allies-portal-8.onrender.com';
 
 const configuredAllyMemberApkUrl =
   typeof import.meta !== 'undefined' ? readEnvString(import.meta.env?.VITE_ALLY_MEMBER_APK_URL) : '';
@@ -63,12 +64,12 @@ const configuredConnectApiBase =
 export function resolveConnectTokenEndpoint(explicitEndpoint?: string): string {
   const custom = (explicitEndpoint || '').trim();
   if (custom) return custom;
-  const base = configuredConnectApiBase.replace(/\/+$/, '');
+  const base = (configuredConnectApiBase || DEFAULT_CONNECT_API_BASE).replace(/\/+$/, '');
   if (base) return `${base}/api/connect/token`;
   if (typeof window !== 'undefined' && window.location?.origin) {
     return `${window.location.origin.replace(/\/+$/, '')}/api/connect/token`;
   }
-  return 'https://success-allies-2026-za.web.app/api/connect/token';
+  return 'https://success-allies-portal-8.onrender.com/api/connect/token';
 }
 
 export const COMPANION_APPS: Record<CompanionAppId, CompanionAppDefinition> = {
@@ -506,6 +507,9 @@ export function buildAllyMemberPipUri(params: AllyMemberPipParams): string {
     monitorMeetingHealth: 'true',
     micOwner: 'browser',
     allowDuplicateMic: 'false',
+    pipMicShortcut: 'true',
+    micToggleAction: 'toggle_mic',
+    silentMonitor: 'true',
     audioFocusPolicy: 'preserve_browser_audio',
     ...(typeof params.audioEnabled === 'boolean'
       ? { audioEnabled: params.audioEnabled ? 'true' : 'false' }
@@ -598,4 +602,98 @@ export function openAllyMemberAudioAssistBridge(
   return launchedPromise.then((launched) => ({ launched, uri }));
 }
 
+export interface AllyMemberNativeHostParams {
+  meetingId: string;
+  meetingTitle: string;
+  roomName: string;
+  joinUrl: string;
+  memberUid: string;
+  memberCode?: string;
+  memberName: string;
+  role: string;
+  audioEnabled: boolean;
+  audioOnly: boolean;
+  canScreenShare: boolean;
+  savaConsent: boolean;
+  savaActive: boolean;
+  memberAvatarUrl?: string;
+  presenterAvatarUrl?: string;
+  tokenEndpoint?: string;
+}
 
+/**
+ * Builds the canonical deep link for AllyMember Android to host the LiveKit
+ * WebRTC audio/screen-share/PiP/lock-screen foreground session natively in a
+ * translucent background overlay while the Success Allies website stays open
+ * as the full room controller (agenda, SAVA minutes, attendance, 1h timer,
+ * mute/unmute, hold, leave).
+ */
+export function buildAllyMemberNativeHostUri(params: AllyMemberNativeHostParams): string {
+  const safeMemberAvatar = safeHttpsAvatarForIntent(params.memberAvatarUrl);
+  const safePresenterAvatar = safeHttpsAvatarForIntent(params.presenterAvatarUrl);
+  const query = new URLSearchParams({
+    meetingId: params.meetingId,
+    roomId: params.meetingId,
+    roomName: params.roomName,
+    title: params.meetingTitle.slice(0, 120),
+    joinUrl: params.joinUrl,
+    uid: params.memberUid,
+    ...(params.memberCode ? { memberCode: params.memberCode } : {}),
+    name: params.memberName.slice(0, 80),
+    role: params.role,
+    companionRole: 'ally_member_native',
+    tokenEndpoint: resolveConnectTokenEndpoint(params.tokenEndpoint),
+    portal: 'https://success-allies-2026-za.web.app',
+    overlay: 'translucent',
+    backgroundMode: 'true',
+    keepWebsiteOpen: 'true',
+    controllerMode: 'website',
+    autoJoin: 'true',
+    hostMeetingMedia: 'true',
+    suppressBrowserDuplicateAudio: 'true',
+    micOwner: 'ally_member',
+    allowDuplicateMic: 'false',
+    audioEnabled: params.audioEnabled ? 'true' : 'false',
+    audioOnly: params.audioOnly ? 'true' : 'false',
+    canScreenShare: params.canScreenShare ? 'true' : 'false',
+    savaConsent: params.savaConsent ? 'true' : 'false',
+    savaActive: params.savaActive ? 'true' : 'false',
+    savaLangs: 'en-KE,sw-KE',
+    loudnessEnhancer: 'true',
+    speakerphoneMode: 'loud',
+    audioBalancer: 'true',
+    screenLockKeepAlive: 'true',
+    backgroundSupport: 'true',
+    pipOnBackground: 'true',
+    pipMicShortcut: 'true',
+    micToggleAction: 'toggle_mic',
+    closeAction: 'dismiss_pip_only',
+    silentMonitor: 'true',
+    autoRecover: 'true',
+    ...(safeMemberAvatar ? { memberAvatarUrl: safeMemberAvatar } : {}),
+    ...(safePresenterAvatar ? { presenterAvatarUrl: safePresenterAvatar } : {}),
+  });
+  return `allymember://meet?${query.toString()}`;
+}
+
+/**
+ * Triggers AllyMember in translucent background host mode synchronously inside
+ * the member's Enter Room tap gesture so Android Chrome allows the custom scheme
+ * without closing or replacing the website meeting tab.
+ */
+export function openAllyMemberNativeHostBridge(
+  params: AllyMemberNativeHostParams
+): Promise<{ launched: boolean; uri: string }> {
+  const uri = buildAllyMemberNativeHostUri(params);
+  markExternalAppLaunchWindow(180_000);
+  if (typeof window === 'undefined' || typeof document === 'undefined') {
+    return Promise.resolve({ launched: false, uri });
+  }
+  const launchedPromise = observeExternalAppLaunch(1600);
+  try {
+    dispatchCustomSchemeAnchor(uri);
+  } catch {
+    return Promise.resolve({ launched: false, uri });
+  }
+  return launchedPromise.then((launched) => ({ launched, uri }));
+}

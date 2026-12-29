@@ -50,10 +50,13 @@ import {
   OFFICIAL_GROUP_START_DATE_ISO,
   OFFICIAL_LOAN_ACTIVATION_DATE_ISO,
   formatKes,
+  formatPortalDateEat,
+  formatPortalDateTimeEat,
   getTodayNairobiIso,
   getWhatsAppShareUrl,
   simulateReducingBalanceSchedule,
 } from '../lib/accounting';
+import { PortalEmptyState, StatusIndicator } from './PortalUI';
 import { formatWhatsAppMinutes } from '../lib/minutesGenerator';
 import {
   AUTO_CUTOFF_ACTIVE_FROM_MONDAY,
@@ -86,6 +89,7 @@ import {
   exportMembershipApplicationPdf,
 } from '../lib/pdfExport';
 import { archiveMinuteKbIfExists, syncApprovedMinuteToKb } from '../lib/kbService';
+import { dedupeMeetingsByDate } from '../lib/fortnightly2027Calendar';
 import { MondayAttendanceMarker } from './MondayAttendanceMarker';
 import { MoneyFlowCommandCenter } from './MoneyFlowCommandCenter';
 import { ChairpersonAnalyticsDeck } from './ChairpersonAnalyticsDeck';
@@ -3280,7 +3284,11 @@ export function ChairpersonWorkspace({
                   Recent Contributions ({contributions.length})
                 </div>
                 {contributions.length === 0 ? (
-                  <p className="text-[#4B5E52] dark:text-[#9DB0A2]">No contributions posted yet.</p>
+                  <PortalEmptyState
+                    icon={ScrollText}
+                    title="No contributions posted yet"
+                    description="Verified member contributions posted by the Treasurer will appear here automatically."
+                  />
                 ) : (
                   <div className="divide-y divide-[#DCE5DC] dark:divide-[#2A3D30]">
                     {contributions.slice(0, 10).map((c) => (
@@ -3289,7 +3297,7 @@ export function ChairpersonWorkspace({
                           <span className="font-semibold text-[#14231B] dark:text-[#EAF2EC]">
                             {c.memberName}
                           </span>{' '}
-                          · <span className="font-mono-num">{c.weekDate}</span> · {c.receiptNumber}
+                          · <span className="font-mono-num">{formatPortalDateEat(c.weekDate)}</span> · {c.receiptNumber}
                         </div>
                         <span className="font-mono-num font-semibold text-[#0E6B38] dark:text-[#6EE7A0]">
                           {formatKes(c.totalAmountKes)}
@@ -3351,14 +3359,22 @@ export function ChairpersonWorkspace({
 
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 text-xs">
               <div className="border border-[#DCE5DC] dark:border-[#2A3D30] rounded-lg p-4 space-y-2">
-                <div className="font-semibold text-[#14231B] dark:text-[#EAF2EC]">
-                  Meeting Schedule &amp; RSVPs ({meetings.length})
-                </div>
-                {meetings.length === 0 ? (
-                  <p className="text-[#4B5E52] dark:text-[#9DB0A2]">No meetings scheduled yet.</p>
-                ) : (
-                  <div className="divide-y divide-[#DCE5DC] dark:divide-[#2A3D30]">
-                    {meetings.slice(0, 10).map((mtg) => {
+                {(() => {
+                  const uniqueOversightMeetings = dedupeMeetingsByDate(meetings);
+                  return (
+                    <>
+                      <div className="font-semibold text-[#14231B] dark:text-[#EAF2EC]">
+                        Meeting Schedule &amp; RSVPs ({uniqueOversightMeetings.length})
+                      </div>
+                      {uniqueOversightMeetings.length === 0 ? (
+                        <PortalEmptyState
+                          icon={Clock}
+                          title="No meetings scheduled yet"
+                          description="Meetings created by the Secretary appear here with live RSVPs and apologies."
+                        />
+                      ) : (
+                        <div className="divide-y divide-[#DCE5DC] dark:divide-[#2A3D30]">
+                          {uniqueOversightMeetings.slice(0, 10).map((mtg) => {
                       const rsvps = meetingResponses.filter(
                         (r) => r.meetingId === mtg.id || r.meetingDate === mtg.date
                       );
@@ -3371,13 +3387,27 @@ export function ChairpersonWorkspace({
                             <span className="font-semibold text-[#14231B] dark:text-[#EAF2EC]">
                               {mtg.meetingNumber} — {mtg.title}
                             </span>
-                            <span className="capitalize font-mono-num text-[#0E6B38] dark:text-[#6EE7A0]">
-                              {mtg.status}
-                            </span>
+                            <StatusIndicator
+                              tone={
+                                mtg.status === 'completed'
+                                  ? 'emerald'
+                                  : mtg.status === 'archived'
+                                    ? 'slate'
+                                    : 'amber'
+                              }
+                              label={
+                                mtg.status === 'completed'
+                                  ? 'Completed'
+                                  : mtg.status === 'archived'
+                                    ? 'Archived'
+                                    : 'Scheduled'
+                              }
+                            />
                           </div>
                           <div className="flex flex-wrap items-center justify-between gap-2 text-[#4B5E52] dark:text-[#9DB0A2]">
                             <span>
-                              {mtg.date} · {mtg.time} · {mtg.venue} · RSVPs: {rsvps.length} ({apol} apologies)
+                              <span className="font-mono-num">{formatPortalDateTimeEat(mtg.date, mtg.time)}</span>{' '}
+                              · {mtg.venue} · RSVPs: {rsvps.length} ({apol} apologies)
                             </span>
                             {rsvps.length > 0 && (
                               <button
@@ -3424,8 +3454,11 @@ export function ChairpersonWorkspace({
                         </div>
                       );
                     })}
-                  </div>
-                )}
+                        </div>
+                      )}
+                    </>
+                  );
+                })()}
               </div>
 
               <div className="border border-[#DCE5DC] dark:border-[#2A3D30] rounded-lg p-4 space-y-2">

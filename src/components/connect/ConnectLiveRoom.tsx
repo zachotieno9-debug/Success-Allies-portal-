@@ -68,9 +68,11 @@ import type {
 } from '../../types/portal';
 import {
   buildAllyMemberAudioAssistUri,
+  buildAllyMemberNativeHostUri,
   buildAllyMemberPipUri,
   buildAllyMemberPresentUri,
   observeExternalAppLaunch,
+  openAllyMemberNativeHostBridge,
   openAllyMemberPresentationBridge,
 } from '../../lib/companionApps';
 import {
@@ -139,6 +141,7 @@ import {
 } from '../../lib/minutesGenerator';
 import {
   executeConnectControlApi,
+  fetchConnectStatus,
   fetchLiveKitRoomTokenApi,
   generateConnectSavaMinutesApi,
   leaveConnectMeetingApi,
@@ -676,6 +679,17 @@ export function ConnectLiveRoom({
   const [pipActive, setPipActive] = useState(false);
   const pipWindowRef = useRef<Window | null>(null);
   const screenShareSupport = useMemo(() => detectBrowserScreenShareSupport(), []);
+  const [allyHostEnabled, setAllyHostEnabled] = useState<boolean>(() => screenShareSupport.isAndroid);
+  const [companionMicMuted, setCompanionMicMuted] = useState(false);
+  const companionMicMutedRef = useRef(false);
+  useEffect(() => {
+    companionMicMutedRef.current = companionMicMuted;
+  }, [companionMicMuted]);
+
+  // Gently wake up the meeting backend while the member is on the pre-join screen
+  useEffect(() => {
+    void fetchConnectStatus().catch(() => undefined);
+  }, [meeting.meetingId]);
 
   const avatarByUid = useMemo(() => {
     const map = new Map<string, string>();
@@ -1081,6 +1095,18 @@ export function ConnectLiveRoom({
         reason,
       });
 
+      if (micOwnershipRef.current.companionConnected) {
+        await publishRoomPacket({
+          type: 'companion_control',
+          targetUid: currentUser.uid,
+          companionIdentity:
+            micOwnershipRef.current.companionIdentity || `${currentUser.uid}__allymember`,
+          action: 'set_hold',
+          held: true,
+          reason,
+        });
+      }
+
       setStatusNotice(
         reason === 'phone_call'
           ? 'Phone call or audio interruption detected — meeting automatically placed On Hold so you stay in the room. Tap Resume Meeting when ready.'
@@ -1143,6 +1169,17 @@ export function ConnectLiveRoom({
       held: false,
       reason: '',
     });
+
+    if (micOwnershipRef.current.companionConnected) {
+      await publishRoomPacket({
+        type: 'companion_control',
+        targetUid: currentUser.uid,
+        companionIdentity:
+          micOwnershipRef.current.companionIdentity || `${currentUser.uid}__allymember`,
+        action: 'set_hold',
+        held: false,
+      });
+    }
   }, [currentUser.displayName, currentUser.uid, facingMode, publishRoomPacket, room]);
 
   // Monitor unexpected mic track termination (OS phone call vs Bluetooth/audio-route shift).
@@ -1290,12 +1327,25 @@ export function ConnectLiveRoom({
         }
       });
 
-      // Enforce single authoritative mic owner if own AllyMember companion publishes mic audio
+      // Enforce single authoritative mic owner if own AllyMember companion connects natively
       if (isAllyMemberCompanionForUser(p.identity, p.metadata, currentUserRef.current.uid)) {
+        const companionMicPub = Array.from(p.trackPublications.values()).find(
+          (pub) => pub.kind === Track.Kind.Audio && pub.source === Track.Source.Microphone
+        );
         const companionHasMic = audioTracks.some(
           (t) => t.source === Track.Source.Microphone
         );
-        if (companionHasMic && !audioMuted && micOwnershipRef.current.owner !== 'ally_member') {
+        const isNativeHost = meta.companionRole === 'ally_member_native';
+        if (companionMicPub) {
+          setCompanionMicMuted(Boolean(companionMicPub.isMuted));
+        } else if (isNativeHost) {
+          setCompanionMicMuted(audioMuted);
+        }
+
+        if (
+          (isNativeHost || (companionHasMic && !audioMuted)) &&
+          micOwnershipRef.current.owner !== 'ally_member'
+        ) {
           setMicOwnership(
             resolveNextMicOwnership(micOwnershipRef.current, {
               type: 'companion_claimed_mic',
@@ -1315,6 +1365,7 @@ export function ConnectLiveRoom({
               });
           }
         } else if (
+          !isNativeHost &&
           !companionHasMic &&
           screenTrack &&
           (micOwnershipRef.current.owner !== 'browser' ||
@@ -1344,11 +1395,14 @@ export function ConnectLiveRoom({
         quality: p.connectionQuality,
       });
 
-      if (p.isSpeaking && !audioMuted && !meta.companionApp) {
+      if (p.isSpeaking && !audioMuted) {
         const cleanUid = meta.parentUid || p.identity.replace(/__allymember$/i, '');
+        const cleanSpeakerName = (p.name || 'Success Allies Member')
+          .replace(/\s*\(AllyMember\)\s*$/i, '')
+          .trim();
         lastRemoteSpeakerRef.current = {
           uid: cleanUid,
-          name: p.name || 'Success Allies Member',
+          name: cleanSpeakerName,
           code: memberCodeByUidRef.current.get(cleanUid) || '',
           spokenAtMs: Date.now(),
         };
@@ -2013,6 +2067,11 @@ export function ConnectLiveRoom({
                 }, 400);
               });
           }
+        } else if (
+          msg.type === 'companion_mic_state' &&
+          msg.senderUid === currentUserRef.current.uid
+        ) {
+          setCompanionMicMuted(Boolean((msg as { muted?: boolean }).muted));
         }
       } catch {
         // Ignore malformed data packets
@@ -2039,22 +2098,25 @@ export function ConnectLiveRoom({
       if (joinedSuccessfullyRef.current) {
         joinedSuccessfullyRef.current = false;
         const userSnapshot = currentUserRef.current;
-        void recordConnectAttendanceLeave({
-          meetingId: meeting.meetingId,
-          user: userSnapshot,
-        }).catch(() => undefined);
-        void upsertConnectParticipantState({
-          meetingId: meeting.meetingId,
-          user: userSnapshot,
-          isConnected: false,
-          audioEnabled: false,
-          videoEnabled: false,
-          screenSharing: false,
-          waitingAdmission: false,
-          admitted: true,
-        }).catch(() => undefined);
-        if (!explicitLeavingRef.current) {
-          void leaveConnectMeetingApi(meeting.meetingId, true).catch(() => {
+        const companionAlive = micOwnershipRef.current.companionConnected;
+        if (!companionAlive || explicitLeavingRef.current) {
+          void recordConnectAttendanceLeave({
+            meetingId: meeting.meetingId,
+            user: userSnapshot,
+          }).catch(() => undefined);
+          void upsertConnectParticipantState({
+            meetingId: meeting.meetingId,
+            user: userSnapshot,
+            isConnected: false,
+            audioEnabled: false,
+            videoEnabled: false,
+            screenSharing: false,
+            waitingAdmission: false,
+            admitted: true,
+          }).catch(() => undefined);
+        }
+        if (!explicitLeavingRef.current && !companionAlive) {
+          void leaveConnectMeetingApi(meeting.meetingId, true, true).catch(() => {
             if (room.remoteParticipants.size === 0) {
               void updateDoc(doc(db, 'connectMeetings', meeting.meetingId), {
                 status: 'ended',
@@ -2072,11 +2134,12 @@ export function ConnectLiveRoom({
     };
     const handlePageHide = (event: PageTransitionEvent) => {
       // Do NOT end or leave the meeting when mobile OS freezes/backgrounds the tab on screen lock
-      // or when AllyMember translucent overlay is opened for screen-share / PiP / audio assist.
+      // or when AllyMember translucent overlay is active/opened for hosting, screen-share, PiP, or audio assist.
       if (event.persisted) return;
       if (isWithinExternalAppLaunchWindow()) return;
+      if (micOwnershipRef.current.companionConnected) return;
       if (joinedSuccessfullyRef.current && !explicitLeavingRef.current) {
-        void leaveConnectMeetingApi(meeting.meetingId, true).catch(() => undefined);
+        void leaveConnectMeetingApi(meeting.meetingId, true, true).catch(() => undefined);
       }
     };
 
@@ -2492,7 +2555,30 @@ export function ConnectLiveRoom({
       return;
     }
     if (micOwnership.owner === 'ally_member') {
-      await handleReclaimBrowserMic();
+      const nextMuted = !companionMicMutedRef.current;
+      setCompanionMicMuted(nextMuted);
+      await publishRoomPacket({
+        type: 'companion_control',
+        targetUid: currentUser.uid,
+        companionIdentity: micOwnership.companionIdentity || `${currentUser.uid}__allymember`,
+        action: 'set_mic',
+        muted: nextMuted,
+      });
+      void upsertConnectParticipantState({
+        meetingId: meeting.meetingId,
+        user: currentUser,
+        isConnected: true,
+        audioEnabled: !nextMuted,
+        videoEnabled: camOn,
+        screenSharing: screenOn || isOwnCompanionScreenShare,
+        waitingAdmission: false,
+        admitted: true,
+      }).catch(() => undefined);
+      setStatusNotice(
+        nextMuted
+          ? 'AllyMember microphone muted from website.'
+          : 'AllyMember microphone unmuted from website — locked-screen voice stays live.'
+      );
       return;
     }
     const next = !micOn;
@@ -2826,6 +2912,23 @@ export function ConnectLiveRoom({
       setStatusNotice(
         'Screen sharing is currently limited to Chairperson, Secretary, Treasurer, or granted presenters.'
       );
+      return;
+    }
+    if (micOwnership.owner === 'ally_member' && screenShareSupport.isAndroid) {
+      await publishRoomPacket({
+        type: 'companion_control',
+        targetUid: currentUser.uid,
+        companionIdentity: micOwnership.companionIdentity || `${currentUser.uid}__allymember`,
+        action: 'toggle_screenshare',
+      });
+      setStatusNotice(
+        isOwnCompanionScreenShare
+          ? 'Stopping AllyMember screen share...'
+          : 'Starting full-screen share in AllyMember translucent overlay — keep this meeting tab open.'
+      );
+      if (!isOwnCompanionScreenShare) {
+        void handleLaunchAllyMemberPresentation('screenshare');
+      }
       return;
     }
     if (!screenOn && !screenShareSupport.supported) {
@@ -3404,6 +3507,7 @@ export function ConnectLiveRoom({
       await publishRoomPacket({
         type: 'sava_record_control',
         active: false,
+        lang: 'en-KE,sw-KE',
         senderUid: currentUser.uid,
         senderName: currentUser.displayName,
       });
@@ -3425,6 +3529,7 @@ export function ConnectLiveRoom({
     await publishRoomPacket({
       type: 'sava_record_control',
       active: true,
+      lang: 'en-KE,sw-KE',
       senderUid: currentUser.uid,
       senderName: currentUser.displayName,
     });
@@ -3479,6 +3584,15 @@ export function ConnectLiveRoom({
         }).catch(() => undefined),
       ]);
     }
+    if (micOwnershipRef.current.companionConnected) {
+      await publishRoomPacket({
+        type: 'companion_control',
+        targetUid: currentUser.uid,
+        companionIdentity:
+          micOwnershipRef.current.companionIdentity || `${currentUser.uid}__allymember`,
+        action: 'leave',
+      }).catch(() => undefined);
+    }
     await room.disconnect().catch(() => undefined);
     recoveryGuardRef.current.reset();
     prevSenderStatsRef.current = null;
@@ -3523,6 +3637,7 @@ export function ConnectLiveRoom({
   };
 
   const handleEndMeetingForAll = async () => {
+    explicitLeavingRef.current = true;
     try {
       captionsWantedRef.current = false;
       if (savaRecordingActive) {
@@ -3543,6 +3658,11 @@ export function ConnectLiveRoom({
       if (compiledLiveTranscript.trim().length >= 20 && !autoGeneratedOnceRef.current) {
         draftedId = await runAutoSavaMinutesGeneration().catch(() => '');
       }
+      await publishRoomPacket({
+        type: 'companion_control',
+        targetUid: '*',
+        action: 'end_meeting',
+      }).catch(() => undefined);
       await executeConnectControlApi({
         meetingId: meeting.meetingId,
         action: 'end_meeting',
@@ -3564,6 +3684,7 @@ export function ConnectLiveRoom({
       await room.disconnect().catch(() => undefined);
       onLeaveRoom();
     } catch (err: unknown) {
+      explicitLeavingRef.current = false;
       setStatusNotice(err instanceof Error ? err.message : 'Unable to end meeting.');
     }
   };
@@ -3599,15 +3720,51 @@ export function ConnectLiveRoom({
     [consents, meeting.meetingId, participants]
   );
 
-  // Hide screen-share-only AllyMember companion participants from avatar grid/counts
-  // while keeping their screenTrack visible in activeScreenShareTile for every member.
-  const visibleRemoteTiles = useMemo(
-    () =>
-      remoteTiles.filter(
-        (t) => !(t.companionApp === 'ally_member' && !t.cameraTrack && !t.isSpeaking)
-      ),
-    [remoteTiles]
-  );
+  // Merge AllyMember companion host status onto each member's primary tile so everyone
+  // sees ONE clean participant card per member without duplicate "(AllyMember)" tiles.
+  const visibleRemoteTiles = useMemo(() => {
+    const primaryByUid = new Map<string, RemoteTileState>();
+    const companionsByUid = new Map<string, RemoteTileState>();
+
+    for (const t of remoteTiles) {
+      const baseUid = t.identity.replace(/__allymember$/i, '');
+      if (t.companionApp === 'ally_member' || t.identity.endsWith('__allymember')) {
+        if (baseUid === currentUser.uid) {
+          // Own companion tile never appears as a separate remote user in one's own grid
+          continue;
+        }
+        companionsByUid.set(baseUid, t);
+      } else {
+        primaryByUid.set(baseUid, t);
+      }
+    }
+
+    const merged: RemoteTileState[] = [];
+    for (const [uid, primary] of primaryByUid.entries()) {
+      const comp = companionsByUid.get(uid);
+      if (comp) {
+        merged.push({
+          ...primary,
+          cameraTrack: primary.cameraTrack || comp.cameraTrack,
+          screenTrack: comp.screenTrack || primary.screenTrack,
+          audioMuted: primary.audioMuted && comp.audioMuted,
+          isSpeaking: primary.isSpeaking || comp.isSpeaking,
+          videoMuted: primary.videoMuted && comp.videoMuted,
+        });
+        companionsByUid.delete(uid);
+      } else {
+        merged.push(primary);
+      }
+    }
+
+    for (const comp of companionsByUid.values()) {
+      merged.push({
+        ...comp,
+        name: comp.name.replace(/\s*\(AllyMember\)\s*$/i, '').trim() || 'Success Allies Member',
+      });
+    }
+    return merged;
+  }, [currentUser.uid, remoteTiles]);
   const activeScreenShareTile = remoteTiles.find((t) => Boolean(t.screenTrack));
   const activeScreenPresenterName = activeScreenShareTile
     ? activeScreenShareTile.name.replace(/\s*\(AllyMember\)\s*$/i, '').trim()
@@ -3616,6 +3773,8 @@ export function ConnectLiveRoom({
     activeScreenShareTile &&
       activeScreenShareTile.identity === `${currentUser.uid}__allymember`
   );
+  const effectiveMicLive =
+    micOwnership.owner === 'ally_member' ? !companionMicMuted && !localHold : micOn && !localHold;
   const roomMessages = chatMessages.filter((c) => c.meetingId === meeting.meetingId);
   const activeSpeakerTile = visibleRemoteTiles.find((t) => t.isSpeaking && !t.audioMuted);
   const myQualityBadge = tierDisplayStyle(localAudioDiag.tier);
@@ -4097,6 +4256,21 @@ export function ConnectLiveRoom({
             />
             <span>Join in Audio-Only mode (keep camera turned off to save mobile data)</span>
           </label>
+
+          {screenShareSupport.isAndroid && (
+            <label className="flex items-start gap-2 text-xs pt-1 cursor-pointer text-[#14231B] dark:text-[#EAF2EC]">
+              <input
+                type="checkbox"
+                checked={allyHostEnabled}
+                onChange={(e) => setAllyHostEnabled(e.target.checked)}
+                className="accent-[#0E6B38] mt-0.5"
+              />
+              <span>
+                <strong>Use AllyMember in the background for lock-screen &amp; PiP protection</strong>{' '}
+                (optional — always join right here on the website. If AllyMember isn&apos;t installed or updated yet, you will still join smoothly in Chrome.)
+              </span>
+            </label>
+          )}
         </div>
 
         {roomError && (
@@ -4120,6 +4294,44 @@ export function ConnectLiveRoom({
               if (!joinGate.allowed) {
                 setRoomError(joinGate.message);
                 return;
+              }
+              if (screenShareSupport.isAndroid && allyHostEnabled) {
+                const preCanShare =
+                  isChairOrAdmin ||
+                  isSecretary ||
+                  currentUser.role === 'treasurer' ||
+                  currentUser.role === 'assistant_treasurer' ||
+                  Boolean(meeting.allowMemberScreenShare) ||
+                  Boolean(meeting.allowedPresenterUids?.includes(currentUser.uid));
+                void openAllyMemberNativeHostBridge({
+                  meetingId: meeting.meetingId,
+                  meetingTitle: meeting.title,
+                  roomName: meeting.roomName || meeting.meetingId,
+                  joinUrl: meeting.joinUrl,
+                  memberUid: currentUser.uid,
+                  memberCode: currentUser.memberCode,
+                  memberName: currentUser.displayName,
+                  role: currentUser.role,
+                  audioEnabled: true,
+                  audioOnly: joinAudioOnly,
+                  canScreenShare: preCanShare,
+                  savaConsent: aiChoice === 'granted',
+                  savaActive: savaRecordingActive,
+                  memberAvatarUrl: avatarByUid.get(currentUser.uid),
+                  presenterAvatarUrl: avatarByUid.get(meeting.createdByUid || currentUser.uid),
+                }).then((res) => {
+                  if (res.launched) {
+                    const msg =
+                      'AllyMember started in translucent background — phone lock & PiP protection active while this website controls the meeting.';
+                    setAudioAssistStatus(msg);
+                    setStatusNotice(msg);
+                  } else {
+                    const msg =
+                      'Joined smoothly in Chrome with built-in audio, mic & screen-lock protection. (Update AllyMember anytime for extra background PiP protection.)';
+                    setAudioAssistStatus(msg);
+                    setStatusNotice(msg);
+                  }
+                });
               }
               setConsentConfirmed(true);
               void connectToRoom(joinAudioOnly);
@@ -4173,7 +4385,7 @@ export function ConnectLiveRoom({
           const effectiveVol = computeEffectivePlaybackVolume({
             masterVolume,
             participantVolume: participantVolumes[desc.participantIdentity] ?? 1.0,
-            localHold,
+            localHold: localHold || micOwnership.owner === 'ally_member',
             participantLocallyMuted: Boolean(participantLocalMutes[desc.participantIdentity]),
             autoLevelMultiplier: speakerLevelBalance.multipliers[desc.participantIdentity] ?? 1.0,
           });
@@ -4183,7 +4395,11 @@ export function ConnectLiveRoom({
               track={desc.track}
               participantIdentity={desc.participantIdentity}
               sinkId={selectedSinkId}
-              muted={localHold || Boolean(participantLocalMutes[desc.participantIdentity])}
+              muted={
+                localHold ||
+                micOwnership.owner === 'ally_member' ||
+                Boolean(participantLocalMutes[desc.participantIdentity])
+              }
               volume={effectiveVol}
               onPlaybackBlocked={handlePlaybackBlockedCb}
               onRegisterElement={registerAudioElement}
@@ -4444,13 +4660,13 @@ export function ConnectLiveRoom({
         </div>
       )}
 
-      {/* AllyMember Single-Mic Ownership Guard Banner */}
+      {/* AllyMember Native Host & Single-Mic Ownership Guard Banner */}
       {micOwnership.owner === 'ally_member' && (
         <div className="px-4 py-2 bg-emerald-950/85 border-b border-emerald-600/50 text-emerald-100 text-xs flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 font-semibold">
             <Smartphone className="w-4 h-4 text-[#6EE7A0] shrink-0" />
             <span>
-              AllyMember app holds microphone ownership — browser mic paused to prevent duplicate audio.
+              AllyMember is hosting audio &amp; screen-lock protection in translucent background — use website buttons below to control mic, screen share, or leave.
             </span>
           </div>
           <button
@@ -4458,7 +4674,7 @@ export function ConnectLiveRoom({
             onClick={() => void handleReclaimBrowserMic()}
             className="px-3 py-1 rounded-lg bg-[#0E6B38] hover:bg-[#0B572D] text-white font-bold cursor-pointer"
           >
-            Use Browser Mic Here
+            Switch Audio to Browser
           </button>
         </div>
       )}
@@ -5518,13 +5734,13 @@ export function ConnectLiveRoom({
           type="button"
           onClick={() => void handleToggleMic()}
           className={`inline-flex items-center gap-1.5 px-3.5 py-2.5 min-h-[46px] rounded-xl text-xs font-bold cursor-pointer ${
-            micOn && !localHold
+            effectiveMicLive
               ? 'bg-[#1E3125] hover:bg-[#274030] text-white'
               : 'bg-red-600 hover:bg-red-700 text-white'
           }`}
         >
-          {micOn && !localHold ? <Mic className="w-4 h-4" /> : <MicOff className="w-4 h-4" />}
-          <span>{micOn && !localHold ? 'Mute' : 'Unmute'}</span>
+          {effectiveMicLive ? <Mic className="w-4 h-4" /> : <MicOff className="w-4 h-4" />}
+          <span>{effectiveMicLive ? 'Mute' : 'Unmute'}</span>
         </button>
 
         <button

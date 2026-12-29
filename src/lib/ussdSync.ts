@@ -18,6 +18,7 @@ import {
   normalizeEffectiveGroupConfig,
   OFFICIAL_LOAN_ACTIVATION_DATE_ISO,
 } from './accounting';
+import { computeSavaSixMonthSmsLoanRating } from './loanScoringEngine';
 import type {
   AttendanceCheckInRecord,
   ContributionRecord,
@@ -223,11 +224,20 @@ export function buildMemberUssdProfileSummary(params: {
     asOfDateIso: asOf,
   });
 
+  // Unified SAVA 100-point credit rating (strictly ledger-only here so officers reading
+  // ussdProfile/summary never see private SMS telemetry; keeps USSD and Portal aligned).
+  const unifiedRating = computeSavaSixMonthSmsLoanRating({
+    baseAssessment: assessment,
+    smsAssessment: null,
+    groupConfig: effectiveConfig,
+    asOfDateIso: asOf,
+  });
+
   // Strict business rule: loans are NOT issued before 26 October 2027 (anniversary gate).
   const isProgrammeOpen = isLoanProgrammeOpenOnDate(asOf);
   const enforcedLoanLimit =
-    isProgrammeOpen && assessment.isLoanProgrammeActive
-      ? Math.max(0, Math.floor(assessment.currentAvailableLoanLimitKes))
+    isProgrammeOpen && unifiedRating.loanDisbursementEnabled
+      ? Math.max(0, Math.floor(unifiedRating.currentAvailableLoanLimitKes))
       : 0;
 
   const savingsBalance = Math.max(0, roundKes(summary.individualSavingsBalanceKes));
@@ -316,7 +326,7 @@ export function buildMemberUssdProfileSummary(params: {
         loanHistory: boundedHistory,
       };
 
-  const loanRatingScore = Math.max(0, Math.min(100, Math.round(assessment.rating.totalScore)));
+  const loanRatingScore = Math.max(0, Math.min(100, Math.round(unifiedRating.combinedRatingOutOf100)));
   const loanRating = classifyLoanRatingStatus({
     score: loanRatingScore,
     isLoanProgrammeActive: isProgrammeOpen,
@@ -327,7 +337,7 @@ export function buildMemberUssdProfileSummary(params: {
     loanActivationDateIso: OFFICIAL_LOAN_ACTIVATION_DATE_ISO,
     weeklyContributionKes: effectiveConfig.weeklyContributionKes || USSD_DEFAULT_WEEKLY_CONTRIBUTION_KES,
     netFinesOwedKes,
-    futureEstimatedLoanLimit: assessment.recommendedCeilingKes,
+    futureEstimatedLoanLimit: unifiedRating.futureEstimatedLoanEligibilityKes,
     currentLoanLimit: enforcedLoanLimit,
   });
 
@@ -345,7 +355,7 @@ export function buildMemberUssdProfileSummary(params: {
     loanRating,
     loanRatingScore,
     loanLimit: enforcedLoanLimit,
-    futureEstimatedLoanLimit: Math.max(0, Math.floor(assessment.recommendedCeilingKes)),
+    futureEstimatedLoanLimit: Math.max(0, Math.floor(unifiedRating.futureEstimatedLoanEligibilityKes)),
     isLoanProgrammeActive: isProgrammeOpen,
     loanActivationDateIso: OFFICIAL_LOAN_ACTIVATION_DATE_ISO,
     loanLimitInstructions,

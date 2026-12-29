@@ -1407,7 +1407,7 @@ service cloud.firestore {
         data.isCustomAmount is bool &&
         data.mpesaReference is string && data.mpesaReference.size() <= 40 &&
         data.notes is string && data.notes.size() <= 240 &&
-        data.ussdCode in ['*254*26#', '#2026#'] &&
+        data.ussdCode in ['202626', '#2026#', '*254*26#'] &&
         data.source == 'ally_member_ussd' &&
         data.status in ['pending_verification', 'verified', 'rejected'] &&
         data.reviewedByUid is string && data.reviewedByUid.size() <= 128 &&
@@ -1439,7 +1439,7 @@ service cloud.firestore {
         data.repaymentPeriodMonths is number && data.repaymentPeriodMonths >= 1 && data.repaymentPeriodMonths <= 12 &&
         data.interestRatePercent is number && data.interestRatePercent >= 0 && data.interestRatePercent <= 20 &&
         data.purpose is string && data.purpose.size() >= 1 && data.purpose.size() <= 240 &&
-        data.ussdCode in ['*254*26#', '#2026#'] &&
+        data.ussdCode in ['202626', '#2026#', '*254*26#'] &&
         data.source == 'ally_member_ussd' &&
         data.status in ['pending_committee_review', 'approved', 'rejected'] &&
         isValidDateString(data.loanActivationDateIso, 10, 10) &&
@@ -2900,7 +2900,7 @@ service cloud.firestore {
     match /smsDispatchLogs/{dispatchId} {
       allow get: if isValidId(dispatchId) && (
         isOfficer() ||
-        (isApprovedUser() && existing().memberUid == request.auth.uid)
+        (isApprovedUser() && (resource == null || existing().memberUid == request.auth.uid))
       );
       allow list: if isOfficer();
 

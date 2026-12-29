@@ -15,6 +15,7 @@ import {
   FileText,
   Landmark,
   QrCode,
+  Receipt,
   RotateCcw,
   Search,
   Share2,
@@ -50,6 +51,7 @@ import type {
   UserAccount,
 } from '../types/portal';
 import { DeliveryLogViewer } from './DeliveryLogViewer';
+import { MobileRecordCard, PortalEmptyState, StatusIndicator } from './PortalUI';
 import {
   assessMemberLoanCapacity,
   computeGroupFinancialReport,
@@ -58,6 +60,7 @@ import {
   computeMonthlyContributionMatrix,
   computeWeeklyContributionStatus,
   formatKes,
+  formatPortalDateEat,
   getTodayNairobiIso,
   getUnlinkedContributionTransactions,
   getWeekInfo,
@@ -249,6 +252,7 @@ export function TreasurerWorkspace({
   const [revTarget, setRevTarget] = useState<LedgerTransaction | null>(null);
   const [revReason, setRevReason] = useState('');
   const [revBusy, setRevBusy] = useState(false);
+  const [revErr, setRevErr] = useState('');
 
   // Loan Assessment, Disbursement, Recovery & Clearance State
   const [loanActionMsg, setLoanActionMsg] = useState('');
@@ -1291,6 +1295,7 @@ export function TreasurerWorkspace({
         processingStatus: submissionStatus,
         sourceApp: 'website_sms_import',
         actor: currentUser,
+        groupConfig,
       });
       setSmsInput('');
       setSubMsg(
@@ -1653,6 +1658,7 @@ export function TreasurerWorkspace({
     e.preventDefault();
     if (!revTarget || revReason.trim().length < 3) return;
     setRevBusy(true);
+    setRevErr('');
     try {
       const linkedContrib = revTarget.receiptNumber
         ? contributions.find(
@@ -1685,6 +1691,9 @@ export function TreasurerWorkspace({
       });
       setRevTarget(null);
       setRevReason('');
+      setRevErr('');
+    } catch (err) {
+      setRevErr(err instanceof Error ? err.message : 'Unable to post reversal entry.');
     } finally {
       setRevBusy(false);
     }
@@ -3186,54 +3195,125 @@ export function TreasurerWorkspace({
                 Recent Contributions &amp; Issued Receipts ({contributions.length})
               </h2>
             {contributions.length === 0 ? (
-              <p className="text-xs text-[#4B5E52] dark:text-[#9DB0A2] py-8 text-center border border-dashed border-[#DCE5DC] dark:border-[#2A3D30] rounded-lg">
-                No contributions posted yet. Verified payments from AllyMember &amp; Allies Treasurer appear here automatically.
-              </p>
+              <PortalEmptyState
+                icon={Receipt}
+                title="No contributions posted yet"
+                description="Verified payments from AllyMember and Allies Treasurer appear here automatically with digital receipts."
+              />
             ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full text-left border-collapse text-xs">
-                  <thead>
-                    <tr className="border-b border-[#DCE5DC] dark:border-[#2A3D30] text-[#4B5E52] dark:text-[#9DB0A2]">
-                      <th className="py-2 pr-3">Date</th>
-                      <th className="py-2 pr-3">Member</th>
-                      <th className="py-2 pr-3">Receipt</th>
-                      <th className="py-2 pr-3 text-right">Growth / Savings</th>
-                      <th className="py-2 text-right">Actions</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-[#DCE5DC] dark:divide-[#2A3D30]">
-                    {contributions.map((c) => {
-                      const rcp = receipts.find((r) => r.receiptNumber === c.receiptNumber);
-                      const waText = [
-                        `*SUCCESS ALLIES RECEIPT*`,
-                        `Receipt: ${c.receiptNumber} (${c.status})`,
-                        `Member: ${c.memberName}`,
-                        `Date: ${c.weekDate} · Ref: ${c.referenceCode}`,
-                        `Total: ${formatKes(c.totalAmountKes)}`,
-                        `Savings (${groupConfig.savingsPercentage}%): ${formatKes(c.savingsAllocationKes)}`,
-                        `Growth (${groupConfig.growthPercentage}%): ${formatKes(c.growthAllocationKes)}`,
-                        `Manual record · ${c.storageAccountLabel}`,
-                      ].join('\n');
-
-                      return (
-                        <tr key={c.id} className="hover:bg-[#FAFAF8] dark:hover:bg-[#1E3125]">
-                          <td className="py-2.5 pr-3 font-mono-num whitespace-nowrap text-[#14231B] dark:text-[#EAF2EC]">
-                            {c.weekDate}
-                          </td>
-                          <td className="py-2.5 pr-3 font-medium text-[#14231B] dark:text-[#EAF2EC]">
-                            {c.memberName}
-                            {c.status === 'reversed' && (
-                              <span className="ml-1.5 text-[11px] text-red-700 dark:text-red-400">
-                                (reversed)
-                              </span>
+              <>
+                <div className="md:hidden divide-y divide-[#DCE5DC] dark:divide-[#2A3D30]">
+                  {contributions.map((c) => {
+                    const rcp = receipts.find((r) => r.receiptNumber === c.receiptNumber);
+                    const waText = [
+                      `*SUCCESS ALLIES RECEIPT*`,
+                      `Receipt: ${c.receiptNumber} (${c.status})`,
+                      `Member: ${c.memberName}`,
+                      `Date: ${c.weekDate} · Ref: ${c.referenceCode}`,
+                      `Total: ${formatKes(c.totalAmountKes)}`,
+                      `Savings (${groupConfig.savingsPercentage}%): ${formatKes(c.savingsAllocationKes)}`,
+                      `Growth (${groupConfig.growthPercentage}%): ${formatKes(c.growthAllocationKes)}`,
+                      `Manual record · ${c.storageAccountLabel}`,
+                    ].join('\n');
+                    return (
+                      <MobileRecordCard
+                        key={c.id}
+                        title={c.memberName}
+                        subtitle={`${formatPortalDateEat(c.weekDate)} · ${c.receiptNumber}`}
+                        amount={formatKes(c.totalAmountKes)}
+                        status={
+                          <StatusIndicator
+                            tone={c.status === 'reversed' ? 'rose' : 'emerald'}
+                            label={c.status === 'reversed' ? 'Reversed' : 'Posted'}
+                          />
+                        }
+                        meta={
+                          <span>
+                            Growth: <span className="font-mono-num">{formatKes(c.growthAllocationKes)}</span> · Savings:{' '}
+                            <span className="font-mono-num">{formatKes(c.savingsAllocationKes)}</span>
+                          </span>
+                        }
+                        actions={
+                          <>
+                            {rcp && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => setPreviewReceiptModal(rcp)}
+                                  className="inline-flex items-center gap-1 text-xs text-[#0E6B38] dark:text-[#6EE7A0] font-semibold cursor-pointer min-h-[36px]"
+                                >
+                                  <QrCode className="w-3.5 h-3.5" />
+                                  QR / Seal
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => void exportReceiptPdf(rcp)}
+                                  className="inline-flex items-center gap-1 text-xs text-[#0E6B38] dark:text-[#6EE7A0] font-semibold cursor-pointer min-h-[36px]"
+                                >
+                                  <Download className="w-3.5 h-3.5" />
+                                  PDF
+                                </button>
+                              </>
                             )}
-                          </td>
-                          <td className="py-2.5 pr-3 font-mono-num whitespace-nowrap text-[#4B5E52] dark:text-[#9DB0A2]">
-                            {c.receiptNumber}
-                          </td>
-                          <td className="py-2.5 pr-3 text-right font-mono-num whitespace-nowrap text-[#14231B] dark:text-[#EAF2EC]">
-                            {formatKes(c.growthAllocationKes)} / {formatKes(c.savingsAllocationKes)}
-                          </td>
+                            <a
+                              href={getWhatsAppShareUrl(waText)}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 text-xs text-[#A56D0A] dark:text-[#FBBF24] font-semibold min-h-[36px]"
+                            >
+                              <Share2 className="w-3.5 h-3.5" />
+                              WhatsApp
+                            </a>
+                          </>
+                        }
+                      />
+                    );
+                  })}
+                </div>
+                <div className="hidden md:block overflow-x-auto">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr className="border-b border-[#DCE5DC] dark:border-[#2A3D30] text-[#4B5E52] dark:text-[#9DB0A2]">
+                        <th className="py-2 pr-3 font-semibold">Date</th>
+                        <th className="py-2 pr-3 font-semibold">Member</th>
+                        <th className="py-2 pr-3 font-semibold">Receipt</th>
+                        <th className="py-2 pr-3 text-right font-semibold">Growth / Savings</th>
+                        <th className="py-2 text-right font-semibold">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#DCE5DC] dark:divide-[#2A3D30]">
+                      {contributions.map((c) => {
+                        const rcp = receipts.find((r) => r.receiptNumber === c.receiptNumber);
+                        const waText = [
+                          `*SUCCESS ALLIES RECEIPT*`,
+                          `Receipt: ${c.receiptNumber} (${c.status})`,
+                          `Member: ${c.memberName}`,
+                          `Date: ${c.weekDate} · Ref: ${c.referenceCode}`,
+                          `Total: ${formatKes(c.totalAmountKes)}`,
+                          `Savings (${groupConfig.savingsPercentage}%): ${formatKes(c.savingsAllocationKes)}`,
+                          `Growth (${groupConfig.growthPercentage}%): ${formatKes(c.growthAllocationKes)}`,
+                          `Manual record · ${c.storageAccountLabel}`,
+                        ].join('\n');
+
+                        return (
+                          <tr key={c.id} className="hover:bg-[#FAFAF8] dark:hover:bg-[#1E3125]">
+                            <td className="py-2.5 pr-3 font-mono-num whitespace-nowrap text-[#14231B] dark:text-[#EAF2EC]">
+                              {formatPortalDateEat(c.weekDate)}
+                            </td>
+                            <td className="py-2.5 pr-3 font-medium text-[#14231B] dark:text-[#EAF2EC]">
+                              <div className="flex items-center gap-2">
+                                <span>{c.memberName}</span>
+                                {c.status === 'reversed' && (
+                                  <StatusIndicator tone="rose" label="Reversed" />
+                                )}
+                              </div>
+                            </td>
+                            <td className="py-2.5 pr-3 font-mono-num whitespace-nowrap text-[#4B5E52] dark:text-[#9DB0A2]">
+                              {c.receiptNumber}
+                            </td>
+                            <td className="py-2.5 pr-3 text-right font-mono-num whitespace-nowrap text-[#14231B] dark:text-[#EAF2EC]">
+                              {formatKes(c.growthAllocationKes)} / {formatKes(c.savingsAllocationKes)}
+                            </td>
                           <td className="py-2.5 text-right whitespace-nowrap">
                             <div className="inline-flex items-center gap-3">
                               {rcp && (
@@ -3273,6 +3353,7 @@ export function TreasurerWorkspace({
                   </tbody>
                 </table>
               </div>
+              </>
             )}
           </div>
           </div>
@@ -4532,6 +4613,11 @@ export function TreasurerWorkspace({
                   placeholder="Enter audit reason for reversal..."
                   className="w-full px-3 py-2 rounded border border-amber-300 dark:border-amber-800 bg-white dark:bg-[#121F17] text-[#14231B] dark:text-[#EAF2EC] text-xs"
                 />
+                {revErr && (
+                  <div className="p-2 rounded bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/60 text-[11px] text-red-800 dark:text-red-200">
+                    {revErr}
+                  </div>
+                )}
                 <div className="flex gap-2">
                   <button
                     type="submit"
@@ -4542,7 +4628,10 @@ export function TreasurerWorkspace({
                   </button>
                   <button
                     type="button"
-                    onClick={() => setRevTarget(null)}
+                    onClick={() => {
+                      setRevTarget(null);
+                      setRevErr('');
+                    }}
                     className="px-3 py-2 min-h-[38px] rounded border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#121F17] text-[#14231B] dark:text-[#EAF2EC] text-xs font-semibold cursor-pointer"
                   >
                     Cancel
@@ -5328,6 +5417,8 @@ export function TreasurerWorkspace({
                           disabled={busy}
                           onClick={async () => {
                             setLoanBusyId(id);
+                            setLoanActionErr('');
+                            setLoanActionMsg('');
                             try {
                               await recordOverdueFollowUp({
                                 loan: l,
@@ -5337,6 +5428,12 @@ export function TreasurerWorkspace({
                                 actor: currentUser,
                               });
                               setLoanActionMsg(`Follow-up decision saved for ${l.memberName}.`);
+                            } catch (err) {
+                              setLoanActionErr(
+                                err instanceof Error
+                                  ? err.message
+                                  : 'Unable to save overdue follow-up decision.'
+                              );
                             } finally {
                               setLoanBusyId('');
                             }

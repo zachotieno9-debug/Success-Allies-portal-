@@ -192,9 +192,11 @@ export function SavaSmsDispatchPanel({
     setDraftingWithSava(true);
 
     const apiBase = (
-      typeof import.meta !== 'undefined' && typeof import.meta.env?.VITE_CONNECT_API_BASE === 'string'
+      typeof import.meta !== 'undefined' &&
+      typeof import.meta.env?.VITE_CONNECT_API_BASE === 'string' &&
+      import.meta.env.VITE_CONNECT_API_BASE.trim()
         ? import.meta.env.VITE_CONNECT_API_BASE
-        : ''
+        : 'https://success-allies-portal-8.onrender.com'
     ).replace(/\/+$/, '');
 
     try {

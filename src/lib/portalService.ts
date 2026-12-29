@@ -3,6 +3,7 @@ import {
   doc,
   getDoc,
   getDocs,
+  onSnapshot,
   query,
   runTransaction,
   serverTimestamp,
@@ -11,6 +12,7 @@ import {
   where,
   writeBatch,
   type DocumentReference,
+  type Unsubscribe,
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from './firebase';
 import {
@@ -1170,11 +1172,16 @@ export async function autoScheduleWeeklyMeetings(params: {
     const deterministicRef = doc(
       db,
       'meetings',
-      approved2027Slot ? `monday_2027_${mondayIso}` : `monday_mtg_${mondayIso}`
+      approved2027Slot ? `monday_${mondayIso.slice(0, 4)}_${mondayIso}` : `monday_mtg_${mondayIso}`
     );
     try {
       const existingDoc = await getDoc(deterministicRef);
       if (existingDoc.exists()) continue;
+      if (approved2027Slot && mondayIso.slice(0, 4) !== '2027') {
+        const legacyRef = doc(db, 'meetings', `monday_2027_${mondayIso}`);
+        const legacyDoc = await getDoc(legacyRef);
+        if (legacyDoc.exists()) continue;
+      }
     } catch {
       // Proceed cleanly
     }
@@ -4621,7 +4628,7 @@ export async function saveOfficialContacts(
 const configuredApkUrl = ((typeof import.meta !== 'undefined' && import.meta.env?.VITE_ALLY_MEMBER_APK_URL) || '').trim();
 export const ALLY_MEMBER_APK_URL =
   configuredApkUrl ||
-  'https://github.com/zachotieno9-debug/Success-allies-apps/releases/download/v1.3.1/AllyMember.apk';
+  'https://github.com/zachotieno9-debug/Success-allies-apps/releases/download/v1.3.2/AllyMember.apk';
 
 export function isAllyMemberApkConfigured(): boolean {
   return ALLY_MEMBER_APK_URL.startsWith('https://');
@@ -6435,6 +6442,29 @@ export async function getOwnPrivateLoanAssessment(
   } catch {
     return null;
   }
+}
+
+/**
+ * Real-time owner-only listener on /users/{uid}/private/loanAssessment so 6-month
+ * SMS financial summaries pushed by AllyMember update the website SAVA loan system instantly.
+ */
+export function subscribeOwnPrivateLoanAssessment(
+  uid: string,
+  onData: (record: LoanAssessmentRecord | null) => void,
+  onError?: (err: unknown) => void
+): Unsubscribe {
+  if (!uid) return () => {};
+  return onSnapshot(
+    doc(db, 'users', uid, 'private', 'loanAssessment'),
+    (snap) => {
+      if (!snap.exists()) {
+        onData(null);
+        return;
+      }
+      onData({ id: snap.id, ...(snap.data() as Omit<LoanAssessmentRecord, 'id'>) });
+    },
+    (err) => onError?.(err)
+  );
 }
 
 export async function saveOwnPrivateLoanAssessment(params: {

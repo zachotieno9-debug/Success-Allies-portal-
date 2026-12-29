@@ -61,12 +61,19 @@ import {
   computeMemberFinancialSummary,
   evaluateLoanEligibility,
   formatKes,
+  formatPortalDateEat,
   getWhatsAppShareUrl,
   REPAYMENT_FREQUENCIES,
   REPAYMENT_INCOME_SOURCES,
   simulateReducingBalanceSchedule,
   WAITING_PERIOD_POLICY_MESSAGE,
 } from '../lib/accounting';
+import {
+  CollapsibleSection,
+  MobileRecordCard,
+  PortalEmptyState,
+  StatusIndicator,
+} from './PortalUI';
 import {
   buildMondayReminderIcs,
   getExpectedPenaltyForPhase,
@@ -91,15 +98,21 @@ import {
   markExternalAppLaunchWindow,
   resubmitClarifiedLoan,
   saveOwnPrivateLoanAssessment,
+  subscribeOwnPrivateLoanAssessment,
   queueLoanQualificationSms,
   submitMeetingResponse,
   submitPaymentMpesaCode,
   submitSelfAttendanceCheckIn,
   updatePaymentRequestUssdStatus,
 } from '../lib/portalService';
+import { dedupeMeetingsByDate } from '../lib/fortnightly2027Calendar';
 import {
-  assistedUssdPaymentProvider,
+  clearActivePaymentSession,
+  detectUntrustedBrowserPaymentQueryOverrides,
+  getActivePaymentProvider,
   PAYMENT_PREPARING_MESSAGE,
+  readActivePaymentSession,
+  saveActivePaymentSession,
 } from '../lib/paymentProviders';
 import { MemberAvatar } from './MemberAvatar';
 import {
@@ -108,6 +121,10 @@ import {
   GROUP_ONE_YEAR_ANNIVERSARY_ISO,
   SMS_COLLECTION_START_ISO,
 } from '../lib/loanScoringEngine';
+import {
+  getNextFortnightlyMeetingDateIso,
+  isScheduledMeetingMonday,
+} from '../lib/fortnightly2027Calendar';
 import {
   findReusableOpenPaymentRequest,
   PAYMENT_PATIENCE_NOTICE_MESSAGE,
@@ -278,11 +295,23 @@ export function MemberWorkspace({
   const [copiedField, setCopiedField] = useState<'phone' | 'amount' | null>(null);
   const [localPayStartByReqId, setLocalPayStartByReqId] = useState<Record<string, number>>({});
   const [payNowMs, setPayNowMs] = useState<number>(() => Date.now());
+  const [wasBackgroundedDuringPay, setWasBackgroundedDuringPay] = useState(false);
   const [quickWeeklyReqId, setQuickWeeklyReqId] = useState<string>(() =>
     generatePaymentRequestId()
   );
+  const [quickWeeklyCreatedIso, setQuickWeeklyCreatedIso] = useState<string>(() =>
+    new Date().toISOString()
+  );
   const [modalDraftReqId, setModalDraftReqId] = useState<string>(() =>
     generatePaymentRequestId()
+  );
+  const [modalDraftCreatedIso, setModalDraftCreatedIso] = useState<string>(() =>
+    new Date().toISOString()
+  );
+  const activePaymentProvider = useMemo(() => getActivePaymentProvider(), []);
+  const untrustedPaymentQueryFlags = useMemo(
+    () => detectUntrustedBrowserPaymentQueryOverrides(),
+    []
   );
   const [allyMemberStatus, setAllyMemberStatus] = useState<CompanionAppStatus>(() =>
     evaluateCompanionAppStatus({
@@ -307,18 +336,31 @@ export function MemberWorkspace({
   const [smsVaultMsg, setSmsVaultMsg] = useState('');
   const [smsVaultErr, setSmsVaultErr] = useState('');
   const [savaAiAnalysis, setSavaAiAnalysis] = useState('');
+  const [savaBehaviourResult, setSavaBehaviourResult] = useState<{
+    paymentBehaviourProfile: string;
+    riskLevel: string;
+    recommendedMaxPostUnlockKes: number;
+    currentAvailableLoanLimitKes: number;
+    safeMonthlyInstallmentKes: number;
+    multiplierRationale: string;
+    behaviouralSignals: string[];
+    sixMonthActionPlan: string[];
+    analysisSource: 'gemini_live' | 'deterministic_fallback';
+    model: string;
+    aiStatus: 'gemini_live' | 'deterministic_fallback' | 'quota_limited';
+    aiNote?: string;
+  } | null>(null);
   const [coachingLang, setCoachingLang] = useState<SavaCoachingLanguage>('en');
   const [smsDeclaredIncomeBand, setSmsDeclaredIncomeBand] = useState('');
   const [smsDispatchBusy, setSmsDispatchBusy] = useState(false);
   const [smsDispatchMsg, setSmsDispatchMsg] = useState('');
 
   useEffect(() => {
-    let active = true;
-    void getOwnPrivateLoanAssessment(currentUser.uid).then((docRecord) => {
-      if (!active || !docRecord) return;
+    const unsubscribe = subscribeOwnPrivateLoanAssessment(currentUser.uid, (docRecord) => {
+      if (!docRecord) return;
       setPrivateAssessment(docRecord);
       setSmsConsent(Boolean(docRecord.consentGranted));
-      if (docRecord.declaredIncomeBand) {
+      if (docRecord.declaredIncomeBand !== undefined) {
         setSmsDeclaredIncomeBand(docRecord.declaredIncomeBand);
       }
       if (docRecord.preferredExplanationLanguage) {
@@ -347,7 +389,7 @@ export function MemberWorkspace({
       }
     });
     return () => {
-      active = false;
+      unsubscribe();
     };
   }, [currentUser.uid]);
 
@@ -648,6 +690,72 @@ export function MemberWorkspace({
     return () => window.clearInterval(timer);
   }, [hasOpenPaymentRequest, localPayStartByReqId]);
 
+  // Restore active payment session if Android Chrome reloaded or returned from AllyMember / *334#
+  useEffect(() => {
+    const saved = readActivePaymentSession(currentUser.uid);
+    if (!saved) return;
+    const matched = myPaymentRequests.find((r) => r.id === saved.requestId);
+    if (
+      matched &&
+      (matched.status === 'verified' ||
+        matched.status === 'cancelled' ||
+        matched.status === 'rejected')
+    ) {
+      clearActivePaymentSession();
+      return;
+    }
+    setLocalPayStartByReqId((prev) =>
+      prev[saved.requestId] ? prev : { ...prev, [saved.requestId]: saved.startedAtMs }
+    );
+    if (!activeRequestId) {
+      setActiveRequestId(saved.requestId);
+      setPayModalOpen(true);
+    }
+    if (saved.wasBackgrounded) {
+      setWasBackgroundedDuringPay(true);
+    }
+  }, [activeRequestId, currentUser.uid, myPaymentRequests]);
+
+  // Track when Android brings AllyMember or Safaricom USSD to the foreground vs returning to the browser
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const isPaymentActive = Boolean(activeRequestId || hasOpenPaymentRequest || payModalOpen);
+    if (!isPaymentActive) return;
+
+    const handleVisibilityOrPageShow = () => {
+      if (document.visibilityState === 'hidden') {
+        setWasBackgroundedDuringPay(true);
+        if (activeRequestId) {
+          saveActivePaymentSession({
+            memberUid: currentUser.uid,
+            requestId: activeRequestId,
+            startedAtMs: localPayStartByReqId[activeRequestId] || Date.now(),
+            createdAtIso: modalDraftCreatedIso,
+            activeSubTab,
+            wasBackgrounded: true,
+          });
+        }
+      } else if (document.visibilityState === 'visible') {
+        setPayNowMs(Date.now());
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityOrPageShow);
+    window.addEventListener('pageshow', handleVisibilityOrPageShow);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityOrPageShow);
+      window.removeEventListener('pageshow', handleVisibilityOrPageShow);
+    };
+  }, [
+    activeRequestId,
+    activeSubTab,
+    currentUser.uid,
+    hasOpenPaymentRequest,
+    localPayStartByReqId,
+    modalDraftCreatedIso,
+    payModalOpen,
+  ]);
+
   const officialTreasurerName = officialContacts?.treasurerName?.trim() || 'Official Treasurer';
   const officialTreasurerPhone = resolveOfficialTreasurerPhone(officialContacts?.treasurerPhone);
 
@@ -688,6 +796,8 @@ export function MemberWorkspace({
             memberCode: currentUser.memberCode,
             memberName: currentUser.displayName,
             mode: 'background',
+            createdAtIso: quickWeeklyCreatedIso,
+            provider: activePaymentProvider.id,
           })
         : '';
     return {
@@ -698,6 +808,7 @@ export function MemberWorkspace({
       directUri,
     };
   }, [
+    activePaymentProvider.id,
     currentUser.displayName,
     currentUser.memberCode,
     currentUser.uid,
@@ -705,6 +816,7 @@ export function MemberWorkspace({
     myPaymentRequests,
     officialTreasurerName,
     officialTreasurerPhone,
+    quickWeeklyCreatedIso,
     quickWeeklyReqId,
   ]);
 
@@ -756,6 +868,8 @@ export function MemberWorkspace({
           memberCode: currentUser.memberCode,
           memberName: currentUser.displayName,
           mode: 'background',
+          createdAtIso: modalDraftCreatedIso,
+          provider: activePaymentProvider.id,
         })
       : '';
     return {
@@ -771,9 +885,11 @@ export function MemberWorkspace({
       directUri,
     };
   }, [
+    activePaymentProvider.id,
     currentUser.displayName,
     currentUser.memberCode,
     currentUser.uid,
+    modalDraftCreatedIso,
     modalDraftReqId,
     myPaymentRequests,
     officialTreasurerName,
@@ -791,9 +907,11 @@ export function MemberWorkspace({
     setPayErr('');
     setPayMsg('');
     setActiveRequestId(null);
+    setWasBackgroundedDuringPay(false);
     setMpesaCodeDraft('');
     setPayConfirmed(true);
     setModalDraftReqId(generatePaymentRequestId());
+    setModalDraftCreatedIso(new Date().toISOString());
     setPayCategory(category);
     setPayOtherFund('individual_savings');
     setPaySimSlot(0);
@@ -861,6 +979,16 @@ export function MemberWorkspace({
     const reqId = quickWeeklyPaymentMeta.reqId;
     const num = quickWeeklyPaymentMeta.weeklyAmt;
     const startedAtMs = Date.now();
+    const createdIso = quickWeeklyCreatedIso || new Date(startedAtMs).toISOString();
+    setWasBackgroundedDuringPay(false);
+    saveActivePaymentSession({
+      memberUid: currentUser.uid,
+      requestId: reqId,
+      startedAtMs,
+      createdAtIso: createdIso,
+      activeSubTab,
+      wasBackgrounded: false,
+    });
     // Keep the clicked <a href="allymember://..."> mounted and unobstructed until
     // Android Chrome / PWA finishes dispatching the custom-scheme Intent.
     markExternalAppLaunchWindow(180_000);
@@ -896,13 +1024,22 @@ export function MemberWorkspace({
         treasurerName: officialTreasurerName,
         treasurerPhone: officialTreasurerPhone,
         selectedSimSlot: 0,
-        paymentProvider: 'assisted_ussd_ally_member',
-        requestCreatedAtIso: new Date(startedAtMs).toISOString(),
+        paymentProvider: activePaymentProvider.id,
+        requestCreatedAtIso: createdIso,
         existingRequests: myPaymentRequests,
         customRequestId: reqId,
       });
       setActiveRequestId(requestId);
+      saveActivePaymentSession({
+        memberUid: currentUser.uid,
+        requestId,
+        startedAtMs,
+        createdAtIso: createdIso,
+        activeSubTab,
+        wasBackgrounded: false,
+      });
       setQuickWeeklyReqId(generatePaymentRequestId());
+      setQuickWeeklyCreatedIso(new Date().toISOString());
       setPayMsg(
         reusedExisting
           ? `${PAYMENT_PREPARING_MESSAGE} Request ${requestId} is live for AllyMember (*334# · ${formatKes(num)} to ${officialTreasurerPhone}).`
@@ -955,7 +1092,7 @@ export function MemberWorkspace({
 
     const preRequestId = modalPayMeta.reqId;
     const startedAtMs = Date.now();
-    const createdIso = new Date(startedAtMs).toISOString();
+    const createdIso = modalDraftCreatedIso || new Date(startedAtMs).toISOString();
     const allyUri =
       modalPayMeta.directUri ||
       buildAllyMemberPayUri({
@@ -971,8 +1108,18 @@ export function MemberWorkspace({
         memberName: currentUser.displayName,
         mode: 'background',
         createdAtIso: createdIso,
+        provider: activePaymentProvider.id,
       });
 
+    setWasBackgroundedDuringPay(false);
+    saveActivePaymentSession({
+      memberUid: currentUser.uid,
+      requestId: preRequestId,
+      startedAtMs,
+      createdAtIso: createdIso,
+      activeSubTab,
+      wasBackgrounded: false,
+    });
     markExternalAppLaunchWindow(180_000);
     if (!opts?.skipBrowserLaunch) {
       launchAllyMemberApp(allyUri);
@@ -1008,13 +1155,22 @@ export function MemberWorkspace({
         treasurerName: officialTreasurerName,
         treasurerPhone: officialTreasurerPhone,
         selectedSimSlot: paySimSlot,
-        paymentProvider: 'assisted_ussd_ally_member',
+        paymentProvider: activePaymentProvider.id,
         requestCreatedAtIso: createdIso,
         existingRequests: myPaymentRequests,
         customRequestId: preRequestId,
       });
       setActiveRequestId(requestId);
+      saveActivePaymentSession({
+        memberUid: currentUser.uid,
+        requestId,
+        startedAtMs,
+        createdAtIso: createdIso,
+        activeSubTab,
+        wasBackgrounded: false,
+      });
       setModalDraftReqId(generatePaymentRequestId());
+      setModalDraftCreatedIso(new Date().toISOString());
       setMpesaCodeDraft('');
       const simText = paySimSlot === 1 ? 'SIM 1' : paySimSlot === 2 ? 'SIM 2' : 'your phone SIM prompt';
       setPayMsg(
@@ -1061,6 +1217,7 @@ export function MemberWorkspace({
     setPayBusy(true);
     try {
       await cancelPaymentRequest(requestId);
+      clearActivePaymentSession();
       setPayMsg('Payment request cancelled. Nothing was posted to your ledger.');
     } catch (err) {
       setPayErr(err instanceof Error ? err.message : 'Unable to cancel payment request.');
@@ -1170,10 +1327,21 @@ export function MemberWorkspace({
     [attendanceRecords, currentUser.uid]
   );
 
-  const activeAttendanceDate =
-    upcomingMeeting?.status === 'scheduled' && upcomingMeeting.date
+  const isMeetingCheckInDayToday =
+    clockState.isMonday &&
+    clockState.isoDate >= '2027-01-04' &&
+    isScheduledMeetingMonday(clockState.mondayIso, meetings);
+
+  const nextMeetingMondayIso = useMemo(
+    () => getNextFortnightlyMeetingDateIso(clockState.isoDate),
+    [clockState.isoDate]
+  );
+
+  const activeAttendanceDate = isMeetingCheckInDayToday
+    ? clockState.isoDate
+    : upcomingMeeting?.status === 'scheduled' && upcomingMeeting.date >= '2027-01-04'
       ? upcomingMeeting.date
-      : clockState.mondayIso;
+      : nextMeetingMondayIso;
 
   const thisWeekCheckIn = useMemo(
     () =>
@@ -1791,7 +1959,10 @@ export function MemberWorkspace({
           </div>
 
           {/* Member Payment Initiation Center */}
-          <div className="bg-white dark:bg-[#18271D] border border-[#DCE5DC] dark:border-[#2A3D30] rounded-xl p-5 space-y-4">
+          <div
+            id="pay-contribution-section"
+            className="portal-card p-5 space-y-4 scroll-mt-20"
+          >
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
               <div>
                 <h2 className="font-display text-base font-bold text-[#14231B] dark:text-[#EAF2EC] flex items-center gap-2">
@@ -1813,6 +1984,12 @@ export function MemberWorkspace({
                 </button>
               )}
             </div>
+
+            {untrustedPaymentQueryFlags.length > 0 && (
+              <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 text-[11px] text-amber-900 dark:text-amber-200">
+                Security lock active: Untrusted URL parameters ({untrustedPaymentQueryFlags.join(', ')}) were ignored. Payments only route to the verified group Treasurer ({officialTreasurerPhone}).
+              </div>
+            )}
 
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
               {quickWeeklyPaymentMeta.directUri ? (
@@ -1903,16 +2080,20 @@ export function MemberWorkspace({
               <div className="space-y-1">
                 <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-[#0E6B38] dark:text-[#6EE7A0]">
                   <Clock className="w-4 h-4 shrink-0" />
-                  <span>Monday Meeting Check-In & 7:00 PM EAT Alerts</span>
+                  <span>Fortnightly Monday Meeting Check-In (From 4 Jan 2027)</span>
                   <span className="font-mono-num text-[#14231B] dark:text-[#EAF2EC]">
                     · {clockState.isoDate} · {clockState.timeFormatted}
                   </span>
                 </div>
                 <h2 className="font-display text-base font-bold text-[#14231B] dark:text-[#EAF2EC]">
-                  Meeting Date {activeAttendanceDate} (Meeting at 9:10 PM EAT)
+                  {isMeetingCheckInDayToday
+                    ? `Today is a Fortnightly Meeting Monday (${activeAttendanceDate}) — 9:10 PM EAT`
+                    : `Next Fortnightly Meeting Monday: ${activeAttendanceDate} (9:10 PM EAT)`}
                 </h2>
                 <p className="text-xs text-[#4B5E52] dark:text-[#9DB0A2]">
-                  {clockState.countdownLabel}
+                  {isMeetingCheckInDayToday
+                    ? clockState.countdownLabel
+                    : `Check-in reminders appear only on fortnightly Monday meeting days starting 4 January 2027 (every 14 days). Weekly KSh 200 contributions stay weekly.`}
                 </p>
                 <div className="flex flex-wrap items-center gap-2 pt-1">
                   {activeMeetLink && (
@@ -2020,7 +2201,7 @@ export function MemberWorkspace({
                       </div>
                     );
                   })()
-                ) : (clockState.isMonday || upcomingMeeting?.status === 'scheduled') ? (
+                ) : isMeetingCheckInDayToday ? (
                   <>
                     <button
                       type="button"
@@ -2054,15 +2235,19 @@ export function MemberWorkspace({
                     >
                       Absent with Apology
                     </button>
-                    {!clockState.isReminderActive && clockState.isMonday && (
+                    {!clockState.isReminderActive && isMeetingCheckInDayToday && (
                       <span className="text-[11px] text-[#4B5E52] dark:text-[#9DB0A2] self-center">
-                        (Check-in open all Monday · Google Meet starts at 9:00 PM EAT)
+                        (Check-in open today · Link opens at 9:00 PM EAT for 9:10 PM EAT start)
                       </span>
                     )}
                   </>
                 ) : (
                   <div className="text-xs text-[#4B5E52] dark:text-[#9DB0A2] py-2">
-                    Next meeting check-in registration opens on Monday. {clockState.countdownLabel}
+                    Check-in opens strictly on fortnightly meeting Mondays (next:{' '}
+                    <strong className="font-mono-num text-[#14231B] dark:text-[#EAF2EC]">
+                      {nextMeetingMondayIso}
+                    </strong>
+                    ). Off-week Mondays have no meeting check-in.
                   </div>
                 )}
               </div>
@@ -2292,9 +2477,11 @@ export function MemberWorkspace({
             </div>
 
             {myPaymentRequests.length === 0 ? (
-              <p className="text-xs text-[#4B5E52] dark:text-[#9DB0A2] py-5 text-center border border-dashed border-[#DCE5DC] dark:border-[#2A3D30] rounded-lg">
-                No payment requests initiated yet. Use the payment buttons above when sending money to the Treasurer.
-              </p>
+              <PortalEmptyState
+                icon={CreditCard}
+                title="No payment requests yet"
+                description="Use the payment buttons above when sending a contribution, penalty, or repayment to the Treasurer."
+              />
             ) : (
               <div className="divide-y divide-[#DCE5DC] dark:divide-[#2A3D30]">
                 {myPaymentRequests.slice(0, 12).map((req) => {
@@ -2308,7 +2495,7 @@ export function MemberWorkspace({
                     createdAtMs: req.createdAt?.toMillis?.() ?? null,
                     nowMs: payNowMs,
                   });
-                  const prepDisplay = assistedUssdPaymentProvider.describePreparation({
+                  const prepDisplay = getActivePaymentProvider(req.paymentProvider).describePreparation({
                     status: req.status,
                     ussdStatus: req.ussdStatus,
                     preparationNote: req.preparationNote,
@@ -2565,12 +2752,12 @@ export function MemberWorkspace({
                       </div>
                     )}
                   </div>
-                  {meetings.length > 1 && (
+                  {dedupeMeetingsByDate(meetings).length > 1 && (
                     <div className="space-y-1.5 text-xs">
                       <div className="font-semibold text-[#4B5E52] dark:text-[#9DB0A2]">
                         Recent Meetings
                       </div>
-                      {meetings.slice(0, 3).map((m) => (
+                      {dedupeMeetingsByDate(meetings).slice(0, 3).map((m) => (
                         <div
                           key={m.id}
                           className="flex items-center justify-between gap-2 py-1 border-b border-[#DCE5DC] dark:border-[#2A3D30] last:border-b-0"
@@ -2579,7 +2766,7 @@ export function MemberWorkspace({
                             {m.meetingNumber} · {m.title}
                           </span>
                           <span className="font-mono-num text-[#4B5E52] dark:text-[#9DB0A2] shrink-0">
-                            {m.date} ({m.attendeesCount} present)
+                            {formatPortalDateEat(m.date)} · {m.attendeesCount} present
                           </span>
                         </div>
                       ))}
@@ -2587,30 +2774,28 @@ export function MemberWorkspace({
                   )}
                 </div>
               ) : (
-                <p className="text-xs text-[#4B5E52] dark:text-[#9DB0A2] py-4">
-                  No meeting records scheduled yet. Check back with the Secretary.
-                </p>
+                <PortalEmptyState
+                  icon={Calendar}
+                  title="No meetings scheduled yet"
+                  description="Check back once the Secretary publishes the next fortnightly Monday sitting."
+                />
               )}
             </div>
           </div>
 
           {/* Approved Group Members & Roles (Strictly Non-PII) */}
-          <div className="bg-white dark:bg-[#18271D] border border-[#DCE5DC] dark:border-[#2A3D30] rounded-xl p-5 space-y-3">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-              <div>
-                <h2 className="font-display text-base font-bold text-[#14231B] dark:text-[#EAF2EC] flex items-center gap-2">
-                  <Users className="w-4 h-4 text-[#0E6B38] dark:text-[#6EE7A0]" />
-                  Approved Group Members &amp; Roles ({approvedGroupDirectory.length})
-                </h2>
-                <p className="text-xs text-[#4B5E52] dark:text-[#9DB0A2] mt-0.5">
-                  Verified group roster and official leadership roles. Personal phones, emails, and savings balances stay strictly private.
-                </p>
-              </div>
-            </div>
+          <CollapsibleSection
+            title="Approved Group Members & Roles"
+            badgeText={`${approvedGroupDirectory.length} members`}
+            summary="Verified roster and official leadership roles. Personal phones, emails, and savings balances stay private."
+            defaultOpen={false}
+          >
             {approvedGroupDirectory.length === 0 ? (
-              <p className="text-xs text-[#4B5E52] dark:text-[#9DB0A2] py-3">
-                Approved group members will appear here once synced.
-              </p>
+              <PortalEmptyState
+                icon={Users}
+                title="Directory syncing"
+                description="Approved group members will appear here once synced."
+              />
             ) : (
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
                 {approvedGroupDirectory.map((m) => (
@@ -2626,31 +2811,26 @@ export function MemberWorkspace({
                         {m.memberCode}
                       </div>
                     </div>
-                    <span className="px-2 py-0.5 rounded bg-white dark:bg-[#18271D] border border-[#DCE5DC] dark:border-[#2A3D30] text-[11px] font-semibold text-[#0E6B38] dark:text-[#6EE7A0] capitalize shrink-0">
+                    <span className="text-[11px] font-semibold text-[#0E6B38] dark:text-[#6EE7A0] capitalize shrink-0">
                       {m.role}
                     </span>
                   </div>
                 ))}
               </div>
             )}
-          </div>
+          </CollapsibleSection>
 
           {/* AllyMember Android App & Website PWA Companion Guide */}
-          <div className="bg-white dark:bg-[#18271D] border border-[#DCE5DC] dark:border-[#2A3D30] rounded-xl p-5 space-y-4">
+          <CollapsibleSection
+            title="AllyMember Android App & Website PWA"
+            badgeText={allyMemberStatus.latestVersionName ? `Latest ${allyMemberStatus.latestVersionName}` : undefined}
+            summary="Install the Website PWA on any device or upgrade the Android APK for *334# dual-SIM dialing and meeting alarms."
+            defaultOpen={false}
+          >
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div>
-                <h2 className="font-display text-base font-bold flex flex-wrap items-center gap-2 text-[#14231B] dark:text-[#EAF2EC]">
-                  <Smartphone className="w-4 h-4 text-[#0E6B38] dark:text-[#6EE7A0]" />
-                  <span>Install &amp; Upgrade AllyMember Android App &amp; Website PWA</span>
-                  {allyMemberStatus.latestVersionName && (
-                    <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-[#EEF4EF] dark:bg-[#223528] text-[#0E6B38] dark:text-[#6EE7A0]">
-                      Latest: {allyMemberStatus.latestVersionName}
-                    </span>
-                  )}
-                </h2>
-                <p className="text-xs text-[#4B5E52] dark:text-[#9DB0A2] mt-0.5">
-                  Use the Website PWA on any phone/desktop, or install/upgrade the native AllyMember APK on Android for deep-linked *334# dual-SIM payment dialing and native meeting alarms.
-                </p>
+              <div className="flex items-center gap-2 text-xs text-[#4B5E52] dark:text-[#9DB0A2]">
+                <Smartphone className="w-4 h-4 text-[#0E6B38] dark:text-[#6EE7A0] shrink-0" />
+                <span>Manage browser installation or check for AllyMember APK updates.</span>
               </div>
               <div className="flex flex-wrap items-center gap-2 shrink-0">
                 <PWAInstallButton variant="outline" compact />
@@ -2747,7 +2927,7 @@ export function MemberWorkspace({
                 </ul>
               </div>
             </div>
-          </div>
+          </CollapsibleSection>
         </div>
       )}
 
@@ -2773,63 +2953,86 @@ export function MemberWorkspace({
           </div>
 
           {myTransactions.length === 0 ? (
-            <div className="text-xs text-[#4B5E52] dark:text-[#9DB0A2] py-8 text-center border border-dashed border-[#DCE5DC] dark:border-[#2A3D30] rounded-lg">
-              No financial transactions posted to your ledger yet.
-            </div>
+            <PortalEmptyState
+              icon={FileText}
+              title="No ledger entries yet"
+              description="Verified contributions, penalties, and loan transactions will appear here automatically starting January 2027."
+              actionLabel="Go to Payment Center"
+              onAction={() => onChangeSubTab('overview')}
+            />
           ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse text-xs">
-                <thead>
-                  <tr className="border-b border-[#DCE5DC] dark:border-[#2A3D30] text-[#4B5E52] dark:text-[#9DB0A2]">
-                    <th className="py-2.5 pr-3 font-semibold">Date</th>
-                    <th className="py-2.5 pr-3 font-semibold">Type</th>
-                    <th className="py-2.5 pr-3 font-semibold">Description</th>
-                    <th className="py-2.5 pr-3 font-semibold">Receipt / Ref</th>
-                    <th className="py-2.5 pr-3 font-semibold">Status</th>
-                    <th className="py-2.5 text-right font-semibold">Amount (KES)</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[#DCE5DC] dark:divide-[#2A3D30]">
-                  {myTransactions.map((tx) => (
-                    <tr key={tx.id} className="hover:bg-[#FAFAF8] dark:hover:bg-[#1E3125]">
-                      <td className="py-2.5 pr-3 font-mono-num whitespace-nowrap text-[#14231B] dark:text-[#EAF2EC]">
-                        {tx.transactionDate}
-                      </td>
-                      <td className="py-2.5 pr-3 whitespace-nowrap text-[#14231B] dark:text-[#EAF2EC]">
-                        {tx.type.replace(/_/g, ' ')}
-                      </td>
-                      <td className="py-2.5 pr-3 text-[#4B5E52] dark:text-[#9DB0A2] max-w-xs">
-                        {tx.description}
-                      </td>
-                      <td className="py-2.5 pr-3 font-mono-num whitespace-nowrap text-[#4B5E52] dark:text-[#9DB0A2]">
-                        {tx.receiptNumber || tx.referenceNumber}
-                      </td>
-                      <td className="py-2.5 pr-3 whitespace-nowrap">
-                        <span
-                          className={
-                            tx.status === 'reversed'
-                              ? 'text-red-700 dark:text-red-400'
-                              : 'text-[#0E6B38] dark:text-[#6EE7A0]'
-                          }
-                        >
-                          {tx.status}
-                        </span>
-                      </td>
-                      <td
-                        className={`py-2.5 text-right font-mono-num font-semibold whitespace-nowrap ${
-                          tx.direction === 'credit'
-                            ? 'text-[#0E6B38] dark:text-[#6EE7A0]'
-                            : 'text-red-700 dark:text-red-400'
-                        }`}
-                      >
-                        {tx.direction === 'credit' ? '+' : '-'}
-                        {formatKes(tx.amountKes)}
-                      </td>
+            <>
+              <div className="md:hidden divide-y divide-[#DCE5DC] dark:divide-[#2A3D30]">
+                {myTransactions.map((tx) => (
+                  <MobileRecordCard
+                    key={tx.id}
+                    title={tx.type.replace(/_/g, ' ')}
+                    subtitle={formatPortalDateEat(tx.transactionDate)}
+                    amount={`${tx.direction === 'credit' ? '+' : '-'}${formatKes(tx.amountKes)}`}
+                    status={
+                      <StatusIndicator
+                        tone={tx.status === 'reversed' ? 'rose' : 'emerald'}
+                        label={tx.status === 'reversed' ? 'Reversed' : 'Posted'}
+                      />
+                    }
+                    meta={
+                      <span>
+                        {tx.description} · Ref:{' '}
+                        <span className="font-mono-num">{tx.receiptNumber || tx.referenceNumber}</span>
+                      </span>
+                    }
+                  />
+                ))}
+              </div>
+              <div className="hidden md:block overflow-x-auto">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="border-b border-[#DCE5DC] dark:border-[#2A3D30] text-[#4B5E52] dark:text-[#9DB0A2]">
+                      <th className="py-2.5 pr-3 font-semibold">Date</th>
+                      <th className="py-2.5 pr-3 font-semibold">Type</th>
+                      <th className="py-2.5 pr-3 font-semibold">Description</th>
+                      <th className="py-2.5 pr-3 font-semibold">Receipt / Ref</th>
+                      <th className="py-2.5 pr-3 font-semibold">Status</th>
+                      <th className="py-2.5 text-right font-semibold">Amount (KES)</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+                  </thead>
+                  <tbody className="divide-y divide-[#DCE5DC] dark:divide-[#2A3D30]">
+                    {myTransactions.map((tx) => (
+                      <tr key={tx.id} className="hover:bg-[#FAFAF8] dark:hover:bg-[#1E3125]">
+                        <td className="py-2.5 pr-3 font-mono-num whitespace-nowrap text-[#14231B] dark:text-[#EAF2EC]">
+                          {formatPortalDateEat(tx.transactionDate)}
+                        </td>
+                        <td className="py-2.5 pr-3 whitespace-nowrap text-[#14231B] dark:text-[#EAF2EC] capitalize">
+                          {tx.type.replace(/_/g, ' ')}
+                        </td>
+                        <td className="py-2.5 pr-3 text-[#4B5E52] dark:text-[#9DB0A2] max-w-xs">
+                          {tx.description}
+                        </td>
+                        <td className="py-2.5 pr-3 font-mono-num whitespace-nowrap text-[#4B5E52] dark:text-[#9DB0A2]">
+                          {tx.receiptNumber || tx.referenceNumber}
+                        </td>
+                        <td className="py-2.5 pr-3 whitespace-nowrap">
+                          <StatusIndicator
+                            tone={tx.status === 'reversed' ? 'rose' : 'emerald'}
+                            label={tx.status === 'reversed' ? 'Reversed' : 'Posted'}
+                          />
+                        </td>
+                        <td
+                          className={`py-2.5 text-right font-mono-num font-semibold whitespace-nowrap ${
+                            tx.direction === 'credit'
+                              ? 'text-[#0E6B38] dark:text-[#6EE7A0]'
+                              : 'text-red-700 dark:text-red-400'
+                          }`}
+                        >
+                          {tx.direction === 'credit' ? '+' : '-'}
+                          {formatKes(tx.amountKes)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </>
           )}
         </div>
       )}
@@ -2979,9 +3182,10 @@ export function MemberWorkspace({
                 });
                 const apiBase = (
                   typeof import.meta !== 'undefined' &&
-                  typeof import.meta.env?.VITE_CONNECT_API_BASE === 'string'
+                  typeof import.meta.env?.VITE_CONNECT_API_BASE === 'string' &&
+                  import.meta.env.VITE_CONNECT_API_BASE.trim()
                     ? import.meta.env.VITE_CONNECT_API_BASE
-                    : ''
+                    : 'https://success-allies-portal-8.onrender.com'
                 ).replace(/\/+$/, '');
                 try {
                   const idToken = await auth.currentUser?.getIdToken();
@@ -3014,14 +3218,37 @@ export function MemberWorkspace({
                       }),
                     });
                     if (res.ok) {
-                      const json = (await res.json()) as { explanation?: string; reasoning?: string };
+                      const json = (await res.json()) as {
+                        explanation?: string;
+                        reasoning?: string;
+                        behaviourAnalysis?: {
+                          paymentBehaviourProfile: string;
+                          riskLevel: string;
+                          recommendedMaxPostUnlockKes: number;
+                          currentAvailableLoanLimitKes: number;
+                          safeMonthlyInstallmentKes: number;
+                          multiplierRationale: string;
+                          behaviouralSignals: string[];
+                          sixMonthActionPlan: string[];
+                          analysisSource: 'gemini_live' | 'deterministic_fallback';
+                          model: string;
+                          aiStatus: 'gemini_live' | 'deterministic_fallback' | 'quota_limited';
+                          aiNote?: string;
+                        };
+                      };
                       const returned = (json.explanation || json.reasoning || '').trim();
                       if (returned) {
                         reasoningText = returned;
                       }
+                      if (json.behaviourAnalysis) {
+                        setSavaBehaviourResult(json.behaviourAnalysis);
+                      }
+                    } else {
+                      setSavaBehaviourResult(null);
                     }
                   }
                 } catch {
+                  setSavaBehaviourResult(null);
                   // Deterministic tri-lingual SAVA explanation remains active offline
                 }
 
@@ -3089,6 +3316,12 @@ export function MemberWorkspace({
                 setSmsDispatchMsg(
                   docId
                     ? `Allies Dispatch SMS queued (${docId}): Status ${smsRating.loanDisbursementEnabled ? 'QUALIFIED' : 'NOT YET ELIGIBLE'} · Current Limit ${smsRating.loanDisbursementEnabled ? formatKes(smsRating.currentAvailableLoanLimitKes) : 'KSh 0.00'}.`
+                    : 'Unable to queue SMS right now. Please try again.'
+                );
+              } catch (err) {
+                setSmsDispatchMsg(
+                  err instanceof Error
+                    ? err.message
                     : 'Unable to queue SMS right now. Please try again.'
                 );
               } finally {
@@ -3289,6 +3522,45 @@ export function MemberWorkspace({
                     </div>
                   </div>
 
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
+                    <div className="p-2.5 rounded-lg bg-[#FAFAF8] dark:bg-[#132018] border border-[#DCE5DC] dark:border-[#2A3D30]">
+                      <div className="text-[#4B5E52] dark:text-[#9DB0A2]">AllyMember Sync</div>
+                      <strong className="text-[#14231B] dark:text-[#EAF2EC]">
+                        {privateAssessment?.sourceApp === 'ally_member'
+                          ? 'AllyMember Live'
+                          : privateAssessment?.sourceApp === 'website'
+                            ? 'Website Vault'
+                            : 'Not Synced Yet'}
+                      </strong>
+                    </div>
+                    <div className="p-2.5 rounded-lg bg-[#FAFAF8] dark:bg-[#132018] border border-[#DCE5DC] dark:border-[#2A3D30]">
+                      <div className="text-[#4B5E52] dark:text-[#9DB0A2]">6-Month SMS Window</div>
+                      <strong className="font-mono-num text-[#14231B] dark:text-[#EAF2EC]">
+                        {privateAssessment?.smsMonthsWithData ?? 0}/6 mo · {privateAssessment?.smsTransactionCount6m ?? 0} tx
+                      </strong>
+                    </div>
+                    <div className="p-2.5 rounded-lg bg-[#FAFAF8] dark:bg-[#132018] border border-[#DCE5DC] dark:border-[#2A3D30]">
+                      <div className="text-[#4B5E52] dark:text-[#9DB0A2]">Last Synced</div>
+                      <strong className="text-[#14231B] dark:text-[#EAF2EC] truncate block">
+                        {privateAssessment?.lastSmsSyncAtIso
+                          ? new Date(privateAssessment.lastSmsSyncAtIso).toLocaleDateString('en-KE', {
+                              day: 'numeric',
+                              month: 'short',
+                              year: 'numeric',
+                            })
+                          : 'Waiting'}
+                      </strong>
+                    </div>
+                    <div className="p-2.5 rounded-lg bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/60">
+                      <div className="text-[#8F650D] dark:text-[#FBBF24]">Active Limit Today</div>
+                      <strong className="font-mono-num text-[#14231B] dark:text-[#EAF2EC]">
+                        {smsRating.loanDisbursementEnabled
+                          ? formatKes(smsRating.currentAvailableLoanLimitKes)
+                          : 'KSh 0.00 (Locked)'}
+                      </strong>
+                    </div>
+                  </div>
+
                   <div className="flex flex-wrap items-center justify-between gap-3 p-3 rounded-lg bg-emerald-50/60 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900 text-xs">
                     <label className="flex items-start gap-2.5 cursor-pointer flex-1">
                       <input
@@ -3402,12 +3674,83 @@ export function MemberWorkspace({
                     </div>
                   </div>
 
-                  <div className="p-3.5 rounded-lg bg-[#FAFAF8] dark:bg-[#132018] border border-[#DCE5DC] dark:border-[#2A3D30] text-xs text-[#14231B] dark:text-[#EAF2EC] leading-relaxed space-y-1.5">
-                    <div className="font-semibold flex items-center gap-1.5 text-[#0E6B38] dark:text-[#6EE7A0]">
-                      <Sparkles className="w-3.5 h-3.5" />
-                      SAVA Credit Coach ({coachingLang === 'sw' ? 'Kiswahili' : coachingLang === 'sheng' ? 'Kenyan Sheng' : 'English'} · Activation: {smsRating.anniversaryUnlockDate})
+                  <div className="p-3.5 rounded-lg bg-[#FAFAF8] dark:bg-[#132018] border border-[#DCE5DC] dark:border-[#2A3D30] text-xs text-[#14231B] dark:text-[#EAF2EC] leading-relaxed space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="font-semibold flex items-center gap-1.5 text-[#0E6B38] dark:text-[#6EE7A0]">
+                        <Sparkles className="w-3.5 h-3.5" />
+                        SAVA AI Credit Coach ({coachingLang === 'sw' ? 'Kiswahili' : coachingLang === 'sheng' ? 'Kenyan Sheng' : 'English'} · Activation: {smsRating.anniversaryUnlockDate})
+                      </div>
+                      {savaBehaviourResult && (
+                        <span
+                          className={`px-2 py-0.5 rounded text-[10px] font-semibold border ${
+                            savaBehaviourResult.analysisSource === 'gemini_live'
+                              ? 'bg-emerald-50 dark:bg-emerald-950/40 text-[#0E6B38] dark:text-[#6EE7A0] border-emerald-200 dark:border-emerald-800'
+                              : 'bg-amber-50 dark:bg-amber-950/40 text-[#8F650D] dark:text-[#FBBF24] border-amber-200 dark:border-amber-800'
+                          }`}
+                        >
+                          {savaBehaviourResult.analysisSource === 'gemini_live'
+                            ? `Gemini Free Tier (${savaBehaviourResult.model})`
+                            : savaBehaviourResult.aiStatus === 'quota_limited'
+                              ? 'Quota Limited — Deterministic Fallback'
+                              : 'Deterministic Fallback'}
+                        </span>
+                      )}
                     </div>
                     <p className="whitespace-pre-wrap">{savaAiAnalysis || fallbackTriLingual}</p>
+                    {savaBehaviourResult && (
+                      <div className="pt-2 border-t border-[#DCE5DC] dark:border-[#2A3D30] space-y-2">
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-[11px]">
+                          <div className="p-2 rounded bg-white dark:bg-[#18271D] border border-[#DCE5DC] dark:border-[#2A3D30]">
+                            <div className="text-[#4B5E52] dark:text-[#9DB0A2]">Payment Behaviour</div>
+                            <strong className="text-[#14231B] dark:text-[#EAF2EC]">
+                              {savaBehaviourResult.paymentBehaviourProfile}
+                            </strong>
+                          </div>
+                          <div className="p-2 rounded bg-white dark:bg-[#18271D] border border-[#DCE5DC] dark:border-[#2A3D30]">
+                            <div className="text-[#4B5E52] dark:text-[#9DB0A2]">Risk Level</div>
+                            <strong className="text-[#14231B] dark:text-[#EAF2EC]">
+                              {savaBehaviourResult.riskLevel}
+                            </strong>
+                          </div>
+                          <div className="p-2 rounded bg-white dark:bg-[#18271D] border border-[#DCE5DC] dark:border-[#2A3D30]">
+                            <div className="text-[#4B5E52] dark:text-[#9DB0A2]">Safe Monthly Installment</div>
+                            <strong className="font-mono-num text-[#0E6B38] dark:text-[#6EE7A0]">
+                              {formatKes(savaBehaviourResult.safeMonthlyInstallmentKes)}
+                            </strong>
+                          </div>
+                        </div>
+                        <div className="text-[11px] text-[#4B5E52] dark:text-[#9DB0A2]">
+                          <strong>Limit Tier Rationale:</strong> {savaBehaviourResult.multiplierRationale}
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px]">
+                          <div className="p-2 rounded bg-white dark:bg-[#18271D] border border-[#DCE5DC] dark:border-[#2A3D30]">
+                            <div className="font-semibold text-[#14231B] dark:text-[#EAF2EC] mb-1">
+                              6-Month Behaviour Signals
+                            </div>
+                            <ul className="list-disc list-inside space-y-0.5 text-[#4B5E52] dark:text-[#9DB0A2]">
+                              {savaBehaviourResult.behaviouralSignals.map((sig, i) => (
+                                <li key={i}>{sig}</li>
+                              ))}
+                            </ul>
+                          </div>
+                          <div className="p-2 rounded bg-white dark:bg-[#18271D] border border-[#DCE5DC] dark:border-[#2A3D30]">
+                            <div className="font-semibold text-[#14231B] dark:text-[#EAF2EC] mb-1">
+                              6-Month Action Plan
+                            </div>
+                            <ul className="list-disc list-inside space-y-0.5 text-[#4B5E52] dark:text-[#9DB0A2]">
+                              {savaBehaviourResult.sixMonthActionPlan.map((step, i) => (
+                                <li key={i}>{step}</li>
+                              ))}
+                            </ul>
+                          </div>
+                        </div>
+                        {savaBehaviourResult.aiNote && (
+                          <div className="text-[10px] text-[#8F650D] dark:text-[#FBBF24]">
+                            {savaBehaviourResult.aiNote}
+                          </div>
+                        )}
+                      </div>
+                    )}
                     {smsRating.missingInfo.length > 0 && (
                       <div className="text-[11px] text-[#4B5E52] dark:text-[#9DB0A2]">
                         <strong>Missing Info:</strong> {smsRating.missingInfo.join(' ')}
@@ -3952,7 +4295,10 @@ export function MemberWorkspace({
               </div>
               <button
                 type="button"
-                onClick={() => setPayModalOpen(false)}
+                onClick={() => {
+                  clearActivePaymentSession();
+                  setPayModalOpen(false);
+                }}
                 aria-label="Close payment modal"
                 className="p-2 rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] text-[#4B5E52] dark:text-[#9DB0A2] hover:text-[#14231B] cursor-pointer"
               >
@@ -3960,6 +4306,11 @@ export function MemberWorkspace({
               </button>
             </div>
 
+            {untrustedPaymentQueryFlags.length > 0 && (
+              <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200">
+                Security lock active: Browser URL parameter overrides ({untrustedPaymentQueryFlags.join(', ')}) were blocked. Only the official Treasurer number and validated amount are used.
+              </div>
+            )}
             {payErr && (
               <div className="p-3 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/60 text-xs text-red-800 dark:text-red-200">
                 {payErr}
@@ -4389,9 +4740,9 @@ export function MemberWorkspace({
                   </div>
                 )}
 
-                {(activePaymentRequest.status === 'initiated' ||
-                  activePaymentRequest.status === 'awaiting_verification') && (() => {
-                  const prepDisplay = assistedUssdPaymentProvider.describePreparation({
+                {(() => {
+                  const activeProvider = getActivePaymentProvider(activePaymentRequest.paymentProvider);
+                  const prepDisplay = activeProvider.describePreparation({
                     status: activePaymentRequest.status,
                     ussdStatus: activePaymentRequest.ussdStatus,
                     preparationNote: activePaymentRequest.preparationNote,
@@ -4402,6 +4753,9 @@ export function MemberWorkspace({
                       : undefined,
                     nowMs: payNowMs,
                   });
+                  const canActionOpenRequest =
+                    activePaymentRequest.status === 'initiated' ||
+                    activePaymentRequest.status === 'awaiting_verification';
                   const retryUri = buildAllyMemberPayUri({
                     requestId: activePaymentRequest.id!,
                     category: activePaymentRequest.category,
@@ -4424,6 +4778,7 @@ export function MemberWorkspace({
                     memberName: activePaymentRequest.memberName,
                     mode: 'background',
                     createdAtIso: activePaymentRequest.requestCreatedAtIso,
+                    provider: activeProvider.id,
                   });
                   const boxToneClass =
                     prepDisplay.tone === 'error'
@@ -4441,12 +4796,17 @@ export function MemberWorkspace({
                           <span>{prepDisplay.headline}</span>
                         </div>
                         <span className="font-mono-num text-[10px] px-2 py-0.5 rounded bg-white/80 dark:bg-[#121F17] border border-[#DCE5DC] dark:border-[#2A3D30] text-[#14231B] dark:text-[#EAF2EC]">
-                          {prepDisplay.stage.replace(/_/g, ' ')}
+                          {prepDisplay.stageLabel}
                         </span>
                       </div>
                       <p className="text-[#4B5E52] dark:text-[#9DB0A2] leading-relaxed">
                         {prepDisplay.detail}
                       </p>
+                      {wasBackgroundedDuringPay && (
+                        <div className="px-2.5 py-1.5 rounded bg-white/80 dark:bg-[#121F17] border border-[#DCE5DC] dark:border-[#2A3D30] text-[10px] text-[#14231B] dark:text-[#EAF2EC]">
+                          Returned to Success Allies after AllyMember / Safaricom USSD moved to foreground. Live status synced from Firestore.
+                        </div>
+                      )}
                       <div className="grid grid-cols-4 gap-1 pt-1 text-[10px]">
                         <div className="px-1.5 py-1 rounded bg-white/80 dark:bg-[#121F17] border border-[#DCE5DC] dark:border-[#2A3D30] font-semibold text-[#0E6B38] dark:text-[#6EE7A0]">
                           1. Sent
@@ -4485,104 +4845,142 @@ export function MemberWorkspace({
                         <span className="font-mono-num font-semibold text-[#14231B] dark:text-[#EAF2EC]">
                           {activePaymentRequest.id}
                         </span>{' '}
-                        · Keep this page open. On Android, Safaricom&apos;s *334# PIN dialog or
-                        AllyMember&apos;s translucent helper may briefly appear while preparing
-                        payment — your dashboard remains open and updates automatically.
+                        · If Android brings AllyMember or Safaricom&apos;s *334# prompt to the foreground, your browser session is preserved and updates automatically when you return.
                       </p>
                     </div>
 
-                    <a
-                      href={retryUri}
-                      onClick={() => {
-                        markExternalAppLaunchWindow(180_000);
-                        if (activePaymentRequest.id) {
-                          const reqId = activePaymentRequest.id;
-                          const nowTs = Date.now();
-                          setLocalPayStartByReqId((prev) => ({
-                            ...prev,
-                            [reqId]: nowTs,
-                          }));
-                          setPayNowMs(nowTs);
-                          void updatePaymentRequestUssdStatus({
-                            requestId: reqId,
-                            ussdStatus: 'ussd_triggered',
-                            preparationNote: '',
-                          });
-                        }
-                      }}
-                      className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 min-h-[44px] rounded-lg bg-[#0E6B38] hover:bg-[#0B572D] text-white font-semibold text-center"
-                    >
-                      <Smartphone className="w-4 h-4 shrink-0" />
-                      {prepDisplay.showRetry
-                        ? 'Retry *334# in Background via AllyMember'
-                        : 'Dial *334# in Background via AllyMember'}
-                      <ExternalLink className="w-3.5 h-3.5 shrink-0" />
-                    </a>
-
-                    <p className="text-[11px] text-[#4B5E52] dark:text-[#9DB0A2]">
-                      Complete the transfer inside Safaricom&apos;s official M-Pesa PIN prompt on your phone.
-                      Never enter or share your M-Pesa PIN on any website.
-                    </p>
-
-                    <form onSubmit={handleSubmitMpesaCode} className="space-y-2.5 pt-2 border-t border-[#DCE5DC] dark:border-[#2A3D30]">
-                      <label className="block font-semibold text-[#14231B] dark:text-[#EAF2EC]">
-                        Submit M-Pesa Confirmation Code
-                      </label>
-                      <div className="flex flex-col sm:flex-row gap-2">
-                        <input
-                          required
-                          minLength={4}
-                          maxLength={40}
-                          value={mpesaCodeDraft}
-                          onChange={(e) => setMpesaCodeDraft(e.target.value.toUpperCase())}
-                          placeholder="e.g. UBA4X912PQ"
-                          className="flex-1 px-3 py-2.5 min-h-[44px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#121F17] text-[#14231B] dark:text-[#EAF2EC] font-mono-num uppercase"
-                        />
-                        <button
-                          type="submit"
-                          disabled={payBusy || mpesaCodeDraft.trim().length < 4}
-                          className="px-4 py-2.5 min-h-[44px] rounded-lg bg-[#0E6B38] hover:bg-[#0B572D] text-white font-semibold disabled:opacity-50 cursor-pointer shrink-0"
+                    {canActionOpenRequest ? (
+                      <>
+                        <a
+                          href={retryUri}
+                          onClick={() => {
+                            markExternalAppLaunchWindow(180_000);
+                            if (activePaymentRequest.id) {
+                              const reqId = activePaymentRequest.id;
+                              const nowTs = Date.now();
+                              setLocalPayStartByReqId((prev) => ({
+                                ...prev,
+                                [reqId]: nowTs,
+                              }));
+                              setPayNowMs(nowTs);
+                              saveActivePaymentSession({
+                                memberUid: currentUser.uid,
+                                requestId: reqId,
+                                startedAtMs: nowTs,
+                                createdAtIso: activePaymentRequest.requestCreatedAtIso || '',
+                                activeSubTab,
+                                wasBackgrounded: false,
+                              });
+                              void updatePaymentRequestUssdStatus({
+                                requestId: reqId,
+                                ussdStatus: 'ussd_triggered',
+                                preparationNote: '',
+                              });
+                            }
+                          }}
+                          className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 min-h-[44px] rounded-lg bg-[#0E6B38] hover:bg-[#0B572D] text-white font-semibold text-center"
                         >
-                          {payBusy ? 'Submitting...' : 'Submit Code'}
+                          <Smartphone className="w-4 h-4 shrink-0" />
+                          {prepDisplay.showRetry
+                            ? 'Retry *334# via AllyMember'
+                            : 'Dial *334# via AllyMember'}
+                          <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                        </a>
+
+                        <p className="text-[11px] text-[#4B5E52] dark:text-[#9DB0A2]">
+                          Complete the transfer inside Safaricom&apos;s official M-Pesa PIN prompt on your phone.
+                          Never enter or share your M-Pesa PIN on any website.
+                        </p>
+
+                        <form onSubmit={handleSubmitMpesaCode} className="space-y-2.5 pt-2 border-t border-[#DCE5DC] dark:border-[#2A3D30]">
+                          <label className="block font-semibold text-[#14231B] dark:text-[#EAF2EC]">
+                            Submit M-Pesa Confirmation Code
+                          </label>
+                          <div className="flex flex-col sm:flex-row gap-2">
+                            <input
+                              required
+                              minLength={4}
+                              maxLength={40}
+                              value={mpesaCodeDraft}
+                              onChange={(e) => setMpesaCodeDraft(e.target.value.toUpperCase())}
+                              placeholder="e.g. UBA4X912PQ"
+                              className="flex-1 px-3 py-2.5 min-h-[44px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#121F17] text-[#14231B] dark:text-[#EAF2EC] font-mono-num uppercase"
+                            />
+                            <button
+                              type="submit"
+                              disabled={payBusy || mpesaCodeDraft.trim().length < 4}
+                              className="px-4 py-2.5 min-h-[44px] rounded-lg bg-[#0E6B38] hover:bg-[#0B572D] text-white font-semibold disabled:opacity-50 cursor-pointer shrink-0"
+                            >
+                              {payBusy ? 'Submitting...' : 'Submit Code'}
+                            </button>
+                          </div>
+                        </form>
+
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
+                          <button
+                            type="button"
+                            disabled={payBusy}
+                            onClick={() => void handleCancelRequest(activePaymentRequest.id!)}
+                            className="px-3.5 py-2 min-h-[40px] rounded-lg border border-red-200 dark:border-red-900/60 text-red-700 dark:text-red-300 font-semibold hover:bg-red-50 dark:hover:bg-red-950/30 cursor-pointer disabled:opacity-50"
+                          >
+                            Cancel Payment Request
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              clearActivePaymentSession();
+                              setPayModalOpen(false);
+                            }}
+                            className="px-4 py-2 min-h-[40px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] font-semibold cursor-pointer"
+                          >
+                            Done
+                          </button>
+                        </div>
+                        <div className="pt-1 text-right">
+                          <a
+                            href="tel:*334%23"
+                            onClick={() => {
+                              markExternalAppLaunchWindow(180_000);
+                              if (activePaymentRequest.id) {
+                                const reqId = activePaymentRequest.id;
+                                setLocalPayStartByReqId((prev) => ({
+                                  ...prev,
+                                  [reqId]: prev[reqId] || Date.now(),
+                                }));
+                              }
+                            }}
+                            className="text-[11px] underline text-[#4B5E52] dark:text-[#9DB0A2] hover:text-[#14231B] dark:hover:text-[#EAF2EC]"
+                          >
+                            AllyMember not installed? Manual Phone fallback (*334#)
+                          </a>
+                        </div>
+                      </>
+                    ) : (
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
+                        {prepDisplay.showRetry && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              clearActivePaymentSession();
+                              openPaymentModal(activePaymentRequest.category);
+                            }}
+                            className="px-4 py-2 min-h-[40px] rounded-lg bg-[#0E6B38] hover:bg-[#0B572D] text-white font-semibold cursor-pointer"
+                          >
+                            Start New Payment Request
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            clearActivePaymentSession();
+                            setPayModalOpen(false);
+                          }}
+                          className="px-4 py-2 min-h-[40px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] font-semibold cursor-pointer ml-auto"
+                        >
+                          Close
                         </button>
                       </div>
-                    </form>
-
-                    <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
-                      <button
-                        type="button"
-                        disabled={payBusy}
-                        onClick={() => void handleCancelRequest(activePaymentRequest.id!)}
-                        className="px-3.5 py-2 min-h-[40px] rounded-lg border border-red-200 dark:border-red-900/60 text-red-700 dark:text-red-300 font-semibold hover:bg-red-50 dark:hover:bg-red-950/30 cursor-pointer disabled:opacity-50"
-                      >
-                        Cancel Payment Request
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setPayModalOpen(false)}
-                        className="px-4 py-2 min-h-[40px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] font-semibold cursor-pointer"
-                      >
-                        Done
-                      </button>
-                    </div>
-                    <div className="pt-1 text-right">
-                      <a
-                        href="tel:*334%23"
-                        onClick={() => {
-                          markExternalAppLaunchWindow(180_000);
-                          if (activePaymentRequest.id) {
-                            const reqId = activePaymentRequest.id;
-                            setLocalPayStartByReqId((prev) => ({
-                              ...prev,
-                              [reqId]: prev[reqId] || Date.now(),
-                            }));
-                          }
-                        }}
-                        className="text-[11px] underline text-[#4B5E52] dark:text-[#9DB0A2] hover:text-[#14231B] dark:hover:text-[#EAF2EC]"
-                      >
-                        AllyMember not installed? Manual Phone fallback (*334#)
-                      </a>
-                    </div>
+                    )}
                   </>
                   );
                 })()}

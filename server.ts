@@ -33,8 +33,7 @@ async function startServer() {
       .trim();
     if (!apiKey) {
       res.status(503).json({
-        error:
-          'GEMINI_API_KEY is not configured in the server environment. Check Settings > Secrets in AI Studio or .env on static Hosting.',
+        error: 'Assistant service is temporarily unavailable. Please try again shortly.',
       });
       return;
     }
@@ -75,9 +74,10 @@ async function startServer() {
           config: {
             systemInstruction:
               typeof body.systemInstruction === 'string' ? body.systemInstruction : undefined,
-            ...(modelName === 'gemini-4-hydrogen'
-              ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
-              : {}),
+            thinkingConfig: {
+              thinkingLevel:
+                modelName === 'gemini-4-hydrogen' ? ThinkingLevel.LOW : ThinkingLevel.MINIMAL,
+            },
           },
         });
         const timeoutPromise = new Promise<never>((_, reject) => {
@@ -121,7 +121,7 @@ async function startServer() {
         try {
           response = await callModelWithTimeout(
             candidate,
-            candidate === 'gemini-4-hydrogen' ? 9000 : 18000
+            candidate === 'gemini-4-hydrogen' ? 8000 : 10000
           );
           if (response.text && response.text.trim()) {
             break;
@@ -136,7 +136,7 @@ async function startServer() {
           }
           console.warn(`[SAVA] ${candidate} transient spike; failing over...`);
           if (i < modelChain.length - 1) {
-            await new Promise((resolve) => setTimeout(resolve, 400));
+            await new Promise((resolve) => setTimeout(resolve, 150));
           }
         }
       }
@@ -156,9 +156,20 @@ async function startServer() {
           ? errObj.status
           : 500;
       const errMessage =
-        err instanceof Error ? err.message : 'Unable to generate Gemini response right now.';
+        err instanceof Error ? err.message : 'Unable to generate assistant response right now.';
       console.error('[SAVA /api/sava/generate error]', statusCode, errMessage);
-      res.status(statusCode).json({ error: errMessage });
+      res.status(statusCode).json({ error: 'Unable to generate assistant response right now.' });
+    }
+  });
+
+  const downloadsDir = path.resolve(__dirname, 'public/downloads');
+  app.get('/downloads/:filename', (req, res, next) => {
+    const safeName = path.basename(req.params.filename);
+    const targetFile = path.join(downloadsDir, safeName);
+    if (fs.existsSync(targetFile)) {
+      res.download(targetFile, safeName);
+    } else {
+      next();
     }
   });
 
