@@ -142,11 +142,54 @@ export function buildResolvedSupportContacts(
   };
 }
 
+export const SAVA_AVATAR_URL = '/assets/aistudio/WA_1798576254245_47abe03f.jpg';
+
+/**
+ * Removes accidental mentions of underlying model/vendor branding from SAVA UI text.
+ */
+export function stripInternalAiBranding(text: string): string {
+  if (!text) return '';
+  return text
+    .replace(/\bfree[-\s]?tier\s+gemini\s*(?:ai)?\b/gi, 'SAVA intelligent')
+    .replace(/\bgemini[-\s]?(?:\d+(?:\.\d+)?[-\s]?(?:flash|pro|lite|helium|hydrogen)?)?(?:\s*ai)?\b/gi, 'SAVA')
+    .replace(/\bgoogle\s+ai(?:\s+studio)?\b/gi, 'SAVA')
+    .replace(/Active\s+AI\s+Engine\s*:[^\n]*\n?/gi, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+/**
+ * Detects when a user asks SAVA to generate/export a PDF or when SAVA produces a structured draft suitable for PDF download.
+ */
+export function detectSavaPdfExportIntent(prompt: string, answer: string): boolean {
+  const q = (prompt || '').toLowerCase();
+  const a = (answer || '').toLowerCase();
+  if (
+    /\b(pdf|download|export|print|printable|generate\s+(?:a\s+)?(?:document|doc|letter|report|notice|summary|draft|memo|pdf))\b/.test(
+      q
+    )
+  ) {
+    return answer.trim().length > 40;
+  }
+  if (
+    /\b(draft|write|compose|prepare|create)\s+(?:a|an|the|me\s+a)?\s*(letter|notice|memo|message|announcement|report|summary|warning|invitation|minutes|proposal|apology|reminder)\b/.test(
+      q
+    ) &&
+    answer.trim().length > 100
+  ) {
+    return true;
+  }
+  if (/^(subject:|dear\s+|to\s+all\s+members|official\s+notice|memorandum)/im.test(a) && answer.trim().length > 120) {
+    return true;
+  }
+  return false;
+}
+
 export const SAVA_IDENTITY = {
   name: 'Success Allies Virtual Assistant (SAVA)',
   shortName: 'SAVA',
   welcomeMessage:
-    'Hello! Welcome to your private Success Allies Virtual Assistant (SAVA).\n\nI combine live verified group records with free-tier Gemini AI reasoning tailored to your role—remembering at least 12 conversation messages and supporting text, voice, and camera/photo input. Ask me about balances, loan eligibility, meeting minutes, paid/unpaid trackers, or tell me to trigger an AllyMember *334# M-Pesa payment.\n\nHow can I assist you today?',
+    'Hello! Welcome to your private Success Allies Virtual Assistant (SAVA).\n\nI combine live verified group records with smart role-aware reasoning tailored to your role—remembering at least 12 conversation messages, drafting letters or notices for instant copying and PDF export, and supporting text, voice, and camera/photo input. Ask me about balances, loan eligibility, meeting minutes, paid/unpaid trackers, or tell me to trigger an AllyMember *334# M-Pesa payment.\n\nHow can I assist you today?',
   unknownFallbackMessage:
     'I could not find a confident match for that question in the approved Success Allies records available to your account. Please reach the appropriate group official below.',
   unrelatedRefusalMessage:

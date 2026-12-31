@@ -9,6 +9,7 @@ import {
 } from 'firebase/firestore';
 import { auth } from './firebaseAuth';
 import { db } from './firebase';
+import { filterCountedApprovedMembers } from './memberVisibility';
 import type {
   AttendanceCheckInRecord,
   ConnectConsentDecision,
@@ -563,7 +564,7 @@ export async function saveConnectTranscriptAndMinutesDraft(params: {
       : '';
 
   // Merge Chairperson attendance check-ins + RSVPs/Apologies + Online Connect attendance
-  const approvedMembers = directory.filter((d) => d.status === 'approved');
+  const approvedMembers = filterCountedApprovedMembers(directory);
   const roster = deriveAttendanceRosterForDate(
     params.meeting.scheduledDate,
     approvedMembers,

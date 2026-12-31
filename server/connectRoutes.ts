@@ -32,10 +32,19 @@ import {
   extractMeetingInsightsFromTranscript,
   generateNextMeetingCode,
 } from '../src/lib/minutesGenerator';
+import {
+  computeVerifiedMpesaHoldingForMshwariDeposit,
+  resolveWeeklyTreasuryReminderWave,
+} from '../src/lib/treasuryEngine';
+import { isExcludedDuplicateMemberAccount } from '../src/lib/memberVisibility';
 import type {
   AttendanceCheckInRecord,
+  ContributionRecord,
   DirectoryMember,
+  LedgerTransaction,
   MeetingResponseRecord,
+  TreasurerSubmissionRecord,
+  TreasuryCommandRecord,
 } from '../src/types/portal';
 
 const FIREBASE_PROJECT_ID = 'success-allies-2026-za';
@@ -1149,7 +1158,10 @@ export function createConnectRouter(deps: ConnectRouterDeps = {}): express.Route
       if (meetingDoc) {
         const data = meetingDoc.data();
         meetingId = String(data.meetingId || meetingDoc.id);
-        joinUrl = String(data.joinUrl);
+        const existingJoin = String(data.joinUrl || '');
+        joinUrl = existingJoin.includes('/meeting/')
+          ? existingJoin
+          : buildMeetingJoinUrl(meetingId);
         reusedExisting = true;
       } else {
         meetingId = generateCryptographicMeetingId();
@@ -1204,9 +1216,16 @@ export function createConnectRouter(deps: ConnectRouterDeps = {}): express.Route
           const d = docSnap.data() || {};
           const uid = String(d.uid || docSnap.id || '').trim();
           const role = String(d.role || 'member').trim().slice(0, 32) || 'member';
-          return { uid, role };
+          const displayName = String(d.displayName || '').trim();
+          const mpesaName = String(d.mpesaName || '').trim();
+          const excludeFromGroupCounts = d.excludeFromGroupCounts === true;
+          return { uid, role, displayName, mpesaName, excludeFromGroupCounts };
         })
-        .filter((m) => /^[a-zA-Z0-9_-]{2,128}$/.test(m.uid));
+        .filter(
+          (m) =>
+            /^[a-zA-Z0-9_-]{2,128}$/.test(m.uid) &&
+            !isExcludedDuplicateMemberAccount(m)
+        );
       const recipientUids = approvedMembers.map((m) => m.uid).slice(0, 150);
 
       const [existingNotice, existingClientNotice] = await Promise.all([
@@ -1295,6 +1314,265 @@ export function createConnectRouter(deps: ConnectRouterDeps = {}): express.Route
       });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Scheduled dispatch failed.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // 0b. Automated Weekly Contribution Reminders (Mon 08:00 EAT) & M-Shwari Digest (Tue 09:00 EAT)
+  router.post('/run-weekly-treasury-reminders', async (req, res) => {
+    const expectedSecret = cleanEnv(process.env.CONNECT_DISPATCH_SECRET);
+    if (!expectedSecret) {
+      res.status(503).json({
+        error: 'CONNECT_DISPATCH_SECRET is not configured on the server.',
+      });
+      return;
+    }
+
+    const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : '';
+    const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+    const provided =
+      (bearerMatch ? bearerMatch[1].trim() : '') ||
+      String(req.headers['x-dispatch-secret'] || '').trim();
+    if (!timingSafeSecretEquals(provided, expectedSecret)) {
+      res.status(401).json({ error: 'Invalid or missing dispatch secret.' });
+      return;
+    }
+
+    const body = (req.body || {}) as {
+      nowIso?: string;
+      wave?: string;
+      dryRun?: boolean;
+    };
+    const parsedNow = body.nowIso ? Date.parse(String(body.nowIso)) : Date.now();
+    const nowMs = Number.isFinite(parsedNow) ? parsedNow : Date.now();
+    const dryRun = Boolean(body.dryRun);
+
+    const resolved = resolveWeeklyTreasuryReminderWave(
+      nowMs,
+      body.wave ? String(body.wave) : undefined
+    );
+    if (!resolved.shouldRun || !resolved.wave) {
+      res.json({
+        ok: true,
+        skipped: true,
+        ...resolved,
+      });
+      return;
+    }
+
+    if (dryRun) {
+      res.json({
+        ok: true,
+        dryRun: true,
+        skipped: false,
+        wakeUpOk: true,
+        resolved,
+        scheduleSummary:
+          resolved.wave === 'monday_payment_reminder'
+            ? 'Sends deduplicated weekly contribution reminders to approved members who have not yet posted for this week.'
+            : 'Computes verified M-Pesa holding awaiting M-Shwari transfer and notifies Treasurer / Assistant Treasurer.',
+      });
+      return;
+    }
+
+    const adminDb = getOptionalAdminFirestore();
+    if (!adminDb) {
+      res.status(202).json({
+        ok: true,
+        wakeUpOk: true,
+        persistenceReady: false,
+        dryRun: false,
+        resolved,
+        message:
+          'Server is awake, but FIREBASE_SERVICE_ACCOUNT_JSON is not set yet. Add it to enable unattended Monday/Tuesday reminder delivery.',
+      });
+      return;
+    }
+
+    try {
+      const dirSnap = await adminDb
+        .collection('directory')
+        .where('status', '==', 'approved')
+        .get();
+      const approvedMembers = dirSnap.docs
+        .map((docSnap) => {
+          const d = docSnap.data() || {};
+          const uid = String(d.uid || docSnap.id || '').trim();
+          const role = String(d.role || 'member').trim().slice(0, 32) || 'member';
+          const displayName = String(d.displayName || 'Member').trim().slice(0, 80);
+          const mpesaName = String(d.mpesaName || '').trim();
+          const excludeFromGroupCounts = d.excludeFromGroupCounts === true;
+          return { uid, role, displayName, mpesaName, excludeFromGroupCounts };
+        })
+        .filter(
+          (m) =>
+            /^[a-zA-Z0-9_-]{2,128}$/.test(m.uid) &&
+            !isExcludedDuplicateMemberAccount(m)
+        );
+
+      if (resolved.wave === 'monday_payment_reminder') {
+        // Compute current ISO Monday in EAT (UTC+3)
+        const eatNow = new Date(nowMs + 3 * 60 * 60 * 1000);
+        const eatDay = eatNow.getUTCDay(); // 0=Sun..6=Sat
+        const diffToMon = (eatDay + 6) % 7;
+        const weekMonday = new Date(eatNow.getTime() - diffToMon * 86400000)
+          .toISOString()
+          .slice(0, 10);
+
+        const contribSnap = await adminDb
+          .collection('contributions')
+          .where('status', '==', 'posted')
+          .where('weekDate', '==', weekMonday)
+          .get();
+        const paidUids = new Set(
+          contribSnap.docs
+            .map((d) => String(d.data()?.memberUid || '').trim())
+            .filter(Boolean)
+        );
+
+        const unpaidMembers = approvedMembers.filter((m) => !paidUids.has(m.uid));
+        const notifCandidates = unpaidMembers.map((m) => {
+          const dedupeKey = `weekly_pay_rem_${resolved.eatDateIso}_${m.uid}`
+            .replace(/[^a-zA-Z0-9_-]/g, '_')
+            .slice(0, 128);
+          return {
+            member: m,
+            dedupeKey,
+            ref: adminDb.collection('notifications').doc(dedupeKey),
+          };
+        });
+
+        let notificationCount = 0;
+        if (notifCandidates.length > 0) {
+          const existingSnaps = await adminDb.getAll(...notifCandidates.map((c) => c.ref));
+          const toCreate = notifCandidates.filter((_, idx) => !existingSnaps[idx]?.exists);
+          for (let i = 0; i < toCreate.length; i += 400) {
+            const chunk = toCreate.slice(i, i + 400);
+            const batch = adminDb.batch();
+            for (const item of chunk) {
+              batch.set(item.ref, {
+                targetUid: item.member.uid,
+                targetRole: item.member.role,
+                senderUid: 'system_scheduler',
+                senderName: 'Success Allies Treasury',
+                category: 'system',
+                title: `Weekly Contribution Reminder (${weekMonday})`,
+                message: (
+                  `Hello ${item.member.displayName}, please remember to submit your weekly Success Allies contribution via the Pay tab today. ` +
+                  `Confirm your Safaricom M-Pesa SMS receipt is uploaded or detected by Ally Treasurer.`
+                ).slice(0, 500),
+                relatedEntityType: 'contribution',
+                relatedEntityId: weekMonday,
+                dedupeKey: item.dedupeKey,
+                read: false,
+                createdAt: FieldValue.serverTimestamp(),
+              });
+            }
+            await batch.commit();
+            notificationCount += chunk.length;
+          }
+        }
+
+        res.json({
+          ok: true,
+          wakeUpOk: true,
+          persistenceReady: true,
+          wave: resolved.wave,
+          eatDateIso: resolved.eatDateIso,
+          weekMonday,
+          totalApprovedMembers: approvedMembers.length,
+          alreadyPaidCount: paidUids.size,
+          notificationCount,
+        });
+        return;
+      }
+
+      // Tuesday 09:00 AM EAT — M-Shwari Transfer Digest for Treasurer / Assistant Treasurer
+      const [contribSnap, subSnap, cmdSnap, txSnap] = await Promise.all([
+        adminDb.collection('contributions').where('status', '==', 'posted').get(),
+        adminDb.collection('treasurerSubmissions').where('status', '==', 'verified').get(),
+        adminDb.collection('treasuryCommands').get(),
+        adminDb.collection('transactions').where('status', '==', 'posted').get(),
+      ]);
+
+      const holding = computeVerifiedMpesaHoldingForMshwariDeposit({
+        contributions: contribSnap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Record<string, unknown>),
+        })) as ContributionRecord[],
+        treasurerSubmissions: subSnap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Record<string, unknown>),
+        })) as TreasurerSubmissionRecord[],
+        treasuryCommands: cmdSnap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Record<string, unknown>),
+        })) as TreasuryCommandRecord[],
+        transactions: txSnap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Record<string, unknown>),
+        })) as LedgerTransaction[],
+      });
+
+      const treasurers = approvedMembers.filter(
+        (m) => m.role === 'treasurer' || m.role === 'assistant_treasurer'
+      );
+      let notificationCount = 0;
+
+      if (holding.pendingDepositToMshwariKes > 0 && treasurers.length > 0) {
+        const formattedAmt = `KSh ${Math.round(holding.pendingDepositToMshwariKes).toLocaleString('en-KE')}`;
+        const notifCandidates = treasurers.map((m) => {
+          const dedupeKey = `weekly_mshwari_dig_${resolved.eatDateIso}_${m.uid}`
+            .replace(/[^a-zA-Z0-9_-]/g, '_')
+            .slice(0, 128);
+          return {
+            member: m,
+            dedupeKey,
+            ref: adminDb.collection('notifications').doc(dedupeKey),
+          };
+        });
+        const existingSnaps = await adminDb.getAll(...notifCandidates.map((c) => c.ref));
+        const toCreate = notifCandidates.filter((_, idx) => !existingSnaps[idx]?.exists);
+        if (toCreate.length > 0) {
+          const batch = adminDb.batch();
+          for (const item of toCreate) {
+            batch.set(item.ref, {
+              targetUid: item.member.uid,
+              targetRole: item.member.role,
+              senderUid: 'system_scheduler',
+              senderName: 'Success Allies Treasury',
+              category: 'system',
+              title: `Tuesday M-Shwari Transfer Digest: ${formattedAmt}`,
+              message: (
+                `You have ${formattedAmt} in verified M-Pesa inflows awaiting transfer to the group M-Shwari account. ` +
+                `Open Treasury Management Desk to launch the *334# deposit overlay (manual PIN entry) and confirm your updated M-Shwari balance.`
+              ).slice(0, 500),
+              relatedEntityType: 'treasury',
+              relatedEntityId: resolved.eatDateIso,
+              dedupeKey: item.dedupeKey,
+              read: false,
+              createdAt: FieldValue.serverTimestamp(),
+            });
+          }
+          await batch.commit();
+          notificationCount = toCreate.length;
+        }
+      }
+
+      res.json({
+        ok: true,
+        wakeUpOk: true,
+        persistenceReady: true,
+        wave: resolved.wave,
+        eatDateIso: resolved.eatDateIso,
+        pendingDepositToMshwariKes: holding.pendingDepositToMshwariKes,
+        verifiedPaymentsTotalKes: holding.verifiedPaymentsTotalKes,
+        alreadyDepositedToMshwariKes: holding.alreadyDepositedToMshwariKes,
+        treasurerCount: treasurers.length,
+        notificationCount,
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Weekly treasury reminders failed.';
       res.status(500).json({ error: msg });
     }
   });
@@ -2821,7 +3099,11 @@ export function createConnectRouter(deps: ConnectRouterDeps = {}): express.Route
         const hasRecordedAiConsent = consents.some(
           (c) => c.aiTranscriptionConsent === 'granted'
         );
-        const declinedAi = consents.some((c) => c.aiTranscriptionConsent === 'declined');
+        const declinedAi = consents.some(
+          (c) =>
+            c.aiTranscriptionConsent === 'declined' ||
+            c.aiTranscriptionConsent === 'withdrawn'
+        );
         if (declinedAi || (!hasRecordedAiConsent && !body.aiConsentConfirmed)) {
           res.status(412).json({
             error:
@@ -2887,14 +3169,18 @@ export function createConnectRouter(deps: ConnectRouterDeps = {}): express.Route
         const resolvedAgenda =
           dayAgenda.agendaText || String(meeting.title || 'None specified');
 
-        const approvedMembers: DirectoryMember[] = approvedDirectoryDocs.map((d) => ({
-          uid: String(d.uid || d.id || ''),
-          displayName: String(d.displayName || 'Member'),
-          role: String(d.role || 'member') as DirectoryMember['role'],
-          status: 'approved',
-          memberCode: String(d.memberCode || 'SA'),
-          joinedDate: String(d.joinedDate || ''),
-        }));
+        const approvedMembers: DirectoryMember[] = approvedDirectoryDocs
+          .map((d) => ({
+            uid: String(d.uid || d.id || ''),
+            displayName: String(d.displayName || 'Member'),
+            mpesaName: String(d.mpesaName || ''),
+            role: String(d.role || 'member') as DirectoryMember['role'],
+            status: 'approved' as const,
+            memberCode: String(d.memberCode || 'SA'),
+            joinedDate: String(d.joinedDate || ''),
+            excludeFromGroupCounts: d.excludeFromGroupCounts === true,
+          }))
+          .filter((m) => !isExcludedDuplicateMemberAccount(m));
         const chatMessagesForInsights = chatDocs
           .sort((a, b) => String(a.sentAtIso || '').localeCompare(String(b.sentAtIso || '')))
           .map((c) => ({

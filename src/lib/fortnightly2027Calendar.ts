@@ -830,10 +830,9 @@ export function buildUpcomingAgendasCatalog(params: {
       return;
     }
 
-    const dateSourceKey = `${candidate.source}:${dateKey}`;
-    const existingKey = keyByDate.get(dateSourceKey);
+    const existingKey = keyByDate.get(dateKey);
     if (!existingKey) {
-      keyByDate.set(dateSourceKey, candidate.key);
+      keyByDate.set(dateKey, candidate.key);
       itemsByKey.set(candidate.key, candidate);
       return;
     }
@@ -867,7 +866,7 @@ export function buildUpcomingAgendasCatalog(params: {
 
     if (candidateWins) {
       itemsByKey.delete(existingKey);
-      keyByDate.set(dateSourceKey, merged.key);
+      keyByDate.set(dateKey, merged.key);
       itemsByKey.set(merged.key, merged);
     } else {
       itemsByKey.set(existingKey, merged);

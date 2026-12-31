@@ -1909,9 +1909,9 @@ export function ConnectWorkspace({
                   </strong>
                 </div>
                 <div className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-xl bg-[#FAFAF8] dark:bg-[#132018] border border-[#DCE5DC] dark:border-[#2A3D30]">
-                  <span>SAVA Meeting Minutes AI (Gemini)</span>
+                  <span>SAVA Meeting Minutes Assistant</span>
                   <strong className={readiness.geminiConfigured ? 'text-[#0E6B38] dark:text-[#6EE7A0]' : 'text-amber-600'}>
-                    {readiness.geminiConfigured ? 'Configured' : 'Needs GEMINI_API_KEY'}
+                    {readiness.geminiConfigured ? 'Configured' : 'Needs Assistant API Key'}
                   </strong>
                 </div>
 

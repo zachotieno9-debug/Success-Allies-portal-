@@ -8,6 +8,7 @@
         "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "displayName": { "type": "string", "minLength": 2, "maxLength": 80 },
         "mpesaName": { "type": "string", "maxLength": 80 },
+        "profilePictureUrl": { "type": "string", "maxLength": 65000 },
         "role": { "type": "string", "enum": ["pending", "member", "secretary", "treasurer", "assistant_treasurer", "chairperson", "admin"] },
         "status": { "type": "string", "enum": ["pending", "approved", "rejected", "suspended"] },
         "memberCode": { "type": "string", "minLength": 1, "maxLength": 24 },
@@ -27,6 +28,7 @@
         "phone": { "type": "string", "maxLength": 32 },
         "nextOfKin": { "type": "string", "maxLength": 120 },
         "mpesaName": { "type": "string", "maxLength": 80 },
+        "profilePictureUrl": { "type": "string", "maxLength": 65000 },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "email", "phone", "nextOfKin", "updatedAt"]
@@ -39,6 +41,7 @@
         "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "displayName": { "type": "string", "minLength": 2, "maxLength": 80 },
         "mpesaName": { "type": "string", "maxLength": 80 },
+        "profilePictureUrl": { "type": "string", "maxLength": 65000 },
         "aliases": { "type": "array", "items": { "type": "string", "maxLength": 80 } },
         "role": { "type": "string", "enum": ["member", "secretary", "treasurer", "assistant_treasurer", "chairperson", "admin"] },
         "status": { "type": "string", "enum": ["approved", "suspended"] },
@@ -1120,6 +1123,255 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["meetingId", "transcriptText", "aiConsentVerified", "submittedByUid", "createdAt", "updatedAt"]
+    },
+    "PaymentConfigRecord": {
+      "title": "PaymentConfigRecord",
+      "description": "Protected payment configuration document (config/payment) storing the approved Treasurer M-Pesa phone number and policy amounts.",
+      "type": "object",
+      "properties": {
+        "treasurerPhoneNumber": { "type": "string", "minLength": 9, "maxLength": 32 },
+        "treasurerName": { "type": "string", "maxLength": 80 },
+        "defaultWeeklyContributionKes": { "type": "number" },
+        "inattendancePenaltyKes": { "type": "number" },
+        "latePenaltyKes": { "type": "number" },
+        "updatedByUid": { "type": "string", "maxLength": 128 },
+        "updatedByName": { "type": "string", "maxLength": 80 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["treasurerPhoneNumber", "updatedByUid", "updatedByName", "updatedAt"]
+    },
+    "StandardPaymentRequestRecord": {
+      "title": "StandardPaymentRequestRecord",
+      "description": "Standardized payment_requests/{requestId} contract shared across website payment buttons and AllyMember Simulated USSD (*254*26# / #2026#).",
+      "type": "object",
+      "properties": {
+        "requestId": { "type": "string", "minLength": 4, "maxLength": 128 },
+        "source": { "type": "string", "enum": ["website", "allymember_ussd"] },
+        "memberId": { "type": "string", "maxLength": 128 },
+        "memberName": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "category": {
+          "type": "string",
+          "enum": [
+            "Weekly Contribution",
+            "Inattendance Penalty Fee",
+            "Late Penalty Fee",
+            "Full Loan Repayment",
+            "Partial Loan Repayment"
+          ]
+        },
+        "amount": { "type": "number" },
+        "treasurerPhone": { "type": "string", "minLength": 9, "maxLength": 32 },
+        "status": {
+          "type": "string",
+          "enum": [
+            "pending_device",
+            "received",
+            "preparing",
+            "awaiting_pin",
+            "awaiting_sms_verification",
+            "confirmed",
+            "cancelled",
+            "failed",
+            "timed_out"
+          ]
+        },
+        "treasurerName": { "type": "string", "maxLength": 80 },
+        "providerId": { "type": "string", "enum": ["assisted_ussd_ally_member", "safaricom_daraja_stk"] },
+        "selectedSimSlot": { "type": "number" },
+        "legacyRequestId": { "type": "string", "maxLength": 128 },
+        "notes": { "type": "string", "maxLength": 300 },
+        "preparationNote": { "type": "string", "maxLength": 200 },
+        "statusReason": { "type": "string", "maxLength": 300 },
+        "mpesaCode": { "type": "string", "maxLength": 40 },
+        "relatedEntityType": { "type": "string", "enum": ["", "loan", "attendance", "contribution"] },
+        "relatedEntityId": { "type": "string", "maxLength": 128 },
+        "verifiedByUid": { "type": "string", "maxLength": 128 },
+        "verifiedByName": { "type": "string", "maxLength": 80 },
+        "verifiedAt": { "type": "string", "format": "date-time" },
+        "postedEntityType": { "type": "string", "maxLength": 40 },
+        "postedEntityId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "requestId",
+        "source",
+        "memberId",
+        "memberName",
+        "category",
+        "amount",
+        "treasurerPhone",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ReversalRequestRecord": {
+      "title": "ReversalRequestRecord",
+      "description": "Member-initiated reversal/refund request requiring independent Treasurer and Chairperson approval before refund execution.",
+      "type": "object",
+      "properties": {
+        "reversalId": { "type": "string", "minLength": 4, "maxLength": 64 },
+        "memberUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "memberName": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "memberCode": { "type": "string", "maxLength": 24 },
+        "originalEntityType": { "type": "string", "enum": ["contribution", "transaction", "payment_request"] },
+        "originalEntityId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "originalTxRef": { "type": "string", "maxLength": 64 },
+        "originalAmountKes": { "type": "number" },
+        "originalCategory": { "type": "string", "maxLength": 80 },
+        "originalDate": { "type": "string", "maxLength": 24 },
+        "reason": { "type": "string", "minLength": 1, "maxLength": 150 },
+        "status": { "type": "string", "enum": ["PENDING", "APPROVED", "REJECTED", "PROCESSING", "REFUNDED", "FAILED"] },
+        "treasurerDecision": { "type": "object" },
+        "chairpersonDecision": { "type": "object" },
+        "rejectionReason": { "type": "string", "maxLength": 300 },
+        "authorizationId": { "type": "string", "maxLength": 64 },
+        "commandId": { "type": "string", "maxLength": 128 },
+        "linkedRefundTxId": { "type": "string", "maxLength": 128 },
+        "refundMpesaCode": { "type": "string", "maxLength": 64 },
+        "refundRecipientPhone": { "type": "string", "maxLength": 32 },
+        "failureReason": { "type": "string", "maxLength": 300 },
+        "decisionHistorySummary": { "type": "string", "maxLength": 1000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["reversalId", "memberUid", "memberName", "originalEntityType", "originalEntityId", "originalAmountKes", "reason", "status", "treasurerDecision", "chairpersonDecision", "createdAt", "updatedAt"]
+    },
+    "TreasuryAccountRecord": {
+      "title": "TreasuryAccountRecord",
+      "description": "Externally confirmed M-Pesa main and M-Shwari general savings balances (never derived silently from internal ledger).",
+      "type": "object",
+      "properties": {
+        "accountId": { "type": "string", "enum": ["mpesa_main", "mshwari_savings"] },
+        "accountLabel": { "type": "string", "maxLength": 80 },
+        "confirmedBalanceKes": { "type": "number" },
+        "hasConfirmedBalance": { "type": "boolean" },
+        "source": { "type": "string", "maxLength": 120 },
+        "lastConfirmedAtIso": { "type": "string", "maxLength": 40 },
+        "confirmedByUid": { "type": "string", "maxLength": 128 },
+        "confirmedByName": { "type": "string", "maxLength": 80 },
+        "lastInquiryStatus": { "type": "string", "enum": ["unverified", "confirmed", "failed", "pending"] },
+        "lastWarning": { "type": "string", "maxLength": 300 },
+        "lastCommandId": { "type": "string", "maxLength": 128 },
+        "lastMpesaCode": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["accountId", "accountLabel", "confirmedBalanceKes", "hasConfirmedBalance", "source", "lastInquiryStatus", "updatedAt"]
+    },
+    "TreasuryCommandRecord": {
+      "title": "TreasuryCommandRecord",
+      "description": "Authorized Firebase command queue consumed by Ally Treasurer Android app (zero PIN capture, no auto-execution on reconnect).",
+      "type": "object",
+      "properties": {
+        "commandId": { "type": "string", "minLength": 4, "maxLength": 64 },
+        "commandType": { "type": "string", "enum": ["DEPOSIT_TO_MSHWARI", "CHECK_MSHWARI_BALANCE", "WITHDRAW_FROM_MSHWARI", "REFUND_MEMBER", "DISBURSE_SAVINGS", "DISBURSE_LOAN"] },
+        "status": { "type": "string", "enum": ["CREATED", "AWAITING_APPROVAL", "APPROVED", "QUEUED", "RECEIVED_BY_DEVICE", "PROCESSING", "AWAITING_PIN", "AWAITING_CONFIRMATION", "COMPLETED", "FAILED", "EXPIRED", "CANCELLED"] },
+        "amountKes": { "type": "number" },
+        "recipientUid": { "type": "string", "maxLength": 128 },
+        "recipientName": { "type": "string", "maxLength": 80 },
+        "recipientPhone": { "type": "string", "maxLength": 32 },
+        "purpose": { "type": "string", "maxLength": 300 },
+        "authorizationId": { "type": "string", "maxLength": 64 },
+        "requestedByUid": { "type": "string", "maxLength": 128 },
+        "requestedByName": { "type": "string", "maxLength": 80 },
+        "requestedByRole": { "type": "string", "maxLength": 32 },
+        "chairpersonDecision": { "type": "object" },
+        "secretaryDecision": { "type": "object" },
+        "requiresDualApproval": { "type": "boolean" },
+        "expiresAtIso": { "type": "string", "maxLength": 40 },
+        "deviceAckAtIso": { "type": "string", "maxLength": 40 },
+        "deviceIdLabel": { "type": "string", "maxLength": 80 },
+        "verifiedMpesaCode": { "type": "string", "maxLength": 64 },
+        "reportedBalanceKes": { "type": "number" },
+        "linkedEntityType": { "type": "string", "maxLength": 40 },
+        "linkedEntityId": { "type": "string", "maxLength": 128 },
+        "linkedBatchId": { "type": "string", "maxLength": 128 },
+        "linkedTxId": { "type": "string", "maxLength": 128 },
+        "failureReason": { "type": "string", "maxLength": 300 },
+        "reviewNote": { "type": "string", "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["commandId", "commandType", "status", "amountKes", "purpose", "requestedByUid", "requiresDualApproval", "chairpersonDecision", "secretaryDecision", "expiresAtIso", "createdAt", "updatedAt"]
+    },
+    "DisbursementBatchRecord": {
+      "title": "DisbursementBatchRecord",
+      "description": "Savings or loan disbursement batch tracking group authorization and aggregate limits.",
+      "type": "object",
+      "properties": {
+        "batchId": { "type": "string", "maxLength": 64 },
+        "batchType": { "type": "string", "enum": ["savings", "loan"] },
+        "distributionMode": { "type": "string", "enum": ["equal", "individual", "approved_loan"] },
+        "title": { "type": "string", "maxLength": 140 },
+        "totalAmountKes": { "type": "number" },
+        "recipientCount": { "type": "number" },
+        "availableFundsSnapshotKes": { "type": "number" },
+        "authorizationId": { "type": "string", "maxLength": 64 },
+        "authorizationNote": { "type": "string", "maxLength": 300 },
+        "status": { "type": "string", "enum": ["PENDING", "AWAITING_APPROVAL", "PROCESSING", "DISBURSED", "COMPLETED", "REJECTED", "FAILED"] },
+        "createdByUid": { "type": "string", "maxLength": 128 },
+        "createdByName": { "type": "string", "maxLength": 80 },
+        "chairpersonDecision": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["batchId", "batchType", "distributionMode", "title", "totalAmountKes", "recipientCount", "status", "createdByUid", "createdAt", "updatedAt"]
+    },
+    "DisbursementItemRecord": {
+      "title": "DisbursementItemRecord",
+      "description": "Per-recipient disbursement line item verified individually by M-Pesa confirmation.",
+      "type": "object",
+      "properties": {
+        "itemId": { "type": "string", "maxLength": 64 },
+        "batchId": { "type": "string", "maxLength": 128 },
+        "batchType": { "type": "string", "enum": ["savings", "loan"] },
+        "memberUid": { "type": "string", "maxLength": 128 },
+        "memberName": { "type": "string", "maxLength": 80 },
+        "memberCode": { "type": "string", "maxLength": 24 },
+        "recipientPhone": { "type": "string", "maxLength": 32 },
+        "amountKes": { "type": "number" },
+        "loanId": { "type": "string", "maxLength": 128 },
+        "commandId": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "enum": ["PENDING", "AWAITING_APPROVAL", "PROCESSING", "DISBURSED", "COMPLETED", "REJECTED", "FAILED"] },
+        "verifiedMpesaCode": { "type": "string", "maxLength": 64 },
+        "linkedTxId": { "type": "string", "maxLength": 128 },
+        "failureReason": { "type": "string", "maxLength": 300 },
+        "reviewedByUid": { "type": "string", "maxLength": 128 },
+        "reviewedByName": { "type": "string", "maxLength": 80 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["itemId", "batchId", "batchType", "memberUid", "memberName", "amountKes", "status", "createdAt", "updatedAt"]
+    },
+    "ReconciliationSnapshotRecord": {
+      "title": "ReconciliationSnapshotRecord",
+      "description": "Append-only financial reconciliation snapshot comparing internal ledger vs externally confirmed Safaricom balances.",
+      "type": "object",
+      "properties": {
+        "snapshotId": { "type": "string", "maxLength": 64 },
+        "asOfDate": { "type": "string", "maxLength": 20 },
+        "internalMemberContributionsKes": { "type": "number" },
+        "internalMemberSavingsKes": { "type": "number" },
+        "internalGroupGrowthKes": { "type": "number" },
+        "internalVerifiedDepositsKes": { "type": "number" },
+        "internalVerifiedWithdrawalsKes": { "type": "number" },
+        "internalRefundsKes": { "type": "number" },
+        "internalLoanDisbursementsKes": { "type": "number" },
+        "internalSavingsDisbursementsKes": { "type": "number" },
+        "expectedExternalTotalKes": { "type": "number" },
+        "confirmedMpesaBalanceKes": { "type": "number" },
+        "confirmedMshwariBalanceKes": { "type": "number" },
+        "actualConfirmedTotalKes": { "type": "number" },
+        "differenceKes": { "type": "number" },
+        "hasConfirmedExternal": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["BALANCED", "DISCREPANCY", "UNVERIFIED_EXTERNAL"] },
+        "note": { "type": "string", "maxLength": 400 },
+        "recordedByUid": { "type": "string", "maxLength": 128 },
+        "recordedByName": { "type": "string", "maxLength": 80 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["snapshotId", "asOfDate", "expectedExternalTotalKes", "actualConfirmedTotalKes", "differenceKes", "status", "recordedByUid", "createdAt"]
     }
   },
   "firestore": {
@@ -1231,6 +1483,14 @@
       "schema": { "$ref": "#/entities/PaymentRequestRecord" },
       "description": "Member-initiated payment intents awaiting M-Pesa confirmation and Treasurer ledger verification."
     },
+    "/config/{configId}": {
+      "schema": { "$ref": "#/entities/PaymentConfigRecord" },
+      "description": "Protected authoritative payment configuration (config/payment -> treasurerPhoneNumber) readable by approved members and editable only by Chairperson or Admin."
+    },
+    "/payment_requests/{requestId}": {
+      "schema": { "$ref": "#/entities/StandardPaymentRequestRecord" },
+      "description": "Standardized real-time payment intent and preparation status contract shared across website and AllyMember Simulated USSD."
+    },
     "/treasurerSubmissions/{submissionId}": {
       "schema": { "$ref": "#/entities/TreasurerSubmissionRecord" },
       "description": "M-Pesa payment confirmations detected by Allies Treasurer or Website SMS triage awaiting verification and posting."
@@ -1274,6 +1534,51 @@
     "/connectTranscripts/{transcriptId}": {
       "schema": { "$ref": "#/entities/ConnectTranscriptRecord" },
       "description": "AI-consented meeting transcripts and Secretary-reviewed SAVA minute drafts."
+    },
+    "/reversalRequests/{reversalId}": {
+      "schema": { "$ref": "#/entities/ReversalRequestRecord" },
+      "description": "Member reversal/refund requests requiring independent Treasurer and Chairperson approval."
+    },
+    "/treasuryAccounts/{accountId}": {
+      "schema": { "$ref": "#/entities/TreasuryAccountRecord" },
+      "description": "Externally confirmed M-Pesa main and M-Shwari general savings balances."
+    },
+    "/treasuryCommands/{commandId}": {
+      "schema": { "$ref": "#/entities/TreasuryCommandRecord" },
+      "description": "Authorized Firebase command queue consumed by Ally Treasurer Android app."
+    },
+    "/disbursementBatches/{batchId}": {
+      "schema": { "$ref": "#/entities/DisbursementBatchRecord" },
+      "description": "Savings and loan disbursement batches with aggregate authorization."
+    },
+    "/disbursementItems/{itemId}": {
+      "schema": { "$ref": "#/entities/DisbursementItemRecord" },
+      "description": "Per-recipient disbursement line items verified individually."
+    },
+    "/reconciliationSnapshots/{snapshotId}": {
+      "schema": { "$ref": "#/entities/ReconciliationSnapshotRecord" },
+      "description": "Append-only reconciliation snapshots comparing internal ledger vs confirmed external balances."
+    },
+    "/storedAgendas/{agendaId}": {
+      "schema": {
+        "type": "object",
+        "properties": {
+          "agendaId": { "type": "string", "maxLength": 64 },
+          "meetingNumber": { "type": "string", "maxLength": 32 },
+          "date": { "type": "string", "maxLength": 16 },
+          "startEatTime": { "type": "string", "maxLength": 20 },
+          "title": { "type": "string", "maxLength": 140 },
+          "phaseLabel": { "type": "string", "maxLength": 100 },
+          "agendaPoints": { "type": "array", "items": { "type": "string" } },
+          "expectedDecisionOutput": { "type": "string", "maxLength": 300 },
+          "isCustom": { "type": "boolean" },
+          "updatedByUid": { "type": "string", "maxLength": 128 },
+          "updatedByName": { "type": "string", "maxLength": 80 },
+          "updatedAt": { "type": "string", "format": "date-time" }
+        },
+        "required": ["agendaId", "meetingNumber", "date", "title", "updatedByUid", "updatedAt"]
+      },
+      "description": "Secretary-editable overrides and custom additions to the stored 2027-2028 fortnightly meeting agendas."
     }
   }
 }

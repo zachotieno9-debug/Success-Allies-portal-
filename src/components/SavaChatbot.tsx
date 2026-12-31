@@ -1,10 +1,12 @@
 import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { filterCountedApprovedMembers } from '../lib/memberVisibility';
 import { GoogleGenAI, ThinkingLevel, type Content } from '@google/genai';
 import {
   AlertTriangle,
   ArrowLeft,
   ArrowRight,
   Camera,
+  Check,
   CheckCircle2,
   ClipboardList,
   Clock,
@@ -51,9 +53,11 @@ import type {
   NoticeReceiptRecord,
   OfficialContactsSupportDoc,
   PaymentCategory,
+  PaymentConfigRecord,
   PaymentRequestRecord,
   PaymentSimSlot,
   RepaymentRecord,
+  StandardPaymentRequestRecord,
   TransactionDirection,
   TransactionType,
   TreasurerSubmissionRecord,
@@ -62,9 +66,12 @@ import type {
 } from '../types/portal';
 import {
   buildResolvedSupportContacts,
+  detectSavaPdfExportIntent,
   getSuggestedQuestionsForRole,
   resolveOfficialTreasurerPhone,
+  SAVA_AVATAR_URL,
   SAVA_IDENTITY,
+  stripInternalAiBranding,
   type OfficialContactInfo,
 } from '../lib/savaDirectory';
 import {
@@ -134,6 +141,7 @@ import {
   exportContributionStandingsPdf,
   exportMinutesPdf,
   exportReceiptPdf,
+  exportSavaDraftPdf,
   exportStatementPdf,
   exportUserManualPdf,
 } from '../lib/pdfExport';
@@ -169,6 +177,8 @@ interface ChatMessageItem {
   recommendedOfficialKey?: string;
   offerPdfStatement?: boolean;
   offerUserManualPdf?: boolean;
+  offerDraftPdf?: boolean;
+  pdfTitle?: string;
   personalSummary?: SavaPersonalSummaryPayload | null;
   matchingReceipts?: DigitalReceipt[];
   offerCheckInAction?: {
@@ -194,11 +204,19 @@ interface BrowserSpeechRecognition {
   interimResults: boolean;
   continuous: boolean;
   maxAlternatives: number;
-  onresult: ((event: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+  onresult:
+    | ((event: {
+        resultIndex?: number;
+        results: ArrayLike<
+          ArrayLike<{ transcript: string }> & { isFinal?: boolean }
+        >;
+      }) => void)
+    | null;
   onerror: ((event: { error?: string }) => void) | null;
   onend: (() => void) | null;
   start: () => void;
   stop: () => void;
+  abort?: () => void;
 }
 
 let clientHydrogenCooldownUntil = 0;
@@ -219,15 +237,21 @@ function loadPersistedSavaMessages(userAccount: UserAccount): ChatMessageItem[] 
     if (!Array.isArray(parsed) || parsed.length === 0) {
       return [makeWelcomeMessage(userAccount)];
     }
-    const valid = parsed.filter(
-      (item): item is ChatMessageItem =>
-        Boolean(item) &&
-        typeof item === 'object' &&
-        typeof (item as ChatMessageItem).id === 'string' &&
-        ((item as ChatMessageItem).role === 'user' ||
-          (item as ChatMessageItem).role === 'assistant') &&
-        typeof (item as ChatMessageItem).text === 'string'
-    );
+    const valid = parsed
+      .filter(
+        (item): item is ChatMessageItem =>
+          Boolean(item) &&
+          typeof item === 'object' &&
+          typeof (item as ChatMessageItem).id === 'string' &&
+          ((item as ChatMessageItem).role === 'user' ||
+            (item as ChatMessageItem).role === 'assistant') &&
+          typeof (item as ChatMessageItem).text === 'string'
+      )
+      .map((item) =>
+        item.role === 'assistant'
+          ? { ...item, text: stripInternalAiBranding(item.text) }
+          : item
+      );
     return valid.length > 0 ? valid.slice(-30) : [makeWelcomeMessage(userAccount)];
   } catch {
     return [makeWelcomeMessage(userAccount)];
@@ -597,6 +621,7 @@ export interface SavaChatbotProps {
   auditLogs: AuditLogRecord[];
   clockState: NairobiClockState;
   officialContacts: OfficialContactsSupportDoc | null;
+  paymentConfig?: PaymentConfigRecord | null;
   approvedKbChunks: KbChunkRecord[];
   fraudAlerts?: FraudAlertRecord[];
   clearanceCertificates?: LoanClearanceCertificateRecord[];
@@ -604,6 +629,7 @@ export interface SavaChatbotProps {
   noticeReceipts?: NoticeReceiptRecord[];
   meetingResponses?: MeetingResponseRecord[];
   paymentRequests?: PaymentRequestRecord[];
+  standardPaymentRequests?: StandardPaymentRequestRecord[];
   treasurerSubmissions?: TreasurerSubmissionRecord[];
   onNavigate: (target: SavaNavigationTarget) => void;
   defaultOpen?: boolean;
@@ -628,11 +654,10 @@ function nowTimeLabel(): string {
 }
 
 function makeWelcomeMessage(userAccount: UserAccount): ChatMessageItem {
-  const modelMeta = getSavaGeminiModelForRole(userAccount.role);
   return {
     id: 'sava_welcome',
     role: 'assistant',
-    text: `Hello ${userAccount.displayName}! (${userAccount.role.toUpperCase()} · ${userAccount.memberCode})\nActive AI Engine: ${modelMeta.label}\n\n${SAVA_IDENTITY.welcomeMessage}`,
+    text: `Hello ${userAccount.displayName}! (${userAccount.role.toUpperCase()} · ${userAccount.memberCode})\n\n${SAVA_IDENTITY.welcomeMessage}`,
     timestamp: nowTimeLabel(),
     status: 'answered',
   };
@@ -721,6 +746,7 @@ export function SavaChatbot({
   auditLogs,
   clockState,
   officialContacts,
+  paymentConfig = null,
   approvedKbChunks,
   fraudAlerts = [],
   clearanceCertificates = [],
@@ -728,6 +754,7 @@ export function SavaChatbot({
   noticeReceipts = [],
   meetingResponses = [],
   paymentRequests = [],
+  standardPaymentRequests = [],
   treasurerSubmissions = [],
   onNavigate,
   defaultOpen = false,
@@ -755,6 +782,7 @@ export function SavaChatbot({
   const [checkInBusyId, setCheckInBusyId] = useState<string | null>(null);
   const [histBusy, setHistBusy] = useState(false);
   const [actionNotice, setActionNotice] = useState('');
+  const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
   const [payNowMs, setPayNowMs] = useState(() => Date.now());
   const [guideCustomAmountByMsgId, setGuideCustomAmountByMsgId] = useState<Record<string, string>>({});
   const activePaymentProvider = useMemo(() => getActivePaymentProvider(), []);
@@ -837,6 +865,19 @@ export function SavaChatbot({
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const speechRecRef = useRef<BrowserSpeechRecognition | null>(null);
 
+  useEffect(() => {
+    return () => {
+      if (speechRecRef.current) {
+        try {
+          speechRecRef.current.abort?.();
+        } catch {
+          // ignore
+        }
+        speechRecRef.current = null;
+      }
+    };
+  }, []);
+
   const isTreasurer =
     userAccount.role === 'treasurer' ||
     userAccount.role === 'assistant_treasurer' ||
@@ -852,7 +893,7 @@ export function SavaChatbot({
   const officialTreasurerName = officialContacts?.treasurerName?.trim() || 'John Okise';
 
   const approvedMembers = useMemo(
-    () => directory.filter((m) => m.status === 'approved'),
+    () => filterCountedApprovedMembers(directory),
     [directory]
   );
 
@@ -1177,48 +1218,164 @@ export function SavaChatbot({
     }
   };
 
-  const handleToggleVoiceInput = () => {
+  const handleToggleVoiceInput = async () => {
     if (isListening && speechRecRef.current) {
-      speechRecRef.current.stop();
+      try {
+        speechRecRef.current.stop();
+      } catch {
+        try {
+          speechRecRef.current.abort?.();
+        } catch {
+          // ignore
+        }
+      }
+      speechRecRef.current = null;
       setIsListening(false);
       return;
     }
+
     const win = window as unknown as {
       SpeechRecognition?: new () => BrowserSpeechRecognition;
       webkitSpeechRecognition?: new () => BrowserSpeechRecognition;
     };
     const SpeechRec = win.SpeechRecognition || win.webkitSpeechRecognition;
     if (!SpeechRec) {
-      setActionNotice('Voice input is not supported in this browser. Type or upload a photo instead.');
+      setActionNotice(
+        'Voice input is not supported in this browser. Try Chrome or Samsung Internet, or type/upload a photo instead.'
+      );
       return;
     }
-    try {
-      const rec = new SpeechRec();
-      rec.lang = 'en-KE';
-      rec.interimResults = false;
-      rec.continuous = false;
-      rec.maxAlternatives = 1;
-      rec.onresult = (event) => {
-        const transcript = event.results?.[0]?.[0]?.transcript?.trim() || '';
-        if (transcript) {
-          setInput((prev) => (prev.trim() ? `${prev.trim()} ${transcript}` : transcript));
+
+    // Prime microphone permission explicitly so mobile browsers show the mic prompt reliably
+    if (navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === 'function') {
+      try {
+        const probeStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        probeStream.getTracks().forEach((t) => {
+          try {
+            t.stop();
+          } catch {
+            // ignore
+          }
+        });
+      } catch (permErr) {
+        const errName = (permErr as { name?: string })?.name || '';
+        setIsListening(false);
+        if (errName === 'NotAllowedError' || errName === 'PermissionDeniedError') {
+          setActionNotice(
+            'Microphone access is blocked. Allow Microphone permission for this site in your browser settings, then tap the mic icon again.'
+          );
+        } else if (errName === 'NotFoundError' || errName === 'DevicesNotFoundError') {
+          setActionNotice('No microphone detected on this device. Please type your message instead.');
+        } else {
+          setActionNotice(
+            'Could not access the microphone right now. Close any other app using the mic and try again.'
+          );
         }
-      };
-      rec.onerror = () => {
-        setIsListening(false);
-        setActionNotice('Microphone permission blocked or no voice detected. Check mic access and try again.');
-      };
-      rec.onend = () => {
-        setIsListening(false);
-      };
-      speechRecRef.current = rec;
-      setActionNotice('');
-      setIsListening(true);
-      rec.start();
-    } catch {
-      setIsListening(false);
-      setActionNotice('Unable to start microphone voice input right now.');
+        return;
+      }
     }
+
+    const startRecognition = (langCode: string, allowFallback: boolean) => {
+      try {
+        if (speechRecRef.current) {
+          try {
+            speechRecRef.current.abort?.();
+          } catch {
+            // ignore
+          }
+          speechRecRef.current = null;
+        }
+        const rec = new SpeechRec();
+        rec.lang = langCode;
+        rec.interimResults = true;
+        rec.continuous = false;
+        rec.maxAlternatives = 1;
+
+        let committedAny = false;
+        rec.onresult = (event) => {
+          const results = event.results;
+          if (!results) return;
+          let finalText = '';
+          let interimText = '';
+          const startIdx = typeof event.resultIndex === 'number' ? event.resultIndex : 0;
+          for (let i = startIdx; i < results.length; i++) {
+            const res = results[i];
+            const piece = res?.[0]?.transcript?.trim() || '';
+            if (!piece) continue;
+            if (res.isFinal) {
+              finalText += `${piece} `;
+            } else {
+              interimText += `${piece} `;
+            }
+          }
+          const cleanFinal = finalText.trim();
+          if (cleanFinal) {
+            committedAny = true;
+            setInput((prev) => (prev.trim() ? `${prev.trim()} ${cleanFinal}` : cleanFinal));
+            setActionNotice('');
+          } else if (interimText.trim()) {
+            setActionNotice(`Listening: "${interimText.trim()}"`);
+          }
+        };
+
+        rec.onerror = (event) => {
+          const code = String(event?.error || '');
+          if (code === 'language-not-supported' && allowFallback) {
+            startRecognition('en-US', false);
+            return;
+          }
+          speechRecRef.current = null;
+          setIsListening(false);
+          if (code === 'aborted') {
+            return;
+          }
+          if (code === 'not-allowed' || code === 'service-not-allowed') {
+            setActionNotice(
+              'Microphone permission was denied by the browser. Allow microphone access in site settings and try again.'
+            );
+          } else if (code === 'audio-capture') {
+            setActionNotice(
+              'Microphone is busy or unavailable. Close other calling/recording apps and try again.'
+            );
+          } else if (code === 'no-speech') {
+            setActionNotice('No speech heard. Tap the mic icon and speak clearly close to the microphone.');
+          } else if (code === 'network') {
+            setActionNotice('Voice recognition needs an active internet connection. Please check your network and try again.');
+          } else if (code === 'language-not-supported') {
+            setActionNotice('Voice language is not supported on this device. Please type your message.');
+          } else {
+            setActionNotice('Voice input stopped unexpectedly. Tap the mic icon to try again.');
+          }
+        };
+
+        rec.onend = () => {
+          speechRecRef.current = null;
+          setIsListening(false);
+          if (committedAny) {
+            setActionNotice('');
+          }
+        };
+
+        speechRecRef.current = rec;
+        setActionNotice('Listening... speak now.');
+        setIsListening(true);
+        rec.start();
+      } catch {
+        if (allowFallback) {
+          startRecognition('en-US', false);
+          return;
+        }
+        speechRecRef.current = null;
+        setIsListening(false);
+        setActionNotice('Unable to start microphone voice input right now. Please try again.');
+      }
+    };
+
+    const preferredLang =
+      typeof navigator !== 'undefined' && /^sw/i.test(navigator.language || '')
+        ? 'sw-KE'
+        : 'en-KE';
+    startRecognition(preferredLang, true);
   };
 
   const handleImagePicked = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -1335,7 +1492,7 @@ export function SavaChatbot({
     });
 
     // Trigger AllyMember *334# synchronously inside the user gesture BEFORE awaiting Firestore
-    markExternalAppLaunchWindow(180_000);
+    markExternalAppLaunchWindow(600_000);
     if (!options?.skipBrowserLaunch) {
       launchAllyMemberApp(allyUri);
     }
@@ -1372,7 +1529,8 @@ export function SavaChatbot({
         actor: userAccount,
         category: draft.category,
         amountKes: amountNum,
-        configuredTreasurerPhone: officialContacts?.treasurerPhone,
+        configuredTreasurerPhone:
+          paymentConfig?.treasurerPhoneNumber || officialContacts?.treasurerPhone,
         notes: draft.notes,
         relatedEntityType: '',
         relatedEntityId: '',
@@ -1683,7 +1841,7 @@ export function SavaChatbot({
         createdAtIso: createdIso,
       });
 
-      markExternalAppLaunchWindow(180_000);
+      markExternalAppLaunchWindow(600_000);
       launchAllyMemberApp(allyUri);
       setPayNowMs(nowTs);
 
@@ -1717,7 +1875,8 @@ export function SavaChatbot({
           actor: userAccount,
           category: params.category,
           amountKes: draftPayload.amountKes,
-          configuredTreasurerPhone: officialContacts?.treasurerPhone,
+          configuredTreasurerPhone:
+            paymentConfig?.treasurerPhoneNumber || officialContacts?.treasurerPhone,
           notes: params.notes,
           relatedEntityType: '',
           relatedEntityId: '',
@@ -1956,7 +2115,7 @@ export function SavaChatbot({
           mode: 'background',
           createdAtIso: createdIso,
         });
-        markExternalAppLaunchWindow(180_000);
+        markExternalAppLaunchWindow(600_000);
         launchAllyMemberApp(immediateAllyUri);
         setPayNowMs(nowTs);
         preTriggeredDraft = {
@@ -1969,7 +2128,8 @@ export function SavaChatbot({
           actor: userAccount,
           category: paymentDraft.category,
           amountKes: paymentDraft.amountKes,
-          configuredTreasurerPhone: officialContacts?.treasurerPhone,
+          configuredTreasurerPhone:
+            paymentConfig?.treasurerPhoneNumber || officialContacts?.treasurerPhone,
           notes: paymentDraft.notes,
           relatedEntityType: '',
           relatedEntityId: '',
@@ -2131,8 +2291,9 @@ Group Policy: Weekly contribution KSh ${groupConfig.weeklyContributionKes} (${gr
 Credit & Privacy Rules:
 1. Before ${groupConfig.loanActivationDateIso || '2027-10-26'} (Africa/Nairobi), loan applications and disbursements are strictly disabled and EVERY member's Current Available Loan Limit is KSh 0.00. Only quote future loan limits as simulation-only projections.
 2. Explain credit scores using the 100-point rubric (Repayment History 30, Savings Consistency 25, Weekly Contribution Reliability 20, Debt & Affordability 15, Info Reliability 10). Never ask for, accept, or display raw SMS text, personal chats, OTPs, PINs, or passwords, and never disclose another member's private financial amounts unless the user is Treasurer, Assistant Treasurer, Chairperson, or Admin.
-3. Answer clearly, warmly, and concisely in the user's language (English, Kiswahili, or Kenyan Sheng). Format key points cleanly with **bold** labels and short bullet lists when helpful. Never mention Gemini, Google AI, APIs, or underlying model names — you are simply SAVA, the Success Allies Virtual Assistant. Politely decline completely unrelated topics (like sports scores, cooking recipes, or celebrity gossip).
-4. If the user asks to pay or settle fees/loans via *334# or AllyMember, guide them warmly and confirm that the interactive AllyMember *334# payment card is ready right below your reply—they can click "Confirm & Dial *334#" or reply "Yes, confirm" to launch Safaricom *334# immediately.
+3. Answer clearly, warmly, and concisely in the user's language (English, Kiswahili, or Kenyan Sheng). Format key points cleanly with **bold** labels and short bullet lists when helpful. NEVER mention Gemini, Google AI, APIs, active AI engine names, or underlying model names — you are simply SAVA, the Success Allies Virtual Assistant.
+4. When the user asks you to draft, write, or prepare a letter, WhatsApp announcement, formal notice, report, memo, apology, or printable document, write the complete, clean, ready-to-copy text (and remind the user they can tap the Copy button or Download PDF button right below your reply). Politely decline completely unrelated topics (like sports scores, cooking recipes, or celebrity gossip).
+5. If the user asks to pay or settle fees/loans via *334# or AllyMember, guide them warmly and confirm that the interactive AllyMember *334# payment card is ready right below your reply—they can click "Confirm & Dial *334#" or reply "Yes, confirm" to launch Safaricom *334# immediately.
 Local Portal Lookup Reference:
 ${result.answer}
 
@@ -2375,10 +2536,17 @@ ${roleContextParts.join('\n')}`;
       }
     }
 
+    const sanitizedAnswer = stripInternalAiBranding(aiAnswer);
+    const shouldOfferDraftPdf =
+      !result.offerPdfStatement &&
+      !result.offerUserManualPdf &&
+      !hasMinutesDraft &&
+      detectSavaPdfExportIntent(clean, sanitizedAnswer);
+
     const assistantMsg: ChatMessageItem = {
       id: `a_${Date.now() + 1}`,
       role: 'assistant',
-      text: aiAnswer,
+      text: sanitizedAnswer,
       timestamp: nowTimeLabel(),
       status: usedGemini ? 'answered' : result.status,
       citedSources: finalSources,
@@ -2386,6 +2554,10 @@ ${roleContextParts.join('\n')}`;
       recommendedOfficialKey: shouldAttachEscalationContacts ? result.recommendedOfficial : 'none',
       offerPdfStatement: result.offerPdfStatement,
       offerUserManualPdf: result.offerUserManualPdf,
+      offerDraftPdf: shouldOfferDraftPdf,
+      pdfTitle: shouldOfferDraftPdf
+        ? clean.replace(/\s+/g, ' ').trim().slice(0, 72) || 'SAVA Document'
+        : undefined,
       personalSummary: result.personalSummary,
       matchingReceipts: result.matchingReceipts,
       offerCheckInAction: result.offerCheckInAction,
@@ -2841,9 +3013,13 @@ ${roleContextParts.join('\n')}`;
           }
         }}
         aria-label="Open Success Allies Virtual Assistant (SAVA)"
-        className={`no-print fixed ${positionClass} z-40 inline-flex items-center gap-2 px-4 py-3 min-h-[46px] rounded-full bg-[#0E6B38] hover:bg-[#0B572D] text-white text-xs sm:text-sm font-semibold shadow-lg transition-transform active:scale-95 cursor-pointer`}
+        className={`no-print fixed ${positionClass} z-40 inline-flex items-center gap-2 pl-2 pr-4 py-1.5 min-h-[48px] rounded-full bg-[#0E6B38] hover:bg-[#0B572D] text-white text-xs sm:text-sm font-semibold shadow-lg transition-transform active:scale-95 cursor-pointer border border-white/25`}
       >
-        <MessageSquare className="w-4 h-4 shrink-0" />
+        <img
+          src={SAVA_AVATAR_URL}
+          alt="SAVA"
+          className="w-8 h-8 rounded-full object-cover border border-white/60 bg-white shrink-0"
+        />
         <span className="whitespace-nowrap">Ask SAVA</span>
       </button>
     );
@@ -2872,8 +3048,12 @@ ${roleContextParts.join('\n')}`;
               <ArrowLeft className="w-5 h-5" />
             </button>
           )}
-          <div className="w-9 h-9 rounded-full bg-white/15 border border-white/20 flex items-center justify-center shrink-0">
-            <Sparkles className="w-4 h-4 text-emerald-100" />
+          <div className="w-10 h-10 rounded-full bg-white border border-white/50 flex items-center justify-center shrink-0 overflow-hidden shadow-xs">
+            <img
+              src={SAVA_AVATAR_URL}
+              alt="SAVA Assistant"
+              className="w-full h-full object-cover"
+            />
           </div>
           <div className="min-w-0">
             <h2 className="font-display text-sm sm:text-[15px] font-bold leading-tight truncate">
@@ -2882,7 +3062,7 @@ ${roleContextParts.join('\n')}`;
             <p className="text-[11px] text-emerald-100/95 flex items-center gap-1.5 truncate">
               <span className="w-1.5 h-1.5 rounded-full bg-emerald-300 shrink-0" />
               <span className="truncate">
-                Online · {activeModelMeta.label}
+                Online · Success Allies Virtual Assistant
               </span>
             </p>
           </div>
@@ -3819,6 +3999,18 @@ ${roleContextParts.join('\n')}`;
                   key={msg.id}
                   className={`flex flex-col ${isUser ? 'items-end' : 'items-start'} space-y-1`}
                 >
+                  {!isUser && (
+                    <div className="flex items-center gap-1.5 px-1">
+                      <img
+                        src={SAVA_AVATAR_URL}
+                        alt="SAVA"
+                        className="w-6 h-6 rounded-full object-cover border border-[#0E6B38]/35 bg-white shrink-0"
+                      />
+                      <span className="text-[11px] font-semibold text-[#0E6B38] dark:text-[#6EE7A0]">
+                        SAVA
+                      </span>
+                    </div>
+                  )}
                   <div
                     className={`max-w-[88%] sm:max-w-[78%] rounded-2xl px-3.5 py-2.5 text-[13px] sm:text-sm leading-relaxed shadow-xs ${
                       isUser
@@ -4046,7 +4238,7 @@ ${roleContextParts.join('\n')}`;
                           mode: 'background',
                           createdAtIso: createdIso,
                         });
-                        markExternalAppLaunchWindow(180_000);
+                        markExternalAppLaunchWindow(600_000);
                         launchAllyMemberApp(allyUri);
                         setPayNowMs(nowTs);
                         const cardId = `pay_g_${nowTs}`;
@@ -4076,7 +4268,8 @@ ${roleContextParts.join('\n')}`;
                           actor: userAccount,
                           category,
                           amountKes: Math.round(amountKes),
-                          configuredTreasurerPhone: officialContacts?.treasurerPhone,
+                          configuredTreasurerPhone:
+                            paymentConfig?.treasurerPhoneNumber || officialContacts?.treasurerPhone,
                           notes,
                           relatedEntityType: '',
                           relatedEntityId: '',
@@ -4188,12 +4381,12 @@ ${roleContextParts.join('\n')}`;
                                     resolveAndLaunchDirect(
                                       'fine',
                                       guide.absencePenaltyKes,
-                                      'Fixed absence penalty settlement via SAVA *334#'
+                                      'Fixed inattendance/absence penalty settlement via SAVA *334#'
                                     )
                                   }
                                   className="px-3 py-1.5 rounded-lg bg-[#0E6B38] hover:bg-[#0B572D] text-white font-semibold text-[11px] cursor-pointer"
                                 >
-                                  Absence Penalty (KSh {guide.absencePenaltyKes})
+                                  Inattendance / Absence Penalty (KSh {guide.absencePenaltyKes})
                                 </button>
                                 <button
                                   type="button"
@@ -4305,7 +4498,13 @@ ${roleContextParts.join('\n')}`;
                       const livePayReq = resolvedRequestId
                         ? paymentRequests.find((r) => r.id === resolvedRequestId) || null
                         : null;
-                      const isVerifiedPosted = livePayReq?.status === 'verified';
+                      const liveStdReq = resolvedRequestId
+                        ? standardPaymentRequests.find(
+                            (r) => r.requestId === resolvedRequestId || r.id === resolvedRequestId
+                          ) || null
+                        : null;
+                      const isVerifiedPosted =
+                        livePayReq?.status === 'verified' || liveStdReq?.status === 'confirmed';
                       const directAllyUri = buildAllyMemberPayUri({
                         requestId: resolvedRequestId,
                         category: draft.category,
@@ -4451,7 +4650,7 @@ ${roleContextParts.join('\n')}`;
                                     e.preventDefault();
                                     return;
                                   }
-                                  markExternalAppLaunchWindow(180_000);
+                                  markExternalAppLaunchWindow(600_000);
                                   void handleConfirmAndTriggerPayment(
                                     msg.id,
                                     { ...draft, requestId: resolvedRequestId },
@@ -4473,7 +4672,7 @@ ${roleContextParts.join('\n')}`;
                               <div className="flex justify-end">
                                 <a
                                   href="tel:*334%23"
-                                  onClick={() => markExternalAppLaunchWindow(180_000)}
+                                  onClick={() => markExternalAppLaunchWindow(600_000)}
                                   className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#0E6B38] dark:text-[#6EE7A0] hover:underline"
                                 >
                                   <Phone className="w-3 h-3" />
@@ -4485,9 +4684,13 @@ ${roleContextParts.join('\n')}`;
                             const savaPrepDisplay = getActivePaymentProvider(livePayReq?.paymentProvider).describePreparation({
                               status: livePayReq?.status || 'initiated',
                               ussdStatus: livePayReq?.ussdStatus || 'ussd_triggered',
-                              preparationNote: livePayReq?.preparationNote,
-                              mpesaCode: livePayReq?.mpesaCode || '',
-                              createdAtMs: livePayReq?.createdAt?.toMillis?.() ?? null,
+                              standardStatus: liveStdReq?.status,
+                              preparationNote: liveStdReq?.preparationNote || livePayReq?.preparationNote,
+                              mpesaCode: liveStdReq?.mpesaCode || livePayReq?.mpesaCode || '',
+                              createdAtMs:
+                                liveStdReq?.createdAt?.toMillis?.() ??
+                                livePayReq?.createdAt?.toMillis?.() ??
+                                null,
                               localStartedAtMs: draft.triggeredAtMs,
                               nowMs: payNowMs,
                             });
@@ -4523,7 +4726,7 @@ ${roleContextParts.join('\n')}`;
                               <div className="flex flex-wrap items-center gap-2">
                                 <a
                                   href={directAllyUri}
-                                  onClick={() => markExternalAppLaunchWindow(180_000)}
+                                  onClick={() => markExternalAppLaunchWindow(600_000)}
                                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0E6B38] hover:bg-[#0B572D] text-white text-[11px] font-semibold"
                                 >
                                   <Smartphone className="w-3.5 h-3.5" />
@@ -4532,7 +4735,7 @@ ${roleContextParts.join('\n')}`;
                                 </a>
                                 <a
                                   href="tel:*334%23"
-                                  onClick={() => markExternalAppLaunchWindow(180_000)}
+                                  onClick={() => markExternalAppLaunchWindow(600_000)}
                                   className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] text-[11px] font-semibold text-[#14231B] dark:text-[#EAF2EC]"
                                 >
                                   <Phone className="w-3 h-3" />
@@ -4630,6 +4833,38 @@ ${roleContextParts.join('\n')}`;
                         >
                           <Download className="w-3.5 h-3.5 shrink-0" />
                           <span>Download User Manual PDF</span>
+                        </button>
+                      </div>
+                    )}
+
+                    {msg.offerDraftPdf && (
+                      <div className="mt-2.5">
+                        <button
+                          type="button"
+                          disabled={pdfBusyId === msg.id}
+                          onClick={async () => {
+                            setPdfBusyId(msg.id);
+                            try {
+                              await exportSavaDraftPdf({
+                                title: msg.pdfTitle || 'SAVA Draft & Summary',
+                                body: msg.text,
+                                memberName: userAccount.displayName,
+                                roleLabel: userAccount.role,
+                              });
+                            } catch (err) {
+                              setActionNotice(
+                                err instanceof Error ? err.message : 'Unable to generate PDF.'
+                              );
+                            } finally {
+                              setPdfBusyId(null);
+                            }
+                          }}
+                          className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[36px] rounded-lg bg-[#0E6B38] hover:bg-[#0B572D] text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
+                        >
+                          <Download className="w-3.5 h-3.5 shrink-0" />
+                          <span>
+                            {pdfBusyId === msg.id ? 'Generating PDF...' : 'Download SAVA PDF'}
+                          </span>
                         </button>
                       </div>
                     )}
@@ -4751,6 +4986,64 @@ ${roleContextParts.join('\n')}`;
                       <div className="flex items-center gap-1">
                         <button
                           type="button"
+                          onClick={async () => {
+                            try {
+                              await navigator.clipboard.writeText(msg.text);
+                              setCopiedMsgId(msg.id);
+                              window.setTimeout(() => {
+                                setCopiedMsgId((prev) => (prev === msg.id ? null : prev));
+                              }, 2000);
+                            } catch {
+                              setActionNotice('Copy failed — please select text manually.');
+                            }
+                          }}
+                          aria-label="Copy SAVA response"
+                          title="Copy message"
+                          className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded cursor-pointer ${
+                            copiedMsgId === msg.id
+                              ? 'text-[#0E6B38] dark:text-[#6EE7A0] font-semibold'
+                              : 'hover:text-[#14231B] dark:hover:text-[#EAF2EC]'
+                          }`}
+                        >
+                          {copiedMsgId === msg.id ? (
+                            <>
+                              <Check className="w-3 h-3" />
+                              <span>Copied</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="w-3 h-3" />
+                              <span>Copy</span>
+                            </>
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            setPdfBusyId(msg.id);
+                            try {
+                              await exportSavaDraftPdf({
+                                title: msg.pdfTitle || msg.questionContext || 'SAVA Summary',
+                                body: msg.text,
+                                memberName: userAccount.displayName,
+                                roleLabel: userAccount.role,
+                              });
+                            } catch {
+                              setActionNotice('Unable to export PDF for this message.');
+                            } finally {
+                              setPdfBusyId(null);
+                            }
+                          }}
+                          disabled={pdfBusyId === msg.id}
+                          aria-label="Download SAVA message as PDF"
+                          title="Save as PDF"
+                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded cursor-pointer hover:text-[#14231B] dark:hover:text-[#EAF2EC] disabled:opacity-50"
+                        >
+                          <Download className="w-3 h-3" />
+                          <span>{pdfBusyId === msg.id ? 'PDF...' : 'PDF'}</span>
+                        </button>
+                        <button
+                          type="button"
                           disabled={Boolean(msg.feedback)}
                           onClick={() => void handleFeedback(msg.id, 'helpful')}
                           aria-label="Mark answer helpful"
@@ -4802,7 +5095,7 @@ ${roleContextParts.join('\n')}`;
             {actionNotice && (
               <div
                 className={`rounded-xl px-3 py-2 text-[11px] border ${
-                  /^(Gemini AI|Unable|Assistant)/i.test(actionNotice)
+                  /^(Unable|Assistant|Notice)/i.test(actionNotice)
                     ? 'border-amber-300 bg-amber-50 dark:bg-amber-950/30 text-amber-800 dark:text-amber-200'
                     : 'border-emerald-200 bg-emerald-50/70 dark:bg-emerald-950/25 text-[#0E6B38] dark:text-[#6EE7A0]'
                 }`}
@@ -4913,7 +5206,7 @@ ${roleContextParts.join('\n')}`;
             </button>
             <button
               type="button"
-              onClick={handleToggleVoiceInput}
+              onClick={() => void handleToggleVoiceInput()}
               aria-label={isListening ? 'Stop voice input' : 'Start voice input'}
               title={isListening ? 'Listening... tap to stop' : 'Speak to SAVA'}
               className={`p-2.5 min-h-[44px] min-w-[42px] rounded-xl border flex items-center justify-center cursor-pointer shrink-0 transition-colors ${

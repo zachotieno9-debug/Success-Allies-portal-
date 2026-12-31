@@ -6,7 +6,10 @@ import { BrandLogo } from './components/BrandLogo';
 import { LandingPage } from './components/LandingPage';
 import { OfflineBanner } from './components/PWAControls';
 import { clearNonStaticRuntimeStateOnLogout, usePWAInstall } from './hooks/usePWAInstall';
-import { extractMeetingIdFromPathname } from './lib/connectHelpers';
+import {
+  extractConnectMeetingIdFromSearch,
+  extractMeetingIdFromPathname,
+} from './lib/connectHelpers';
 import { importWithRetry, lazyWithRetry } from './lib/moduleLoader';
 
 const loadAuthViewsModule = (allowReload = true) =>
@@ -85,7 +88,12 @@ function extractShareTargetTextFromLocation(): { sharedText: string; shouldScrub
 function detectInitialPublicView(): PublicRoute {
   if (typeof window === 'undefined') return 'landing';
   const path = window.location.pathname.toLowerCase();
-  if (extractMeetingIdFromPathname(window.location.pathname)) return 'login';
+  if (
+    extractMeetingIdFromPathname(window.location.pathname) ||
+    extractConnectMeetingIdFromSearch(window.location.search)
+  ) {
+    return 'login';
+  }
   if (path === '/about') return 'about';
   if (path === '/privacy') return 'privacy';
   if (path === '/apply') return 'apply';
@@ -106,7 +114,10 @@ function PortalApp() {
 
   const [pendingConnectMeetingId, setPendingConnectMeetingId] = useState<string | null>(() => {
     if (typeof window === 'undefined') return null;
-    return extractMeetingIdFromPathname(window.location.pathname);
+    return (
+      extractMeetingIdFromPathname(window.location.pathname) ||
+      extractConnectMeetingIdFromSearch(window.location.search)
+    );
   });
 
   const [initialShareExtraction] = useState(() => extractShareTargetTextFromLocation());
@@ -465,11 +476,12 @@ function PortalApp() {
           pendingConnectMeetingId={pendingConnectMeetingId}
           onClearPendingConnectMeetingId={() => {
             setPendingConnectMeetingId(null);
-            if (
-              typeof window !== 'undefined' &&
-              extractMeetingIdFromPathname(window.location.pathname)
-            ) {
-              window.history.replaceState({}, '', '/');
+            if (typeof window !== 'undefined') {
+              const hasMeetingPath = Boolean(extractMeetingIdFromPathname(window.location.pathname));
+              const hasConnectQuery = Boolean(extractConnectMeetingIdFromSearch(window.location.search));
+              if (hasMeetingPath || hasConnectQuery) {
+                window.history.replaceState({}, '', '/');
+              }
             }
           }}
           isOnline={isOnline}

@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { isExcludedDuplicateMemberAccount } from '../lib/memberVisibility';
 import { EmailAuthProvider, reauthenticateWithCredential, updatePassword } from 'firebase/auth';
 import {
   Archive,
@@ -59,6 +60,7 @@ import {
   shortenExternalAppLaunchGrace,
   updateAnnouncementPin,
   updateOwnProfile,
+  updateOwnProfileAvatar,
 } from '../lib/portalService';
 import { CompanionAppsHubCard } from './CompanionAppsHubCard';
 import { MemberAvatar } from './MemberAvatar';
@@ -901,6 +903,7 @@ export function MemberDirectoryView({
     const q = searchQuery.trim().toLowerCase();
     return directory.filter((m) => {
       if (m.status !== 'approved') return false;
+      if (isExcludedDuplicateMemberAccount(m)) return false;
       if (roleFilter !== 'all' && m.role !== roleFilter) return false;
       if (!q) return true;
       return (
@@ -1096,16 +1099,9 @@ export function ProfileSettingsView({
     setErr('');
     setBusy(true);
     try {
-      const safeDisplayName =
-        displayName.trim().length >= 2 ? displayName.trim() : currentUser.displayName;
-      await updateOwnProfile({
+      await updateOwnProfileAvatar({
         uid: currentUser.uid,
-        displayName: safeDisplayName,
-        mpesaName,
         profilePictureUrl: nextUrl,
-        phone: phone || privateInfo?.phone || '',
-        nextOfKin: nextOfKin || privateInfo?.nextOfKin || '',
-        email: auth.currentUser?.email || privateInfo?.email || '',
       });
       photoDirtyRef.current = false;
       await onProfileUpdated();

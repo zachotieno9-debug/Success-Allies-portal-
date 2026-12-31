@@ -40,6 +40,10 @@ import {
 } from 'lucide-react';
 import { auth, db, handleFirestoreError, OperationType } from '../lib/firebase';
 import {
+  filterCountedApprovedMembers,
+  isExcludedDuplicateMemberAccount,
+} from '../lib/memberVisibility';
+import {
   AUTO_CUTOFF_ACTIVE_FROM_MONDAY,
   buildAllyMemberMeetAlertUri,
   buildMondayMeetWhatsAppText,
@@ -67,11 +71,15 @@ import {
   markNotificationRead,
   queuePendingPaymentPatienceSms,
   submitSelfAttendanceCheckIn,
+  syncPaymentConfigFromContacts,
   verifyAndPostPaymentRequest,
   verifyAndPostTreasurerSubmissionDirect,
 } from '../lib/portalService';
 import { createConnectMeetingApi } from '../lib/connectService';
-import { isConnectMeetingKeepAliveActive } from '../lib/connectHelpers';
+import {
+  extractConnectMeetingIdFromText,
+  isConnectMeetingKeepAliveActive,
+} from '../lib/connectHelpers';
 import { MemberAvatar } from './MemberAvatar';
 import {
   getApproved2027MeetingByDate,
@@ -119,12 +127,30 @@ import {
   type NoticeReceiptRecord,
   type NotificationDeliveryLogRecord,
   type OfficialContactsSupportDoc,
+  type PaymentConfigRecord,
   type PaymentRequestRecord,
   type RepaymentRecord,
   type SmsDispatchLogRecord,
+  type StandardPaymentRequestRecord,
   type TreasurerSubmissionRecord,
   type UserAccount,
+  type ReversalRequestRecord,
+  type TreasuryAccountRecord,
+  type TreasuryCommandRecord,
+  type DisbursementBatchRecord,
+  type DisbursementItemRecord,
+  type ReconciliationSnapshotRecord,
+  type StoredAgendaRecord,
 } from '../types/portal';
+import {
+  subscribeDisbursementBatches,
+  subscribeDisbursementItems,
+  subscribeReconciliationSnapshots,
+  subscribeReversalRequests,
+  subscribeTreasuryAccounts,
+  subscribeTreasuryCommands,
+} from '../lib/treasuryService';
+import { subscribeStoredAgendas } from '../lib/agendaService';
 import type { SavaNavigationTarget } from '../lib/savaLocalEngine';
 import { exportUserManualPdf } from '../lib/pdfExport';
 import { lazyWithRetry } from '../lib/moduleLoader';
@@ -204,10 +230,7 @@ function WorkspaceLoadingFallback() {
   );
 }
 
-function getDefaultNavForRole(role: UserAccount['role']): PortalNavKey {
-  if (role === 'secretary') return 'secretary';
-  if (role === 'treasurer' || role === 'assistant_treasurer') return 'treasurer';
-  if (role === 'chairperson' || role === 'admin') return 'chairperson';
+function getDefaultNavForRole(_role: UserAccount['role']): PortalNavKey {
   return 'member';
 }
 
@@ -253,6 +276,8 @@ export function AuthenticatedPortal({
   const [memberSubTab, setMemberSubTab] = useState<
     'overview' | 'statement' | 'receipts' | 'loans' | 'minutes'
   >(() => (verifyReceiptQuery ? 'receipts' : 'overview'));
+  const [payFocusTick, setPayFocusTick] = useState(0);
+  const [payTabHighlighted, setPayTabHighlighted] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [nairobiNowMs, setNairobiNowMs] = useState<number>(() => Date.now());
   const [alertsEnabled, setAlertsEnabled] = useState<boolean>(() => {
@@ -287,6 +312,7 @@ export function AuthenticatedPortal({
   const [auditLogs, setAuditLogs] = useState<AuditLogRecord[]>([]);
   const [attendanceRecords, setAttendanceRecords] = useState<AttendanceCheckInRecord[]>([]);
   const [officialContacts, setOfficialContacts] = useState<OfficialContactsSupportDoc | null>(null);
+  const [paymentConfig, setPaymentConfig] = useState<PaymentConfigRecord | null>(null);
   const [approvedKbChunks, setApprovedKbChunks] = useState<KbChunkRecord[]>([]);
   const [notifications, setNotifications] = useState<InAppNotificationRecord[]>([]);
   const [clearanceCertificates, setClearanceCertificates] = useState<LoanClearanceCertificateRecord[]>([]);
@@ -296,6 +322,9 @@ export function AuthenticatedPortal({
     MembershipApplicationRecord[]
   >([]);
   const [paymentRequests, setPaymentRequests] = useState<PaymentRequestRecord[]>([]);
+  const [standardPaymentRequests, setStandardPaymentRequests] = useState<
+    StandardPaymentRequestRecord[]
+  >([]);
   const [treasurerSubmissions, setTreasurerSubmissions] = useState<TreasurerSubmissionRecord[]>([]);
   const [meetingResponses, setMeetingResponses] = useState<MeetingResponseRecord[]>([]);
   const [notificationDeliveryLogs, setNotificationDeliveryLogs] = useState<
@@ -308,6 +337,13 @@ export function AuthenticatedPortal({
     []
   );
   const [memberPhonesByUid, setMemberPhonesByUid] = useState<Record<string, string>>({});
+  const [reversalRequests, setReversalRequests] = useState<ReversalRequestRecord[]>([]);
+  const [treasuryAccounts, setTreasuryAccounts] = useState<TreasuryAccountRecord[]>([]);
+  const [treasuryCommands, setTreasuryCommands] = useState<TreasuryCommandRecord[]>([]);
+  const [disbursementBatches, setDisbursementBatches] = useState<DisbursementBatchRecord[]>([]);
+  const [disbursementItems, setDisbursementItems] = useState<DisbursementItemRecord[]>([]);
+  const [reconciliationSnapshots, setReconciliationSnapshots] = useState<ReconciliationSnapshotRecord[]>([]);
+  const [storedAgendas, setStoredAgendas] = useState<StoredAgendaRecord[]>([]);
   const [sharedRoleNotice, setSharedRoleNotice] = useState('');
   const [rulesSyncWarning, setRulesSyncWarning] = useState('');
   const [noticeBannerDismissed, setNoticeBannerDismissed] = useState(false);
@@ -338,6 +374,7 @@ export function AuthenticatedPortal({
   >(new Map());
   const patienceSmsAttemptedRef = useRef<Set<string>>(new Set());
   const ussdSyncSigRef = useRef<string>('');
+  const paymentConfigSyncSigRef = useRef<string>('');
   const [meetBellMuted, setMeetBellMuted] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
     try {
@@ -470,6 +507,7 @@ export function AuthenticatedPortal({
       if (
         href.startsWith('allymember://') ||
         href.startsWith('alliestreasurer://') ||
+        href.startsWith('allytreasurer://') ||
         href.startsWith('tel:') ||
         href.includes('meet.google.com') ||
         href.includes('wa.me/') ||
@@ -857,6 +895,28 @@ export function AuthenticatedPortal({
       )
     );
 
+    // 10b. Protected Payment Config (config/payment -> authoritative treasurerPhoneNumber)
+    unsubs.push(
+      onSnapshot(
+        doc(db, 'config', 'payment'),
+        (snap) => {
+          if (snap.exists()) {
+            setPaymentConfig(snap.data() as PaymentConfigRecord);
+          } else {
+            setPaymentConfig(null);
+          }
+        },
+        (err) => {
+          const code = (err as { code?: string })?.code;
+          if (code === 'permission-denied') {
+            setPaymentConfig(null);
+            return;
+          }
+          handleFirestoreError(err, OperationType.GET, 'config/payment');
+        }
+      )
+    );
+
     // 11. Approved Knowledge Base Chunks for SAVA Local Retrieval
     unsubs.push(
       onSnapshot(
@@ -1040,6 +1100,47 @@ export function AuthenticatedPortal({
         }
       )
     );
+
+    // 17b. Standardized Payment Requests Contract (`payment_requests/{requestId}` for Website & AllyMember USSD)
+    const stdPayQuery = isFinanceOfficer
+      ? collection(db, 'payment_requests')
+      : query(collection(db, 'payment_requests'), where('memberId', '==', firebaseUser.uid));
+    unsubs.push(
+      onSnapshot(
+        stdPayQuery,
+        (snap) => {
+          const list = snap.docs.map((d) => ({
+            id: d.id,
+            ...(d.data() as StandardPaymentRequestRecord),
+          }));
+          list.sort((a, b) => (b.createdAt?.toMillis?.() ?? 0) - (a.createdAt?.toMillis?.() ?? 0));
+          setStandardPaymentRequests(list);
+        },
+        (err) => {
+          const code = (err as { code?: string })?.code;
+          if (code === 'permission-denied') {
+            setStandardPaymentRequests([]);
+            return;
+          }
+          handleFirestoreError(err, OperationType.LIST, 'payment_requests');
+        }
+      )
+    );
+
+    // 17c. Comprehensive Financial Management Upgrade Collections
+    unsubs.push(subscribeReversalRequests(userAccount, setReversalRequests));
+    unsubs.push(subscribeTreasuryCommands(userAccount, setTreasuryCommands));
+    unsubs.push(subscribeDisbursementItems(userAccount, setDisbursementItems));
+    unsubs.push(subscribeStoredAgendas(setStoredAgendas));
+    if (isFinanceOfficer || userAccount.role === 'secretary') {
+      unsubs.push(subscribeTreasuryAccounts(setTreasuryAccounts));
+      unsubs.push(subscribeDisbursementBatches(setDisbursementBatches));
+      unsubs.push(subscribeReconciliationSnapshots(setReconciliationSnapshots));
+    } else {
+      setTreasuryAccounts([]);
+      setDisbursementBatches([]);
+      setReconciliationSnapshots([]);
+    }
 
     // 18. Allies Treasurer M-Pesa Submissions (Finance Officers Read; Treasurer & Admin Action)
     if (isFinanceOfficer) {
@@ -1406,7 +1507,14 @@ export function AuthenticatedPortal({
   }, [isOnline, nairobiNowMs, paymentRequests, userAccount]);
 
   useEffect(() => {
-    if (!isActiveMeetingMonday || !clockState.isReminderActive || myCurrentAttendance) return;
+    if (
+      !isActiveMeetingMonday ||
+      !clockState.isReminderActive ||
+      myCurrentAttendance ||
+      isExcludedDuplicateMemberAccount(userAccount)
+    ) {
+      return;
+    }
     if (!alertsEnabled || typeof Notification === 'undefined' || Notification.permission !== 'granted') {
       return;
     }
@@ -1437,10 +1545,9 @@ export function AuthenticatedPortal({
       const checkedInUids = new Set(
         attendanceRecords.filter((a) => a.weekDate === weekDate).map((a) => a.memberUid)
       );
-      const missingMembers = directory
+      const missingMembers = filterCountedApprovedMembers(directory)
         .filter(
           (m) =>
-            m.status === 'approved' &&
             !checkedInUids.has(m.uid) &&
             !cutoffAttemptedRef.current.has(`${weekDate}:${m.uid}`)
         )
@@ -1471,6 +1578,7 @@ export function AuthenticatedPortal({
       return;
     }
 
+    if (isExcludedDuplicateMemberAccount(userAccount)) return;
     const selfKey = `${weekDate}:${userAccount.uid}`;
     if (!myCurrentAttendance && !cutoffAttemptedRef.current.has(selfKey)) {
       cutoffAttemptedRef.current.add(selfKey);
@@ -1596,9 +1704,76 @@ export function AuthenticatedPortal({
   );
 
   const officialTreasurerPhoneResolved = useMemo(
-    () => resolveOfficialTreasurerPhone(officialContacts?.treasurerPhone),
-    [officialContacts?.treasurerPhone]
+    () =>
+      resolveOfficialTreasurerPhone(
+        paymentConfig?.treasurerPhoneNumber || officialContacts?.treasurerPhone
+      ),
+    [officialContacts?.treasurerPhone, paymentConfig?.treasurerPhoneNumber]
   );
+
+  const effectiveOfficialContacts = useMemo<OfficialContactsSupportDoc | null>(() => {
+    if (!officialContacts && !paymentConfig) return null;
+    return {
+      chairpersonName: officialContacts?.chairpersonName || '',
+      chairpersonPhone: officialContacts?.chairpersonPhone || '',
+      secretaryName: officialContacts?.secretaryName || '',
+      secretaryPhone: officialContacts?.secretaryPhone || '',
+      treasurerName:
+        paymentConfig?.treasurerName ||
+        officialContacts?.treasurerName ||
+        'Official Treasurer',
+      treasurerPhone: officialTreasurerPhoneResolved,
+      treasurerWhatsappEnabled: officialContacts?.treasurerWhatsappEnabled ?? false,
+      technicalEmail: officialContacts?.technicalEmail || '',
+      note: officialContacts?.note || '',
+      updatedByUid: officialContacts?.updatedByUid || paymentConfig?.updatedByUid || '',
+      updatedByName: officialContacts?.updatedByName || paymentConfig?.updatedByName || '',
+      updatedAt: officialContacts?.updatedAt || paymentConfig?.updatedAt,
+    };
+  }, [officialContacts, officialTreasurerPhoneResolved, paymentConfig]);
+
+  // Ensure protected `config/payment` stays seeded & synchronized when Chairperson/Admin opens the portal
+  useEffect(() => {
+    if (
+      userAccount.status !== 'approved' ||
+      !['chairperson', 'admin'].includes(userAccount.role) ||
+      !isOnline
+    ) {
+      return;
+    }
+    const targetPhone = resolveOfficialTreasurerPhone(officialContacts?.treasurerPhone);
+    const targetName = (officialContacts?.treasurerName || 'Official Treasurer').trim();
+    const targetWeekly = Math.max(1, Math.round(effectiveGroupConfig.weeklyContributionKes || 200));
+    if (
+      paymentConfig &&
+      paymentConfig.treasurerPhoneNumber === targetPhone &&
+      paymentConfig.treasurerName === targetName &&
+      paymentConfig.defaultWeeklyContributionKes === targetWeekly
+    ) {
+      return;
+    }
+    const sig = `${targetPhone}|${targetName}|${targetWeekly}`;
+    if (paymentConfigSyncSigRef.current === sig) return;
+    paymentConfigSyncSigRef.current = sig;
+    void syncPaymentConfigFromContacts({
+      treasurerPhoneNumber: targetPhone,
+      treasurerName: targetName,
+      defaultWeeklyContributionKes: targetWeekly,
+      inattendancePenaltyKes: 100,
+      latePenaltyKes: 50,
+      actor: userAccount,
+    }).catch((err) => {
+      paymentConfigSyncSigRef.current = '';
+      console.warn('config/payment sync skipped:', err);
+    });
+  }, [
+    effectiveGroupConfig.weeklyContributionKes,
+    isOnline,
+    officialContacts?.treasurerName,
+    officialContacts?.treasurerPhone,
+    paymentConfig,
+    userAccount,
+  ]);
 
   // Allies Treasurer Live Auto-Reconciler:
   // When Treasurer / Assistant Treasurer / Admin session is online, automatically reconcile
@@ -2037,7 +2212,7 @@ export function AuthenticatedPortal({
     void ensureAndBroadcastFortnightlyMeetingNotice({
       wave: '08:10_EAT',
       mondayIso: clockState.mondayIso,
-      approvedMembers: directory.filter((m) => m.status === 'approved'),
+      approvedMembers: filterCountedApprovedMembers(directory),
       meetings,
       connectMeetings,
       existingDispatchLogs: smsDispatchLogs,
@@ -2091,7 +2266,7 @@ export function AuthenticatedPortal({
     void ensureAndBroadcastFortnightlyMeetingNotice({
       wave: '20:30_EAT',
       mondayIso: clockState.mondayIso,
-      approvedMembers: directory.filter((m) => m.status === 'approved'),
+      approvedMembers: filterCountedApprovedMembers(directory),
       meetings,
       connectMeetings,
       existingDispatchLogs: smsDispatchLogs,
@@ -2143,7 +2318,7 @@ export function AuthenticatedPortal({
         void ensureAndBroadcastFortnightlyMeetingNotice({
           wave: '21:00_EAT',
           mondayIso: clockState.mondayIso,
-          approvedMembers: directory.filter((m) => m.status === 'approved'),
+          approvedMembers: filterCountedApprovedMembers(directory),
           meetings,
           connectMeetings,
           existingDispatchLogs: smsDispatchLogs,
@@ -2186,10 +2361,10 @@ export function AuthenticatedPortal({
           meetLink: resolvedLink,
           agendaSummary:
             activeMondayMeeting?.agenda || activeApproved2027Slot?.defaultAgenda || '',
-          approvedMembers: directory.filter((m) => m.status === 'approved'),
+          approvedMembers: filterCountedApprovedMembers(directory),
           actor: userAccount,
         });
-      } else if (!alreadyHasSelf) {
+      } else if (!alreadyHasSelf && !isExcludedDuplicateMemberAccount(userAccount)) {
         void createInAppNotification({
           targetUid: userAccount.uid,
           targetRole: userAccount.role,
@@ -2320,10 +2495,10 @@ export function AuthenticatedPortal({
             activeApproved2027Slot?.title ||
             'Fortnightly Cooperative Meeting',
           meetLink: activePrimaryJoinLink,
-          approvedMembers: directory.filter((m) => m.status === 'approved'),
+          approvedMembers: filterCountedApprovedMembers(directory),
           actor: userAccount,
         });
-      } else if (!alreadyHasBell) {
+      } else if (!alreadyHasBell && !isExcludedDuplicateMemberAccount(userAccount)) {
         void createInAppNotification({
           targetUid: userAccount.uid,
           targetRole: userAccount.role,
@@ -2590,13 +2765,28 @@ export function AuthenticatedPortal({
 
   const visibleNav = navItems.filter((n) => n.visible);
 
+  const triggerPaySectionFocus = useCallback(() => {
+    setActiveNav('member');
+    setMemberSubTab('overview');
+    setMobileMenuOpen(false);
+    setPayTabHighlighted(true);
+    setPayFocusTick((n) => n + 1);
+  }, []);
+
+  useEffect(() => {
+    if (!payTabHighlighted) return;
+    const t = window.setTimeout(() => setPayTabHighlighted(false), 2600);
+    return () => window.clearTimeout(t);
+  }, [payTabHighlighted, payFocusTick]);
+
   const mobileBottomItems = [
     {
       key: 'home',
       label: 'Home',
       icon: Wallet,
-      active: activeNav === 'member',
+      active: activeNav === 'member' && !payTabHighlighted,
       onClick: () => {
+        setPayTabHighlighted(false);
         setActiveNav('member');
         setMemberSubTab('overview');
         setMobileMenuOpen(false);
@@ -2606,16 +2796,8 @@ export function AuthenticatedPortal({
       key: 'pay',
       label: 'Pay',
       icon: CreditCard,
-      active: false,
-      onClick: () => {
-        setActiveNav('member');
-        setMemberSubTab('overview');
-        setMobileMenuOpen(false);
-        window.setTimeout(() => {
-          const el = document.getElementById('pay-contribution-section');
-          if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
-        }, 120);
-      },
+      active: activeNav === 'member' && payTabHighlighted,
+      onClick: triggerPaySectionFocus,
     },
     {
       key: 'connect',
@@ -2698,10 +2880,7 @@ export function AuthenticatedPortal({
           </button>
           <button
             type="button"
-            onClick={() => {
-              setActiveNav('member');
-              setMemberSubTab('overview');
-            }}
+            onClick={triggerPaySectionFocus}
             className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 min-h-[40px] rounded-lg bg-[#0E6B38] hover:bg-[#0B572D] text-white text-xs font-semibold cursor-pointer"
           >
             <CreditCard className="w-3.5 h-3.5 shrink-0" />
@@ -2809,6 +2988,14 @@ export function AuthenticatedPortal({
                     </div>
                   ) : (
                     notifications.slice(0, 20).map((n) => {
+                      const connectMeetingIdInNotif =
+                        extractConnectMeetingIdFromText(n.message) ||
+                        (n.relatedEntityType === 'connect_meeting' && n.relatedEntityId
+                          ? n.relatedEntityId
+                          : null);
+                      const hasConnectFallbackUrl =
+                        !connectMeetingIdInNotif &&
+                        /https?:\/\/[^\s)]*\/\?connect=1\b/i.test(n.message || '');
                       const meetUrlInNotif = extractGoogleMeetUrlFromText(n.message);
                       return (
                         <div
@@ -2833,7 +3020,24 @@ export function AuthenticatedPortal({
                             {n.message}
                           </p>
                           <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-[11px]">
-                            <div className="flex flex-wrap items-center gap-3">
+                            <div className="flex flex-wrap items-center gap-2">
+                              {(connectMeetingIdInNotif || hasConnectFallbackUrl) && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (n.id && !n.read) void markNotificationRead(n.id);
+                                    if (connectMeetingIdInNotif) {
+                                      setConnectMeetingDeepLink(connectMeetingIdInNotif);
+                                    }
+                                    setActiveNav('connect');
+                                    setNotifOpen(false);
+                                  }}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#0E6B38] text-white font-semibold hover:bg-[#0B572D] cursor-pointer"
+                                >
+                                  <Video className="w-3 h-3" />
+                                  Join Meeting Room
+                                </button>
+                              )}
                               {meetUrlInNotif && (
                                 <a
                                   href={meetUrlInNotif}
@@ -2842,7 +3046,7 @@ export function AuthenticatedPortal({
                                   onClick={() => {
                                     if (n.id && !n.read) void markNotificationRead(n.id);
                                   }}
-                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#0E6B38] text-white font-semibold hover:bg-[#0B572D]"
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-[#0E6B38] text-[#0E6B38] dark:text-[#6EE7A0] font-semibold hover:bg-emerald-50 dark:hover:bg-emerald-950/30"
                                 >
                                   <Video className="w-3 h-3" />
                                   Join Google Meet
@@ -2916,11 +3120,7 @@ export function AuthenticatedPortal({
             })}
             <button
               type="button"
-              onClick={() => {
-                setActiveNav('member');
-                setMemberSubTab('overview');
-                setMobileMenuOpen(false);
-              }}
+              onClick={triggerPaySectionFocus}
               className="w-full flex items-center gap-2.5 px-3 py-2.5 min-h-[44px] rounded-lg bg-[#0E6B38] hover:bg-[#0B572D] text-white text-xs font-semibold text-left cursor-pointer mt-2"
             >
               <CreditCard className="w-4 h-4 shrink-0" />
@@ -3459,8 +3659,10 @@ export function AuthenticatedPortal({
                 meetings={meetings}
                 announcements={announcements}
                 attendanceRecords={attendanceRecords}
-                officialContacts={officialContacts}
+                officialContacts={effectiveOfficialContacts}
+                paymentConfig={paymentConfig}
                 paymentRequests={paymentRequests}
+                standardPaymentRequests={standardPaymentRequests}
                 meetingResponses={meetingResponses}
                 clockState={clockState}
                 alertsEnabled={alertsEnabled}
@@ -3469,6 +3671,10 @@ export function AuthenticatedPortal({
                 onChangeSubTab={setMemberSubTab}
                 onOpenProfile={() => setActiveNav('profile')}
                 onOpenLoanCalculator={() => setActiveNav('loan_calc')}
+                reversalRequests={reversalRequests}
+                disbursementItems={disbursementItems}
+                memberPhone={memberPhonesByUid[userAccount.uid] || ''}
+                payFocusTick={payFocusTick}
               />
             )}
 
@@ -3506,6 +3712,9 @@ export function AuthenticatedPortal({
                 smsDispatchLogs={smsDispatchLogs}
                 clockState={clockState}
                 focusSubTab={secFocusSubTab}
+                reversalRequests={reversalRequests}
+                treasuryCommands={treasuryCommands}
+                storedAgendas={storedAgendas}
               />
             )}
 
@@ -3525,16 +3734,24 @@ export function AuthenticatedPortal({
                 clearanceCertificates={clearanceCertificates}
                 fraudAlerts={fraudAlerts}
                 paymentRequests={paymentRequests}
+                standardPaymentRequests={standardPaymentRequests}
                 treasurerSubmissions={treasurerSubmissions}
                 notificationDeliveryLogs={notificationDeliveryLogs}
                 memberPhonesByUid={memberPhonesByUid}
                 autoReconcileErrors={autoReconcileErrors}
-                officialContacts={officialContacts}
+                officialContacts={effectiveOfficialContacts}
+                paymentConfig={paymentConfig}
                 focusSubTab={treasFocusSubTab}
                 pendingSharedMpesaText={pendingSharedMpesaText}
                 onClearSharedMpesaText={onClearSharedMpesaText}
                 initialVerifyReceiptQuery={verifyReceiptQuery}
                 isOnline={isOnline}
+                treasuryAccounts={treasuryAccounts}
+                treasuryCommands={treasuryCommands}
+                reversalRequests={reversalRequests}
+                disbursementBatches={disbursementBatches}
+                disbursementItems={disbursementItems}
+                reconciliationSnapshots={reconciliationSnapshots}
               />
             )}
 
@@ -3560,9 +3777,11 @@ export function AuthenticatedPortal({
                 meetingResponses={meetingResponses}
                 meetings={meetings}
                 clockState={clockState}
-                officialContacts={officialContacts}
+                officialContacts={effectiveOfficialContacts}
                 focusAttendanceTick={focusChairAttendanceTick}
                 focusSubTab={chairFocusSubTab}
+                reversalRequests={reversalRequests}
+                treasuryCommands={treasuryCommands}
               />
             )}
 
@@ -3631,7 +3850,8 @@ export function AuthenticatedPortal({
                   attendanceRecords={attendanceRecords}
                   auditLogs={auditLogs}
                   clockState={clockState}
-                  officialContacts={officialContacts}
+                  officialContacts={effectiveOfficialContacts}
+                  paymentConfig={paymentConfig}
                   approvedKbChunks={approvedKbChunks}
                   fraudAlerts={fraudAlerts}
                   clearanceCertificates={clearanceCertificates}
@@ -3639,6 +3859,7 @@ export function AuthenticatedPortal({
                   noticeReceipts={noticeReceipts}
                   meetingResponses={meetingResponses}
                   paymentRequests={paymentRequests}
+                  standardPaymentRequests={standardPaymentRequests}
                   treasurerSubmissions={treasurerSubmissions}
                   onNavigate={handleSavaNavigate}
                   defaultOpen={true}
@@ -3710,7 +3931,8 @@ export function AuthenticatedPortal({
             attendanceRecords={attendanceRecords}
             auditLogs={auditLogs}
             clockState={clockState}
-            officialContacts={officialContacts}
+            officialContacts={effectiveOfficialContacts}
+            paymentConfig={paymentConfig}
             approvedKbChunks={approvedKbChunks}
             fraudAlerts={fraudAlerts}
             clearanceCertificates={clearanceCertificates}
@@ -3718,6 +3940,7 @@ export function AuthenticatedPortal({
             noticeReceipts={noticeReceipts}
             meetingResponses={meetingResponses}
             paymentRequests={paymentRequests}
+            standardPaymentRequests={standardPaymentRequests}
             treasurerSubmissions={treasurerSubmissions}
             onNavigate={handleSavaNavigate}
             defaultOpen={false}

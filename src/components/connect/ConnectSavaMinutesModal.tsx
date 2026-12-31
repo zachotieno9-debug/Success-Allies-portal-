@@ -24,6 +24,7 @@ import type {
   UserAccount,
 } from '../../types/portal';
 import { db } from '../../lib/firebase';
+import { filterCountedApprovedMembers } from '../../lib/memberVisibility';
 import {
   generateConnectSavaMinutesApi,
   notifySecretaryConnectMinutesReady,
@@ -197,7 +198,7 @@ export function ConnectSavaMinutesModal({
   const connectPresentNameSet = new Set(
     connectPresentNames.map((n) => n.trim().toLowerCase()).filter(Boolean)
   );
-  const approvedMembers = directory.filter((d) => d.status === 'approved');
+  const approvedMembers = filterCountedApprovedMembers(directory);
   const chairRoster = deriveAttendanceRosterForDate(
     meeting.scheduledDate,
     approvedMembers,
@@ -575,7 +576,7 @@ export function ConnectSavaMinutesModal({
                   <span>
                     {fallbackReason
                       ? 'SAVA Draft Ready (Local Structured Fallback)'
-                      : `SAVA Draft Ready for Secretary Review (${modelUsed})`}
+                      : 'SAVA Draft Ready for Secretary Review'}
                   </span>
                 </div>
                 <span className="text-[11px] text-[#4B5E52] dark:text-[#9DB0A2]">
@@ -585,7 +586,7 @@ export function ConnectSavaMinutesModal({
 
               {fallbackReason && (
                 <div className="rounded-xl border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/30 px-3.5 py-2.5 text-[11px] text-amber-900 dark:text-amber-200">
-                  <strong>Built without Gemini AI:</strong> {fallbackReason} Attendance, meeting code, prayers, and detected decisions/actions were assembled locally — please review wording before submitting.
+                  <strong>SAVA Local Draft Mode:</strong> {fallbackReason} Attendance, meeting code, prayers, and detected decisions/actions were assembled locally — please review wording before submitting.
                 </div>
               )}
 

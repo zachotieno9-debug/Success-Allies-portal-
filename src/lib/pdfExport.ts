@@ -1676,4 +1676,369 @@ export async function exportContributionStandingsPdf(params: {
   doc.save(`Success-Allies-Paid-Unpaid-${safeSlug}.pdf`);
 }
 
+export interface MonthlyTreasuryPackParams {
+  periodLabel: string;
+  treasurerName: string;
+  treasurerPhone: string;
+  secretaryName?: string;
+  chairpersonName?: string;
+  confirmedMshwariBalanceKes: number;
+  lastMshwariMpesaCode?: string;
+  lastMshwariConfirmedAt?: string;
+  verifiedMpesaHoldingKes: number;
+  pendingDepositToMshwariKes: number;
+  totalContributionsPeriodKes: number;
+  totalPenaltiesPeriodKes: number;
+  totalLoanDisbursementsPeriodKes: number;
+  totalLoanRepaymentsPeriodKes: number;
+  expectedLedgerTotalKes: number;
+  reconciliationStatus: string;
+  reconciliationDifferenceKes: number;
+  contributionRows: Array<{
+    memberName: string;
+    memberCode: string;
+    totalPaidKes: number;
+    growthKes: number;
+    savingsKes: number;
+    finesPaidKes: number;
+    status: string;
+  }>;
+  disbursementRows?: Array<{
+    recipientName: string;
+    batchType: string;
+    amountKes: number;
+    mpesaCode?: string;
+    status: string;
+  }>;
+}
+
+export async function exportMonthlyTreasuryPackPdf(params: MonthlyTreasuryPackParams): Promise<void> {
+  const { jsPDF } = await import('jspdf');
+  const doc = new jsPDF({ unit: 'mm', format: 'a4' });
+  const { headerLogoUrl, watermarkUrl } = await loadBrandAssetsForPdf();
+
+  let y = addBrandedPageHeaderAndWatermark({
+    doc,
+    title: 'MONTHLY TREASURY MANAGEMENT PACK & RECONCILIATION',
+    subtitle: `Reporting Month: ${params.periodLabel}  |  Treasurer: ${params.treasurerName} (${params.treasurerPhone})  |  Currency: KES`,
+    headerLogoUrl,
+    watermarkUrl,
+  });
+
+  // Section 1: Executive Cash Holdings & Bank Storage Summary
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(10);
+  doc.setTextColor(14, 107, 56);
+  doc.text('1. Cash Holdings & Safaricom M-Shwari Storage Summary', 14, y);
+  y += 5.5;
+
+  // 2-column key figures box
+  doc.setFillColor(248, 250, 248);
+  doc.setDrawColor(220, 229, 220);
+  doc.roundedRect(14, y, 182, 34, 2, 2, 'FD');
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8.5);
+  doc.setTextColor(75, 94, 82);
+  doc.text('Confirmed M-Shwari Savings (Safaricom):', 18, y + 6);
+  doc.text('Verified M-Pesa Holding (Ready for Deposit):', 18, y + 12);
+  doc.text('Total Liquid Group Funds (M-Shwari + M-Pesa):', 18, y + 18);
+  doc.text('Total Period Contributions Collected:', 18, y + 24);
+  doc.text('Total Period Attendance Penalties Paid:', 18, y + 30);
+
+  doc.setFont('helvetica', 'bold');
+  doc.setTextColor(20, 35, 27);
+  doc.text(formatKes(params.confirmedMshwariBalanceKes), 105, y + 6);
+  doc.text(formatKes(params.pendingDepositToMshwariKes), 105, y + 12);
+  const totalLiquid = params.confirmedMshwariBalanceKes + params.pendingDepositToMshwariKes;
+  doc.setTextColor(14, 107, 56);
+  doc.text(formatKes(totalLiquid), 105, y + 18);
+  doc.setTextColor(20, 35, 27);
+  doc.text(formatKes(params.totalContributionsPeriodKes), 105, y + 24);
+  doc.text(formatKes(params.totalPenaltiesPeriodKes), 105, y + 30);
+
+  doc.setFont('helvetica', 'normal');
+  doc.setTextColor(75, 94, 82);
+  doc.text('Expected Ledger Total:', 116, y + 6);
+  doc.text('Reconciliation Status:', 116, y + 12);
+  doc.text('Reconciliation Difference:', 116, y + 18);
+  doc.text('Last M-Shwari SMS Code:', 116, y + 24);
+  doc.text('Last SMS Confirmed At:', 116, y + 30);
+
+  doc.setFont('helvetica', 'bold');
+  doc.setTextColor(20, 35, 27);
+  doc.text(formatKes(params.expectedLedgerTotalKes), 190, y + 6, { align: 'right' });
+  const isReconOk = params.reconciliationStatus === 'BALANCED';
+  doc.setTextColor(isReconOk ? 14 : 185, isReconOk ? 107 : 28, isReconOk ? 56 : 28);
+  doc.text(params.reconciliationStatus, 190, y + 12, { align: 'right' });
+  doc.text(formatKes(params.reconciliationDifferenceKes), 190, y + 18, { align: 'right' });
+  doc.setTextColor(20, 35, 27);
+  doc.text(params.lastMshwariMpesaCode || 'Auto SMS', 190, y + 24, { align: 'right' });
+  doc.text(params.lastMshwariConfirmedAt ? params.lastMshwariConfirmedAt.slice(0, 16).replace('T', ' ') : 'Pending', 190, y + 30, { align: 'right' });
+
+  y += 40;
+
+  // Section 2: Detailed Member Contributions & Standings Table
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(10);
+  doc.setTextColor(14, 107, 56);
+  doc.text(`2. Member Contribution & Savings Roster (${params.contributionRows.length} members)`, 14, y);
+  y += 5.5;
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8.2);
+  doc.setTextColor(14, 107, 56);
+  doc.text('Member Name', 14, y);
+  doc.text('Code', 66, y);
+  doc.text('Total Paid', 88, y);
+  doc.text('Growth (25%)', 116, y);
+  doc.text('Savings (75%)', 144, y);
+  doc.text('Fines Paid', 172, y);
+  doc.text('Status', 196, y, { align: 'right' });
+  y += 2;
+  doc.setDrawColor(220, 229, 220);
+  doc.line(14, y, 196, y);
+  y += 4.5;
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(7.8);
+
+  for (const row of params.contributionRows) {
+    if (y > 230) {
+      doc.addPage();
+      if (watermarkUrl) {
+        doc.addImage(watermarkUrl, 'PNG', 57.75, 107.25, 94.5, 94.5);
+      }
+      y = 20;
+    }
+    doc.setTextColor(20, 35, 27);
+    doc.text(row.memberName.slice(0, 26), 14, y);
+    doc.text(row.memberCode || '-', 66, y);
+    doc.setFont('helvetica', 'bold');
+    doc.text(formatKes(row.totalPaidKes), 88, y);
+    doc.setFont('helvetica', 'normal');
+    doc.text(formatKes(row.growthKes), 116, y);
+    doc.text(formatKes(row.savingsKes), 144, y);
+    doc.text(formatKes(row.finesPaidKes), 172, y);
+    doc.setTextColor(row.status === 'Up to Date' || row.status === 'Active' ? 14 : 185, row.status === 'Up to Date' || row.status === 'Active' ? 107 : 28, 28);
+    doc.text(row.status.slice(0, 12), 196, y, { align: 'right' });
+    y += 5.2;
+  }
+
+  // Disbursements section if any
+  if (params.disbursementRows && params.disbursementRows.length > 0) {
+    y += 4;
+    if (y > 220) {
+      doc.addPage();
+      if (watermarkUrl) {
+        doc.addImage(watermarkUrl, 'PNG', 57.75, 107.25, 94.5, 94.5);
+      }
+      y = 20;
+    }
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(10);
+    doc.setTextColor(14, 107, 56);
+    doc.text(`3. Completed Disbursements (${params.disbursementRows.length})`, 14, y);
+    y += 5;
+
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7.8);
+    for (const d of params.disbursementRows.slice(0, 8)) {
+      doc.setTextColor(20, 35, 27);
+      doc.text(`${d.recipientName} • ${d.batchType} • ${formatKes(d.amountKes)} • Ref: ${d.mpesaCode || d.status}`, 14, y);
+      y += 4.5;
+    }
+  }
+
+  // Three-Officer Official Sign-Off Block
+  y += 6;
+  if (y > 215) {
+    doc.addPage();
+    if (watermarkUrl) {
+      doc.addImage(watermarkUrl, 'PNG', 57.75, 107.25, 94.5, 94.5);
+    }
+    y = 20;
+  }
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(9.5);
+  doc.setTextColor(14, 107, 56);
+  doc.text('Official Governance Ratification & Three-Officer Sign-Off', 14, y);
+  y += 4;
+
+  const boxWidth = 58;
+  const boxHeight = 26;
+  const officers = [
+    { title: 'Treasurer', name: params.treasurerName || 'Treasurer' },
+    { title: 'Secretary', name: params.secretaryName || 'Secretary' },
+    { title: 'Chairperson', name: params.chairpersonName || 'Chairperson' },
+  ];
+
+  officers.forEach((off, idx) => {
+    const bx = 14 + idx * 62;
+    doc.setFillColor(255, 255, 255);
+    doc.setDrawColor(200, 138, 20);
+    doc.setLineWidth(0.35);
+    doc.roundedRect(bx, y, boxWidth, boxHeight, 1.5, 1.5, 'FD');
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(8);
+    doc.setTextColor(14, 107, 56);
+    doc.text(off.title.toUpperCase(), bx + 3, y + 5);
+
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7.2);
+    doc.setTextColor(20, 35, 27);
+    doc.text(`Name: ${off.name.slice(0, 22)}`, bx + 3, y + 10);
+
+    doc.setDrawColor(220, 229, 220);
+    doc.line(bx + 3, y + 19, bx + boxWidth - 3, y + 19);
+    doc.setFontSize(6.5);
+    doc.setTextColor(100, 116, 105);
+    doc.text('Signature & Date Stamp', bx + 3, y + 23);
+  });
+
+  y += boxHeight + 4;
+
+  // Verification QR Seal Card
+  const packDateStamp = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+  const packRef = `SA-TPK-${packDateStamp}-${String(params.contributionRows.length).padStart(2, '0')}`;
+  const packCore = {
+    receiptNumber: packRef,
+    transactionId: `${packDateStamp}-TREASURY-PACK`,
+    mpesaReference: params.lastMshwariMpesaCode || packRef,
+    memberUid: 'group_treasury',
+    memberName: `Treasury Pack ${params.periodLabel}`,
+    category: 'Monthly Treasury Pack',
+    amountKes: totalLiquid,
+    receiptDate: params.periodLabel,
+    savingsSplitKes: params.confirmedMshwariBalanceKes,
+    growthSplitKes: params.pendingDepositToMshwariKes,
+    issuedByUid: 'treasurer_command_desk',
+    status: 'valid' as const,
+  };
+  const { shortSeal: packSeal } = getReceiptVerificationSeal(packCore);
+  const packQrPayload = buildReceiptQrPayload(
+    packCore,
+    typeof window !== 'undefined' && window.location?.origin ? window.location.origin : undefined
+  );
+
+  await renderA4QrVerificationCard({
+    doc,
+    y,
+    watermarkUrl,
+    heading: 'SCAN TO VERIFY MONTHLY TREASURY PACK',
+    docRef: packRef,
+    seal: packSeal,
+    line1: `Confirmed M-Shwari: ${formatKes(params.confirmedMshwariBalanceKes)} • M-Pesa: ${formatKes(params.pendingDepositToMshwariKes)} • Status: ${params.reconciliationStatus}`,
+    line2: 'Tied to official Success Allies ledger and Safaricom M-Shwari statement records.',
+    qrPayload: packQrPayload,
+  });
+
+  addBrandedPageFooter(doc, `Success Allies Monthly Treasury Pack • Ref: ${packRef} • ${params.periodLabel}`);
+  const safeSlug = params.periodLabel.replace(/[^a-zA-Z0-9_-]+/g, '_').slice(0, 40) || 'month';
+  doc.save(`Success-Allies-Treasury-Pack-${safeSlug}.pdf`);
+}
+
+export interface SavaDraftPdfParams {
+  title: string;
+  subtitle?: string;
+  body: string;
+  memberName?: string;
+  roleLabel?: string;
+  filenameSlug?: string;
+}
+
+export async function exportSavaDraftPdf(params: SavaDraftPdfParams): Promise<void> {
+  const { jsPDF } = await import('jspdf');
+  const doc = new jsPDF({ unit: 'mm', format: 'a4' });
+  const { headerLogoUrl, watermarkUrl } = await loadBrandAssetsForPdf();
+
+  const cleanTitle = (params.title || 'SAVA Official Draft & Summary').trim().slice(0, 90);
+  const cleanSubtitle =
+    params.subtitle?.trim() ||
+    `Prepared via SAVA${params.memberName ? ` for ${params.memberName}` : ''}${params.roleLabel ? ` (${params.roleLabel.toUpperCase()})` : ''}  |  Date: ${new Date().toISOString().slice(0, 10)}`;
+
+  let y = addBrandedPageHeaderAndWatermark({
+    doc,
+    title: cleanTitle.toUpperCase(),
+    subtitle: cleanSubtitle,
+    headerLogoUrl,
+    watermarkUrl,
+  });
+
+  const stripMarkdown = (raw: string): string =>
+    raw
+      .replace(/\r\n/g, '\n')
+      .replace(/\*\*(.*?)\*\*/g, '$1')
+      .replace(/__(.*?)__/g, '$1')
+      .replace(/`([^`]+)`/g, '$1');
+
+  const lines = stripMarkdown(params.body || '').split('\n');
+  const ensurePageSpace = (neededMm: number) => {
+    if (y + neededMm > 276) {
+      doc.addPage();
+      if (watermarkUrl) {
+        doc.addImage(watermarkUrl, 'PNG', 57.75, 107.25, 94.5, 94.5);
+      }
+      y = 20;
+    }
+  };
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) {
+      y += 3.2;
+      continue;
+    }
+    const headingMatch = trimmed.match(/^(#{1,3})\s+(.+)$/);
+    if (headingMatch) {
+      ensurePageSpace(8);
+      y += 1.5;
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(headingMatch[1].length === 1 ? 11.5 : 10.2);
+      doc.setTextColor(14, 107, 56);
+      const wrappedHead = doc.splitTextToSize(headingMatch[2], 182);
+      for (const hl of wrappedHead) {
+        ensurePageSpace(5.5);
+        doc.text(hl, 14, y);
+        y += 5.2;
+      }
+      continue;
+    }
+    if (/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
+      ensurePageSpace(5);
+      doc.setDrawColor(220, 229, 220);
+      doc.setLineWidth(0.3);
+      doc.line(14, y, 196, y);
+      y += 4;
+      continue;
+    }
+    const isBullet = /^[-*•]\s+/.test(trimmed);
+    const displayText = isBullet ? `•  ${trimmed.replace(/^[-*•]\s+/, '')}` : trimmed;
+    const xPos = isBullet ? 17 : 14;
+    const wrapWidth = isBullet ? 179 : 182;
+
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(9.5);
+    doc.setTextColor(20, 35, 27);
+    const wrapped = doc.splitTextToSize(displayText, wrapWidth);
+    for (const wl of wrapped) {
+      ensurePageSpace(5);
+      doc.text(wl, xPos, y);
+      y += 4.7;
+    }
+  }
+
+  const stamp = new Date().toISOString().slice(0, 10);
+  addBrandedPageFooter(doc, `Success Allies • Generated via SAVA • ${stamp}`);
+  const safeSlug = (params.filenameSlug || cleanTitle)
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 42) || 'sava-document';
+  doc.save(`Success-Allies-${safeSlug}.pdf`);
+}
+
+
 

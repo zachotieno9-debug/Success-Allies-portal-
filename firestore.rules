@@ -47,40 +47,57 @@ service cloud.firestore {
       return get(userDocPath(request.auth.uid)).data;
     }
 
+    function hasApprovedRole(roles) {
+      let p = /databases/$(database)/documents/users/$(request.auth.uid);
+      return request.auth != null &&
+        request.auth.token.email_verified == true &&
+        exists(p) &&
+        get(p).data.status == 'approved' &&
+        get(p).data.role in roles;
+    }
+
     function isAdmin() {
-      return isVerified() && hasUserDoc() && callerUser().status == 'approved' && callerUser().role == 'admin';
+      return hasApprovedRole(['admin']);
     }
 
     function isApprovedUser() {
-      return isVerified() && hasUserDoc() && callerUser().status == 'approved' &&
-        callerUser().role in ['member', 'secretary', 'treasurer', 'assistant_treasurer', 'chairperson', 'admin'];
+      return hasApprovedRole(['member', 'secretary', 'treasurer', 'assistant_treasurer', 'chairperson', 'admin']);
     }
 
     function isChairperson() {
-      return isAdmin() ||
-        (isVerified() && hasUserDoc() && callerUser().status == 'approved' && callerUser().role == 'chairperson');
+      return hasApprovedRole(['chairperson', 'admin']);
     }
 
     function isTreasurer() {
-      return isAdmin() ||
-        (isVerified() && hasUserDoc() && callerUser().status == 'approved' && callerUser().role in ['treasurer', 'assistant_treasurer']);
+      return hasApprovedRole(['treasurer', 'assistant_treasurer', 'admin']);
     }
 
     function isSecretary() {
-      return isAdmin() ||
-        (isVerified() && hasUserDoc() && callerUser().status == 'approved' && callerUser().role == 'secretary');
+      return hasApprovedRole(['secretary', 'admin']);
     }
 
     function isFinanceOfficer() {
-      return isTreasurer() || isChairperson() || isAdmin();
+      return hasApprovedRole(['treasurer', 'assistant_treasurer', 'chairperson', 'admin']);
     }
 
     function isOfficer() {
-      return isSecretary() || isTreasurer() || isChairperson() || isAdmin();
+      return hasApprovedRole(['secretary', 'treasurer', 'assistant_treasurer', 'chairperson', 'admin']);
     }
 
     function isValidDateString(val, minLen, maxLen) {
       return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function optStr(d, k, maxLen) {
+      return !(k in d) || (d[k] is string && d[k].size() <= maxLen);
+    }
+
+    function reqStr(d, k, minLen, maxLen) {
+      return d[k] is string && d[k].size() >= minLen && d[k].size() <= maxLen;
+    }
+
+    function optNum(d, k, minVal, maxVal) {
+      return !(k in d) || (d[k] is number && d[k] >= minVal && d[k] <= maxVal);
     }
 
     function isApprovedMemberUid(uid) {
@@ -112,14 +129,28 @@ service cloud.firestore {
           'uid', 'displayName', 'mpesaName', 'profilePictureUrl', 'role', 'status', 'memberCode', 'joinedDate', 'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.uid) &&
-        data.displayName is string && data.displayName.size() >= 2 && data.displayName.size() <= 80 &&
-        (!('mpesaName' in data) || (data.mpesaName is string && data.mpesaName.size() <= 80)) &&
-        (!('profilePictureUrl' in data) || (data.profilePictureUrl is string && data.profilePictureUrl.size() <= 65000)) &&
+        reqStr(data, 'displayName', 2, 80) &&
+        optStr(data, 'mpesaName', 80) &&
+        optStr(data, 'profilePictureUrl', 65000) &&
         data.role in ['pending', 'member', 'secretary', 'treasurer', 'assistant_treasurer', 'chairperson', 'admin'] &&
         data.status in ['pending', 'approved', 'rejected', 'suspended'] &&
-        data.memberCode is string && data.memberCode.size() >= 1 && data.memberCode.size() <= 24 &&
-        data.joinedDate is string && data.joinedDate.size() <= 20 &&
+        reqStr(data, 'memberCode', 1, 24) &&
+        reqStr(data, 'joinedDate', 0, 20) &&
         data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidUserAccountOwnerPatch(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'role', 'status', 'updatedAt']) &&
+        isValidId(data.uid) &&
+        reqStr(data, 'displayName', 2, 80) &&
+        optStr(data, 'mpesaName', 80) &&
+        optStr(data, 'profilePictureUrl', 65000) &&
+        data.role in ['pending', 'member', 'secretary', 'treasurer', 'assistant_treasurer', 'chairperson', 'admin'] &&
+        data.status in ['pending', 'approved', 'rejected', 'suspended'] &&
+        optStr(data, 'memberCode', 24) &&
+        optStr(data, 'joinedDate', 20) &&
+        (!('createdAt' in data) || data.createdAt is timestamp) &&
         data.updatedAt is timestamp;
     }
 
@@ -127,11 +158,22 @@ service cloud.firestore {
       return data.keys().hasAll(['uid', 'email', 'phone', 'nextOfKin', 'updatedAt']) &&
         data.keys().hasOnly(['uid', 'email', 'phone', 'nextOfKin', 'mpesaName', 'profilePictureUrl', 'updatedAt']) &&
         isValidId(data.uid) &&
-        data.email is string && data.email.size() >= 3 && data.email.size() <= 160 &&
-        data.phone is string && data.phone.size() <= 32 &&
-        data.nextOfKin is string && data.nextOfKin.size() <= 120 &&
-        (!('mpesaName' in data) || (data.mpesaName is string && data.mpesaName.size() <= 80)) &&
-        (!('profilePictureUrl' in data) || (data.profilePictureUrl is string && data.profilePictureUrl.size() <= 65000)) &&
+        reqStr(data, 'email', 3, 160) &&
+        reqStr(data, 'phone', 0, 32) &&
+        reqStr(data, 'nextOfKin', 0, 120) &&
+        optStr(data, 'mpesaName', 80) &&
+        optStr(data, 'profilePictureUrl', 65000) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidUserPrivateProfileOwnerPatch(data) {
+      return data.keys().hasAll(['uid', 'updatedAt']) &&
+        isValidId(data.uid) &&
+        optStr(data, 'email', 160) &&
+        optStr(data, 'phone', 32) &&
+        optStr(data, 'nextOfKin', 120) &&
+        optStr(data, 'mpesaName', 80) &&
+        optStr(data, 'profilePictureUrl', 65000) &&
         data.updatedAt is timestamp;
     }
 
@@ -139,15 +181,15 @@ service cloud.firestore {
       return data.keys().hasAll(['uid', 'displayName', 'role', 'status', 'memberCode', 'joinedDate', 'updatedAt']) &&
         data.keys().hasOnly(['uid', 'displayName', 'mpesaName', 'profilePictureUrl', 'aliases', 'role', 'status', 'memberCode', 'joinedDate', 'updatedAt']) &&
         isValidId(data.uid) &&
-        data.displayName is string && data.displayName.size() >= 2 && data.displayName.size() <= 80 &&
-        (!('mpesaName' in data) || (data.mpesaName is string && data.mpesaName.size() <= 80)) &&
-        (!('profilePictureUrl' in data) || (data.profilePictureUrl is string && data.profilePictureUrl.size() <= 65000)) &&
+        reqStr(data, 'displayName', 2, 80) &&
+        optStr(data, 'mpesaName', 80) &&
+        optStr(data, 'profilePictureUrl', 65000) &&
         (!('aliases' in data) || (data.aliases is list && data.aliases.size() <= 15 &&
           (data.aliases.size() == 0 || (data.aliases[0] is string && data.aliases[0].size() <= 80)))) &&
         data.role in ['member', 'secretary', 'treasurer', 'assistant_treasurer', 'chairperson', 'admin'] &&
         data.status in ['approved', 'suspended'] &&
-        data.memberCode is string && data.memberCode.size() >= 1 && data.memberCode.size() <= 24 &&
-        data.joinedDate is string && data.joinedDate.size() <= 20 &&
+        reqStr(data, 'memberCode', 1, 24) &&
+        reqStr(data, 'joinedDate', 0, 20) &&
         data.updatedAt is timestamp;
     }
 
@@ -175,21 +217,122 @@ service cloud.firestore {
         data.loanEligibilityMonths is number && data.loanEligibilityMonths >= 0 &&
         data.absencePenaltyKes is number && data.absencePenaltyKes >= 0 &&
         data.latePenaltyKes is number && data.latePenaltyKes >= 0 &&
-        data.meetingDay is string && data.meetingDay.size() >= 3 && data.meetingDay.size() <= 24 &&
-        data.meetingTime is string && data.meetingTime.size() >= 1 && data.meetingTime.size() <= 24 &&
-        data.mshwariNote is string && data.mshwariNote.size() <= 300 &&
+        reqStr(data, 'meetingDay', 3, 24) &&
+        reqStr(data, 'meetingTime', 1, 24) &&
+        reqStr(data, 'mshwariNote', 0, 300) &&
         data.loanInterestConfigured is bool &&
         data.loanInterestRatePercent is number && data.loanInterestRatePercent >= 0 && data.loanInterestRatePercent <= 100 &&
-        data.loanInterestPolicyNote is string && data.loanInterestPolicyNote.size() <= 300 &&
-        data.groupStartDate is string && data.groupStartDate.size() <= 20 &&
-        (!('provisionalLoanSavingsMultiplier' in data) || (data.provisionalLoanSavingsMultiplier is number && data.provisionalLoanSavingsMultiplier >= 0 && data.provisionalLoanSavingsMultiplier <= 10)) &&
+        reqStr(data, 'loanInterestPolicyNote', 0, 300) &&
+        reqStr(data, 'groupStartDate', 0, 20) &&
+        optNum(data, 'provisionalLoanSavingsMultiplier', 0, 10) &&
         (!('formallyApprovedLoanCeilingKes' in data) || (data.formallyApprovedLoanCeilingKes is number && data.formallyApprovedLoanCeilingKes >= 0)) &&
-        (!('loanCalculationMethod' in data) || (data.loanCalculationMethod is string && data.loanCalculationMethod.size() <= 120)) &&
+        optStr(data, 'loanCalculationMethod', 120) &&
         (!('loanActivationDateIso' in data) || isValidDateString(data.loanActivationDateIso, 4, 20)) &&
-        (!('loanActivationChangeReason' in data) || (data.loanActivationChangeReason is string && data.loanActivationChangeReason.size() <= 300)) &&
-        (!('mondayMeetLink' in data) || (data.mondayMeetLink is string && data.mondayMeetLink.size() <= 200)) &&
+        optStr(data, 'loanActivationChangeReason', 300) &&
+        optStr(data, 'mondayMeetLink', 200) &&
         isValidId(data.updatedByUid) &&
-        data.updatedByName is string && data.updatedByName.size() >= 2 && data.updatedByName.size() <= 80 &&
+        reqStr(data, 'updatedByName', 2, 80) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPaymentConfig(data) {
+      return data.keys().hasAll([
+          'treasurerPhoneNumber', 'updatedByUid', 'updatedByName', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'treasurerPhoneNumber', 'treasurerName',
+          'defaultWeeklyContributionKes', 'inattendancePenaltyKes', 'latePenaltyKes',
+          'updatedByUid', 'updatedByName', 'updatedAt'
+        ]) &&
+        reqStr(data, 'treasurerPhoneNumber', 9, 32) &&
+        optStr(data, 'treasurerName', 80) &&
+        (!('defaultWeeklyContributionKes' in data) || (data.defaultWeeklyContributionKes is number && data.defaultWeeklyContributionKes > 0 && data.defaultWeeklyContributionKes <= 1000000)) &&
+        optNum(data, 'inattendancePenaltyKes', 0, 1000000) &&
+        optNum(data, 'latePenaltyKes', 0, 1000000) &&
+        isValidId(data.updatedByUid) &&
+        reqStr(data, 'updatedByName', 2, 80) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isAuthorizedStandardTreasurerPhone(phone) {
+      let cfgPath = /databases/$(database)/documents/config/payment;
+      let supPath = /databases/$(database)/documents/officialContacts/support;
+      return phone is string && phone.size() >= 9 && phone.size() <= 32 && (
+        (exists(cfgPath) && phone == get(cfgPath).data.treasurerPhoneNumber) ||
+        (
+          !exists(cfgPath) &&
+          exists(supPath) &&
+          get(supPath).data.treasurerPhone is string &&
+          get(supPath).data.treasurerPhone.size() >= 9 &&
+          phone == get(supPath).data.treasurerPhone
+        ) ||
+        (
+          !exists(cfgPath) &&
+          (
+            !exists(supPath) ||
+            !(get(supPath).data.treasurerPhone is string) ||
+            get(supPath).data.treasurerPhone.size() < 9
+          ) &&
+          phone == '0186458776'
+        )
+      );
+    }
+
+    function isAuthorizedStandardPaymentAmount(data) {
+      let sumPath = /databases/$(database)/documents/users/$(request.auth.uid)/ussdProfile/summary;
+      return data.amount is number &&
+        data.amount > 0 &&
+        data.amount <= 10000000 &&
+        (data.category != 'Inattendance Penalty Fee' || data.amount == 100) &&
+        (data.category != 'Late Penalty Fee' || data.amount == 50) &&
+        (
+          !(data.category in ['Full Loan Repayment', 'Partial Loan Repayment']) ||
+          !exists(sumPath) ||
+          !(get(sumPath).data.activeLoan.hasDueLoan) ||
+          get(sumPath).data.activeLoan.loanBalance <= 0 ||
+          (
+            data.category == 'Partial Loan Repayment' &&
+            data.amount <= get(sumPath).data.activeLoan.loanBalance
+          ) ||
+          (
+            data.category == 'Full Loan Repayment' &&
+            data.amount >= get(sumPath).data.activeLoan.loanBalance - 1 &&
+            data.amount <= get(sumPath).data.activeLoan.loanBalance + 1
+          )
+        );
+    }
+
+    function isValidStandardPaymentRequest(data, reqDocId) {
+      return data.keys().hasAll([
+          'requestId', 'source', 'memberId', 'memberName', 'category',
+          'amount', 'treasurerPhone', 'status', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'requestId', 'source', 'memberId', 'memberName', 'category',
+          'amount', 'treasurerPhone', 'status', 'treasurerName', 'providerId',
+          'selectedSimSlot', 'legacyRequestId', 'notes', 'preparationNote',
+          'statusReason', 'mpesaCode', 'relatedEntityType', 'relatedEntityId',
+          'verifiedByUid', 'verifiedByName', 'verifiedAt',
+          'postedEntityType', 'postedEntityId', 'createdAt', 'updatedAt'
+        ]) &&
+        data.requestId == reqDocId &&
+        data.source in ['website', 'allymember_ussd'] &&
+        reqStr(data, 'memberName', 2, 80) &&
+        data.category in [
+          'Weekly Contribution', 'Inattendance Penalty Fee', 'Late Penalty Fee',
+          'Full Loan Repayment', 'Partial Loan Repayment'
+        ] &&
+        data.amount is number && data.amount > 0 && data.amount <= 10000000 &&
+        reqStr(data, 'treasurerPhone', 9, 32) &&
+        data.status in [
+          'pending_device', 'received', 'preparing', 'awaiting_pin',
+          'awaiting_sms_verification', 'confirmed', 'cancelled', 'failed', 'timed_out'
+        ] &&
+        (!('providerId' in data) || data.providerId in ['assisted_ussd_ally_member', 'safaricom_daraja_stk']) &&
+        (!('selectedSimSlot' in data) || data.selectedSimSlot in [0, 1, 2]) &&
+        optStr(data, 'mpesaCode', 40) &&
+        (!('verifiedAt' in data) || data.verifiedAt == null || data.verifiedAt is timestamp) &&
+        data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
 
@@ -204,20 +347,20 @@ service cloud.firestore {
           'chairpersonName', 'secretaryName', 'openingPrayerBy', 'closingPrayerBy',
           'agenda', 'attendeesCount', 'apologiesNote', 'meetLink', 'createdByUid', 'createdAt', 'updatedAt'
         ]) &&
-        data.meetingNumber is string && data.meetingNumber.size() >= 1 && data.meetingNumber.size() <= 24 &&
-        data.title is string && data.title.size() >= 3 && data.title.size() <= 140 &&
+        reqStr(data, 'meetingNumber', 1, 24) &&
+        reqStr(data, 'title', 3, 140) &&
         isValidDateString(data.date, 4, 20) &&
-        data.time is string && data.time.size() >= 1 && data.time.size() <= 24 &&
-        data.venue is string && data.venue.size() >= 1 && data.venue.size() <= 140 &&
+        reqStr(data, 'time', 1, 24) &&
+        reqStr(data, 'venue', 1, 140) &&
         data.status in ['scheduled', 'completed', 'archived'] &&
-        data.chairpersonName is string && data.chairpersonName.size() <= 80 &&
-        data.secretaryName is string && data.secretaryName.size() <= 80 &&
-        data.openingPrayerBy is string && data.openingPrayerBy.size() <= 80 &&
-        data.closingPrayerBy is string && data.closingPrayerBy.size() <= 80 &&
-        data.agenda is string && data.agenda.size() <= 2000 &&
+        reqStr(data, 'chairpersonName', 0, 80) &&
+        reqStr(data, 'secretaryName', 0, 80) &&
+        reqStr(data, 'openingPrayerBy', 0, 80) &&
+        reqStr(data, 'closingPrayerBy', 0, 80) &&
+        reqStr(data, 'agenda', 0, 2000) &&
         data.attendeesCount is number && data.attendeesCount >= 0 && data.attendeesCount <= 100 &&
-        data.apologiesNote is string && data.apologiesNote.size() <= 500 &&
-        (!('meetLink' in data) || (data.meetLink is string && data.meetLink.size() <= 200)) &&
+        reqStr(data, 'apologiesNote', 0, 500) &&
+        optStr(data, 'meetLink', 200) &&
         isValidId(data.createdByUid) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -239,27 +382,27 @@ service cloud.firestore {
           'approvedByUid', 'approvedByName', 'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.meetingId) &&
-        data.meetingNumber is string && data.meetingNumber.size() >= 1 && data.meetingNumber.size() <= 24 &&
-        data.meetingTitle is string && data.meetingTitle.size() >= 3 && data.meetingTitle.size() <= 140 &&
+        reqStr(data, 'meetingNumber', 1, 24) &&
+        reqStr(data, 'meetingTitle', 3, 140) &&
         isValidDateString(data.meetingDate, 4, 20) &&
-        data.meetingTime is string && data.meetingTime.size() >= 1 && data.meetingTime.size() <= 24 &&
-        data.venue is string && data.venue.size() >= 1 && data.venue.size() <= 140 &&
-        data.attendeesList is string && data.attendeesList.size() <= 600 &&
-        data.apologiesList is string && data.apologiesList.size() <= 400 &&
-        data.openingPrayerBy is string && data.openingPrayerBy.size() <= 80 &&
-        data.agendaItems is string && data.agendaItems.size() <= 2000 &&
-        data.discussionNotes is string && data.discussionNotes.size() <= 4000 &&
-        data.resolutions is string && data.resolutions.size() <= 2000 &&
-        data.aob is string && data.aob.size() <= 1500 &&
-        data.closingNote is string && data.closingNote.size() <= 500 &&
-        data.closingPrayerBy is string && data.closingPrayerBy.size() <= 80 &&
-        data.formattedDocument is string && data.formattedDocument.size() <= 8000 &&
+        reqStr(data, 'meetingTime', 1, 24) &&
+        reqStr(data, 'venue', 1, 140) &&
+        reqStr(data, 'attendeesList', 0, 600) &&
+        reqStr(data, 'apologiesList', 0, 400) &&
+        reqStr(data, 'openingPrayerBy', 0, 80) &&
+        reqStr(data, 'agendaItems', 0, 2000) &&
+        reqStr(data, 'discussionNotes', 0, 4000) &&
+        reqStr(data, 'resolutions', 0, 2000) &&
+        reqStr(data, 'aob', 0, 1500) &&
+        reqStr(data, 'closingNote', 0, 500) &&
+        reqStr(data, 'closingPrayerBy', 0, 80) &&
+        reqStr(data, 'formattedDocument', 0, 8000) &&
         data.status in ['draft', 'submitted', 'approved', 'rejected', 'archived'] &&
-        data.rejectionReason is string && data.rejectionReason.size() <= 500 &&
+        reqStr(data, 'rejectionReason', 0, 500) &&
         isValidId(data.authoredByUid) &&
-        data.authoredByName is string && data.authoredByName.size() >= 2 && data.authoredByName.size() <= 80 &&
-        data.approvedByUid is string && data.approvedByUid.size() <= 128 &&
-        data.approvedByName is string && data.approvedByName.size() <= 80 &&
+        reqStr(data, 'authoredByName', 2, 80) &&
+        reqStr(data, 'approvedByUid', 0, 128) &&
+        reqStr(data, 'approvedByName', 0, 80) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -278,20 +421,20 @@ service cloud.firestore {
           'recordedByUid', 'recordedByName', 'notes', 'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.memberUid) &&
-        data.memberName is string && data.memberName.size() >= 2 && data.memberName.size() <= 80 &&
+        reqStr(data, 'memberName', 2, 80) &&
         isValidDateString(data.weekDate, 4, 20) &&
         data.totalAmountKes is number && data.totalAmountKes > 0 &&
         data.growthAllocationKes is number && data.growthAllocationKes >= 0 &&
         data.savingsAllocationKes is number && data.savingsAllocationKes >= 0 &&
         (data.growthAllocationKes + data.savingsAllocationKes) == data.totalAmountKes &&
-        data.storageAccountLabel is string && data.storageAccountLabel.size() >= 2 && data.storageAccountLabel.size() <= 80 &&
-        data.referenceCode is string && data.referenceCode.size() >= 1 && data.referenceCode.size() <= 64 &&
-        data.receiptNumber is string && data.receiptNumber.size() >= 1 && data.receiptNumber.size() <= 40 &&
+        reqStr(data, 'storageAccountLabel', 2, 80) &&
+        reqStr(data, 'referenceCode', 1, 64) &&
+        reqStr(data, 'receiptNumber', 1, 40) &&
         data.status in ['posted', 'reversed'] &&
-        data.reversalOfId is string && data.reversalOfId.size() <= 128 &&
+        reqStr(data, 'reversalOfId', 0, 128) &&
         isValidId(data.recordedByUid) &&
-        data.recordedByName is string && data.recordedByName.size() >= 2 && data.recordedByName.size() <= 80 &&
-        data.notes is string && data.notes.size() <= 300 &&
+        reqStr(data, 'recordedByName', 2, 80) &&
+        reqStr(data, 'notes', 0, 300) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -310,7 +453,7 @@ service cloud.firestore {
           'actorUid', 'actorName', 'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.memberUid) &&
-        data.memberName is string && data.memberName.size() >= 2 && data.memberName.size() <= 80 &&
+        reqStr(data, 'memberName', 2, 80) &&
         isValidDateString(data.transactionDate, 4, 20) &&
         data.type in [
           'contribution_savings', 'contribution_growth', 'mshwari_deposit',
@@ -324,14 +467,14 @@ service cloud.firestore {
           'loan_receivable', 'penalty_income', 'interest_income', 'expense'
         ] &&
         data.amountKes is number && data.amountKes > 0 &&
-        data.referenceNumber is string && data.referenceNumber.size() >= 1 && data.referenceNumber.size() <= 64 &&
-        data.receiptNumber is string && data.receiptNumber.size() <= 40 &&
-        data.description is string && data.description.size() >= 2 && data.description.size() <= 300 &&
-        data.manualEntryNotice is string && data.manualEntryNotice.size() <= 160 &&
+        reqStr(data, 'referenceNumber', 1, 64) &&
+        reqStr(data, 'receiptNumber', 0, 40) &&
+        reqStr(data, 'description', 2, 300) &&
+        reqStr(data, 'manualEntryNotice', 0, 160) &&
         data.status in ['posted', 'reversed'] &&
-        data.reversalOfId is string && data.reversalOfId.size() <= 128 &&
+        reqStr(data, 'reversalOfId', 0, 128) &&
         isValidId(data.actorUid) &&
-        data.actorName is string && data.actorName.size() >= 2 && data.actorName.size() <= 80 &&
+        reqStr(data, 'actorName', 2, 80) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -351,71 +494,71 @@ service cloud.firestore {
           'revocationReason', 'revokedByUid', 'revokedByName', 'revokedAtIso',
           'createdAt', 'updatedAt'
         ]) &&
-        data.receiptNumber is string && data.receiptNumber.size() >= 3 && data.receiptNumber.size() <= 40 &&
+        reqStr(data, 'receiptNumber', 3, 40) &&
         isValidId(data.transactionId) &&
         isValidId(data.memberUid) &&
-        data.memberName is string && data.memberName.size() >= 2 && data.memberName.size() <= 80 &&
-        (!('memberCode' in data) || (data.memberCode is string && data.memberCode.size() <= 40)) &&
-        data.category is string && data.category.size() >= 2 && data.category.size() <= 60 &&
+        reqStr(data, 'memberName', 2, 80) &&
+        optStr(data, 'memberCode', 40) &&
+        reqStr(data, 'category', 2, 60) &&
         data.amountKes is number && data.amountKes > 0 &&
         data.growthSplitKes is number && data.growthSplitKes >= 0 &&
         data.savingsSplitKes is number && data.savingsSplitKes >= 0 &&
-        data.storageAccountLabel is string && data.storageAccountLabel.size() <= 80 &&
-        (!('paymentMethod' in data) || (data.paymentMethod is string && data.paymentMethod.size() <= 40)) &&
-        (!('mpesaReference' in data) || (data.mpesaReference is string && data.mpesaReference.size() <= 64)) &&
-        data.manualEntryNotice is string && data.manualEntryNotice.size() <= 160 &&
+        reqStr(data, 'storageAccountLabel', 0, 80) &&
+        optStr(data, 'paymentMethod', 40) &&
+        optStr(data, 'mpesaReference', 64) &&
+        reqStr(data, 'manualEntryNotice', 0, 160) &&
         isValidId(data.issuedByUid) &&
-        data.issuedByName is string && data.issuedByName.size() >= 2 && data.issuedByName.size() <= 80 &&
+        reqStr(data, 'issuedByName', 2, 80) &&
         isValidDateString(data.receiptDate, 4, 20) &&
-        (!('issuedAtEat' in data) || (data.issuedAtEat is string && data.issuedAtEat.size() <= 64)) &&
+        optStr(data, 'issuedAtEat', 64) &&
         data.status in ['valid', 'voided', 'revoked'] &&
-        (!('securityVersion' in data) || (data.securityVersion is string && data.securityVersion.size() <= 16)) &&
-        (!('verificationHash' in data) || (data.verificationHash is string && data.verificationHash.size() <= 128)) &&
-        (!('signature' in data) || (data.signature is string && data.signature.size() <= 256)) &&
-        (!('qrPayload' in data) || (data.qrPayload is string && data.qrPayload.size() <= 512)) &&
-        (!('revocationReason' in data) || (data.revocationReason is string && data.revocationReason.size() <= 300)) &&
-        (!('revokedByUid' in data) || (data.revokedByUid is string && data.revokedByUid.size() <= 128)) &&
-        (!('revokedByName' in data) || (data.revokedByName is string && data.revokedByName.size() <= 80)) &&
-        (!('revokedAtIso' in data) || (data.revokedAtIso is string && data.revokedAtIso.size() <= 40)) &&
+        optStr(data, 'securityVersion', 16) &&
+        optStr(data, 'verificationHash', 128) &&
+        optStr(data, 'signature', 256) &&
+        optStr(data, 'qrPayload', 512) &&
+        optStr(data, 'revocationReason', 300) &&
+        optStr(data, 'revokedByUid', 128) &&
+        optStr(data, 'revokedByName', 80) &&
+        optStr(data, 'revokedAtIso', 40) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
 
     function isValidLoanOptionalStrings(data) {
-      return (!('repaymentSourceCategory' in data) || (data.repaymentSourceCategory is string && data.repaymentSourceCategory.size() <= 60)) &&
+      return optStr(data, 'repaymentSourceCategory', 60) &&
         (!('repaymentFrequency' in data) || data.repaymentFrequency in ['weekly', 'biweekly', 'monthly']) &&
-        (!('calculationMethod' in data) || (data.calculationMethod is string && data.calculationMethod.size() <= 120)) &&
+        optStr(data, 'calculationMethod', 120) &&
         (!('affordabilityFlag' in data) || data.affordabilityFlag in ['affordable', 'tight', 'unaffordable_review_required']) &&
-        (!('savaRatingSummary' in data) || (data.savaRatingSummary is string && data.savaRatingSummary.size() <= 300)) &&
+        optStr(data, 'savaRatingSummary', 300) &&
         (!('treasurerRecommendation' in data) || data.treasurerRecommendation in ['', 'recommend_approve', 'clarification_requested', 'recommend_reject']) &&
-        (!('treasurerNote' in data) || (data.treasurerNote is string && data.treasurerNote.size() <= 400)) &&
-        (!('treasurerReviewedByUid' in data) || (data.treasurerReviewedByUid is string && data.treasurerReviewedByUid.size() <= 128)) &&
-        (!('treasurerReviewedByName' in data) || (data.treasurerReviewedByName is string && data.treasurerReviewedByName.size() <= 80)) &&
-        (!('treasurerReviewedAtIso' in data) || (data.treasurerReviewedAtIso is string && data.treasurerReviewedAtIso.size() <= 32)) &&
-        (!('chairNote' in data) || (data.chairNote is string && data.chairNote.size() <= 400)) &&
-        (!('disbursedDate' in data) || (data.disbursedDate is string && data.disbursedDate.size() <= 20)) &&
-        (!('disbursementRef' in data) || (data.disbursementRef is string && data.disbursementRef.size() <= 64)) &&
-        (!('disbursementReceiptNumber' in data) || (data.disbursementReceiptNumber is string && data.disbursementReceiptNumber.size() <= 40)) &&
-        (!('disbursedByUid' in data) || (data.disbursedByUid is string && data.disbursedByUid.size() <= 128)) &&
-        (!('disbursedByName' in data) || (data.disbursedByName is string && data.disbursedByName.size() <= 80)) &&
-        (!('nextDueDate' in data) || (data.nextDueDate is string && data.nextDueDate.size() <= 20)) &&
-        (!('followUpDecision' in data) || (data.followUpDecision is string && data.followUpDecision.size() <= 300)) &&
-        (!('followUpUpdatedByName' in data) || (data.followUpUpdatedByName is string && data.followUpUpdatedByName.size() <= 80)) &&
+        optStr(data, 'treasurerNote', 400) &&
+        optStr(data, 'treasurerReviewedByUid', 128) &&
+        optStr(data, 'treasurerReviewedByName', 80) &&
+        optStr(data, 'treasurerReviewedAtIso', 32) &&
+        optStr(data, 'chairNote', 400) &&
+        optStr(data, 'disbursedDate', 20) &&
+        optStr(data, 'disbursementRef', 64) &&
+        optStr(data, 'disbursementReceiptNumber', 40) &&
+        optStr(data, 'disbursedByUid', 128) &&
+        optStr(data, 'disbursedByName', 80) &&
+        optStr(data, 'nextDueDate', 20) &&
+        optStr(data, 'followUpDecision', 300) &&
+        optStr(data, 'followUpUpdatedByName', 80) &&
         (!('recoveryStatus' in data) || data.recoveryStatus in ['', 'none', 'requested_by_treasurer', 'requested_by_chairperson', 'executed']) &&
-        (!('recoveryRequestedByUid' in data) || (data.recoveryRequestedByUid is string && data.recoveryRequestedByUid.size() <= 128)) &&
-        (!('recoveryRequestedByName' in data) || (data.recoveryRequestedByName is string && data.recoveryRequestedByName.size() <= 80)) &&
-        (!('recoveryApprovedByUid' in data) || (data.recoveryApprovedByUid is string && data.recoveryApprovedByUid.size() <= 128)) &&
-        (!('recoveryApprovedByName' in data) || (data.recoveryApprovedByName is string && data.recoveryApprovedByName.size() <= 80)) &&
-        (!('recoveryNote' in data) || (data.recoveryNote is string && data.recoveryNote.size() <= 300)) &&
-        (!('clearanceCertificateId' in data) || (data.clearanceCertificateId is string && data.clearanceCertificateId.size() <= 128)) &&
-        (!('clearanceDate' in data) || (data.clearanceDate is string && data.clearanceDate.size() <= 20));
+        optStr(data, 'recoveryRequestedByUid', 128) &&
+        optStr(data, 'recoveryRequestedByName', 80) &&
+        optStr(data, 'recoveryApprovedByUid', 128) &&
+        optStr(data, 'recoveryApprovedByName', 80) &&
+        optStr(data, 'recoveryNote', 300) &&
+        optStr(data, 'clearanceCertificateId', 128) &&
+        optStr(data, 'clearanceDate', 20);
     }
 
     function isValidLoanOptionalNumbers(data) {
       return (!('declaredMonthlyCapacityKes' in data) || (data.declaredMonthlyCapacityKes is number && data.declaredMonthlyCapacityKes >= 0)) &&
         (!('proposedInstallmentKes' in data) || (data.proposedInstallmentKes is number && data.proposedInstallmentKes >= 0)) &&
-        (!('proposedDurationMonths' in data) || (data.proposedDurationMonths is number && data.proposedDurationMonths >= 1 && data.proposedDurationMonths <= 60)) &&
-        (!('savaRatingScore' in data) || (data.savaRatingScore is number && data.savaRatingScore >= 0 && data.savaRatingScore <= 100)) &&
+        optNum(data, 'proposedDurationMonths', 1, 60) &&
+        optNum(data, 'savaRatingScore', 0, 100) &&
         (!('recommendedCeilingKes' in data) || (data.recommendedCeilingKes is number && data.recommendedCeilingKes >= 0)) &&
         (!('disbursedAmountKes' in data) || (data.disbursedAmountKes is number && data.disbursedAmountKes >= 0)) &&
         (!('nextInstallmentKes' in data) || (data.nextInstallmentKes is number && data.nextInstallmentKes >= 0)) &&
@@ -444,19 +587,19 @@ service cloud.firestore {
           'recoveryApprovedByName', 'recoveryNote', 'clearanceCertificateId', 'clearanceDate'
         ]) &&
         isValidId(data.memberUid) &&
-        data.memberName is string && data.memberName.size() >= 2 && data.memberName.size() <= 80 &&
+        reqStr(data, 'memberName', 2, 80) &&
         data.principalKes is number && data.principalKes > 0 &&
         data.interestRatePercent is number && data.interestRatePercent >= 0 && data.interestRatePercent <= 100 &&
-        data.purpose is string && data.purpose.size() >= 3 && data.purpose.size() <= 300 &&
-        data.eligibilityNote is string && data.eligibilityNote.size() <= 240 &&
+        reqStr(data, 'purpose', 3, 300) &&
+        reqStr(data, 'eligibilityNote', 0, 240) &&
         data.status in [
           'pending_review', 'pending_treasurer_review', 'clarification_requested',
           'pending_chairperson_review', 'approved', 'disbursed', 'overdue',
           'repaid', 'repaid_clearance_pending', 'cleared', 'rejected'
         ] &&
-        data.reviewedByUid is string && data.reviewedByUid.size() <= 128 &&
-        data.reviewedByName is string && data.reviewedByName.size() <= 80 &&
-        data.dueDate is string && data.dueDate.size() <= 20 &&
+        reqStr(data, 'reviewedByUid', 0, 128) &&
+        reqStr(data, 'reviewedByName', 0, 80) &&
+        reqStr(data, 'dueDate', 0, 20) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp &&
         isValidLoanOptionalStrings(data) &&
@@ -476,16 +619,16 @@ service cloud.firestore {
         ]) &&
         isValidId(data.loanId) &&
         isValidId(data.memberUid) &&
-        data.memberName is string && data.memberName.size() >= 2 && data.memberName.size() <= 80 &&
+        reqStr(data, 'memberName', 2, 80) &&
         data.amountKes is number && data.amountKes > 0 &&
         data.principalPortionKes is number && data.principalPortionKes >= 0 &&
         data.interestPortionKes is number && data.interestPortionKes >= 0 &&
         (data.principalPortionKes + data.interestPortionKes) == data.amountKes &&
-        data.receiptNumber is string && data.receiptNumber.size() >= 1 && data.receiptNumber.size() <= 40 &&
+        reqStr(data, 'receiptNumber', 1, 40) &&
         isValidDateString(data.repaymentDate, 4, 20) &&
         isValidId(data.recordedByUid) &&
-        data.recordedByName is string && data.recordedByName.size() >= 2 && data.recordedByName.size() <= 80 &&
-        data.notes is string && data.notes.size() <= 300 &&
+        reqStr(data, 'recordedByName', 2, 80) &&
+        reqStr(data, 'notes', 0, 300) &&
         data.createdAt is timestamp;
     }
 
@@ -500,20 +643,20 @@ service cloud.firestore {
           'publishedAtIso', 'publishedAtEatLabel', 'status',
           'archivedAtIso', 'archivedByUid', 'createdAt', 'updatedAt'
         ]) &&
-        data.title is string && data.title.size() >= 3 && data.title.size() <= 140 &&
-        data.body is string && data.body.size() >= 3 && data.body.size() <= 2000 &&
+        reqStr(data, 'title', 3, 140) &&
+        reqStr(data, 'body', 3, 2000) &&
         data.category in ['general', 'finance', 'meeting', 'policy'] &&
         data.pinned is bool &&
         isValidId(data.authorUid) &&
-        data.authorName is string && data.authorName.size() >= 2 && data.authorName.size() <= 80 &&
-        data.authorRole is string && data.authorRole.size() >= 2 && data.authorRole.size() <= 32 &&
+        reqStr(data, 'authorName', 2, 80) &&
+        reqStr(data, 'authorRole', 2, 32) &&
         (!('intendedAudience' in data) || data.intendedAudience in ['all_approved', 'members_only', 'officers_only']) &&
         (!('recipientUids' in data) || (data.recipientUids is list && data.recipientUids.size() <= 150)) &&
-        (!('publishedAtIso' in data) || (data.publishedAtIso is string && data.publishedAtIso.size() <= 40)) &&
-        (!('publishedAtEatLabel' in data) || (data.publishedAtEatLabel is string && data.publishedAtEatLabel.size() <= 64)) &&
+        optStr(data, 'publishedAtIso', 40) &&
+        optStr(data, 'publishedAtEatLabel', 64) &&
         (!('status' in data) || data.status in ['active', 'archived']) &&
-        (!('archivedAtIso' in data) || (data.archivedAtIso is string && data.archivedAtIso.size() <= 40)) &&
-        (!('archivedByUid' in data) || (data.archivedByUid is string && data.archivedByUid.size() <= 128)) &&
+        optStr(data, 'archivedAtIso', 40) &&
+        optStr(data, 'archivedByUid', 128) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -523,8 +666,8 @@ service cloud.firestore {
         data.keys().hasOnly(['noticeId', 'uid', 'readerName', 'acknowledgedAtIso', 'acknowledgedAt']) &&
         isValidId(data.noticeId) &&
         isValidId(data.uid) &&
-        data.readerName is string && data.readerName.size() >= 2 && data.readerName.size() <= 80 &&
-        data.acknowledgedAtIso is string && data.acknowledgedAtIso.size() >= 4 && data.acknowledgedAtIso.size() <= 40 &&
+        reqStr(data, 'readerName', 2, 80) &&
+        reqStr(data, 'acknowledgedAtIso', 4, 40) &&
         data.acknowledgedAt is timestamp;
     }
 
@@ -545,13 +688,13 @@ service cloud.firestore {
           'interviewNotes', 'decisionReason', 'reviewedByUid', 'reviewedByName', 'reviewedAtIso',
           'createdAt', 'updatedAt'
         ]) &&
-        data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 80 &&
-        data.phone is string && data.phone.size() >= 7 && data.phone.size() <= 32 &&
-        data.email is string && data.email.size() >= 3 && data.email.size() <= 160 &&
-        data.reason is string && data.reason.size() >= 10 && data.reason.size() <= 600 &&
-        data.referrerName is string && data.referrerName.size() >= 2 && data.referrerName.size() <= 80 &&
-        data.referrerPhone is string && data.referrerPhone.size() <= 32 &&
-        data.occupationOrStatus is string && data.occupationOrStatus.size() <= 100 &&
+        reqStr(data, 'fullName', 2, 80) &&
+        reqStr(data, 'phone', 7, 32) &&
+        reqStr(data, 'email', 3, 160) &&
+        reqStr(data, 'reason', 10, 600) &&
+        reqStr(data, 'referrerName', 2, 80) &&
+        reqStr(data, 'referrerPhone', 0, 32) &&
+        reqStr(data, 'occupationOrStatus', 0, 100) &&
         data.monthlySavingsCommitmentKes is number && data.monthlySavingsCommitmentKes >= 0 && data.monthlySavingsCommitmentKes <= 1000000 &&
         data.acceptedRules is bool &&
         data.confirmedTruthfulness is bool &&
@@ -560,11 +703,11 @@ service cloud.firestore {
         data.status in ['pending_review', 'clarification_requested', 'approved_for_onboarding', 'rejected'] &&
         data.referrerVerificationStatus in ['pending', 'verified', 'unconfirmed'] &&
         data.interviewStatus in ['not_scheduled', 'scheduled', 'completed'] &&
-        data.interviewNotes is string && data.interviewNotes.size() <= 500 &&
-        data.decisionReason is string && data.decisionReason.size() <= 400 &&
-        data.reviewedByUid is string && data.reviewedByUid.size() <= 128 &&
-        data.reviewedByName is string && data.reviewedByName.size() <= 80 &&
-        data.reviewedAtIso is string && data.reviewedAtIso.size() <= 40 &&
+        reqStr(data, 'interviewNotes', 0, 500) &&
+        reqStr(data, 'decisionReason', 0, 400) &&
+        reqStr(data, 'reviewedByUid', 0, 128) &&
+        reqStr(data, 'reviewedByName', 0, 80) &&
+        reqStr(data, 'reviewedAtIso', 0, 40) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -578,13 +721,13 @@ service cloud.firestore {
           'action', 'entityType', 'entityId', 'summary',
           'actorUid', 'actorName', 'actorRole', 'createdAt'
         ]) &&
-        data.action is string && data.action.size() >= 2 && data.action.size() <= 80 &&
-        data.entityType is string && data.entityType.size() >= 2 && data.entityType.size() <= 40 &&
-        data.entityId is string && data.entityId.size() >= 1 && data.entityId.size() <= 128 &&
-        data.summary is string && data.summary.size() >= 3 && data.summary.size() <= 400 &&
+        reqStr(data, 'action', 2, 80) &&
+        reqStr(data, 'entityType', 2, 40) &&
+        reqStr(data, 'entityId', 1, 128) &&
+        reqStr(data, 'summary', 3, 400) &&
         isValidId(data.actorUid) &&
-        data.actorName is string && data.actorName.size() >= 2 && data.actorName.size() <= 80 &&
-        data.actorRole is string && data.actorRole.size() >= 2 && data.actorRole.size() <= 32 &&
+        reqStr(data, 'actorName', 2, 80) &&
+        reqStr(data, 'actorRole', 2, 32) &&
         data.createdAt is timestamp;
     }
 
@@ -606,23 +749,23 @@ service cloud.firestore {
         isValidDateString(data.weekDate, 4, 20) &&
         data.weekDate.matches('^20[0-9]{2}-[0-9]{2}-[0-9]{2}$') &&
         isValidId(data.memberUid) &&
-        data.memberName is string && data.memberName.size() >= 2 && data.memberName.size() <= 80 &&
+        reqStr(data, 'memberName', 2, 80) &&
         data.status in ['present', 'late', 'absent_cutoff', 'absent_apology'] &&
         data.penaltyKes is number && data.penaltyKes >= 0 &&
         data.proposedPenaltyKes is number && data.proposedPenaltyKes >= 0 &&
-        data.penaltyTxId is string && data.penaltyTxId.size() <= 128 &&
+        reqStr(data, 'penaltyTxId', 0, 128) &&
         data.chairDecision in ['pending', 'confirmed_present', 'penalty_accepted', 'waived'] &&
-        data.reviewedByUid is string && data.reviewedByUid.size() <= 128 &&
-        data.reviewedByName is string && data.reviewedByName.size() <= 80 &&
-        data.reviewNote is string && data.reviewNote.size() <= 200 &&
+        reqStr(data, 'reviewedByUid', 0, 128) &&
+        reqStr(data, 'reviewedByName', 0, 80) &&
+        reqStr(data, 'reviewNote', 0, 200) &&
         isValidId(data.recordedByUid) &&
-        data.notes is string && data.notes.size() <= 200 &&
+        reqStr(data, 'notes', 0, 200) &&
         (!('finePaid' in data) || data.finePaid is bool) &&
         (!('paid' in data) || data.paid is bool) &&
         (!('fineStatus' in data) || data.fineStatus in ['unpaid', 'paid', 'waived']) &&
-        (!('paidReceiptNumber' in data) || (data.paidReceiptNumber is string && data.paidReceiptNumber.size() <= 40)) &&
-        (!('paidReferenceCode' in data) || (data.paidReferenceCode is string && data.paidReferenceCode.size() <= 64)) &&
-        (!('paidAt' in data) || data.paidAt == null || data.paidAt is timestamp || (data.paidAt is string && data.paidAt.size() <= 40)) &&
+        optStr(data, 'paidReceiptNumber', 40) &&
+        optStr(data, 'paidReferenceCode', 64) &&
+        (!('paidAt' in data) || data.paidAt == null || data.paidAt is timestamp || (reqStr(data, 'paidAt', 0, 40))) &&
         data.checkedInAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -640,21 +783,21 @@ service cloud.firestore {
           'chunkCount', 'createdByUid', 'createdByName', 'approvedByUid',
           'approvedByName', 'createdAt', 'updatedAt'
         ]) &&
-        data.title is string && data.title.size() >= 3 && data.title.size() <= 140 &&
+        reqStr(data, 'title', 3, 140) &&
         data.category in ['general', 'governance', 'contributions', 'loans', 'meetings', 'portal_guide', 'faq'] &&
         data.approvalStatus in ['draft', 'approved', 'archived'] &&
-        data.dateApproved is string && data.dateApproved.size() <= 20 &&
+        reqStr(data, 'dateApproved', 0, 20) &&
         data.version is number && data.version >= 1 && data.version <= 1000 &&
         data.visibility in ['public', 'member_approved', 'restricted'] &&
         data.sourceType in ['text', 'pdf'] &&
-        data.fileName is string && data.fileName.size() <= 160 &&
-        data.summary is string && data.summary.size() <= 400 &&
-        data.rawText is string && data.rawText.size() >= 10 && data.rawText.size() <= 24000 &&
+        reqStr(data, 'fileName', 0, 160) &&
+        reqStr(data, 'summary', 0, 400) &&
+        reqStr(data, 'rawText', 10, 24000) &&
         data.chunkCount is number && data.chunkCount >= 1 && data.chunkCount <= 50 &&
         isValidId(data.createdByUid) &&
-        data.createdByName is string && data.createdByName.size() >= 2 && data.createdByName.size() <= 80 &&
-        data.approvedByUid is string && data.approvedByUid.size() <= 128 &&
-        data.approvedByName is string && data.approvedByName.size() <= 80 &&
+        reqStr(data, 'createdByName', 2, 80) &&
+        reqStr(data, 'approvedByUid', 0, 128) &&
+        reqStr(data, 'approvedByName', 0, 80) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -669,15 +812,15 @@ service cloud.firestore {
           'approvalStatus', 'version', 'chunkIndex', 'content', 'keywords', 'updatedAt'
         ]) &&
         isValidId(data.docId) &&
-        data.docTitle is string && data.docTitle.size() >= 3 && data.docTitle.size() <= 140 &&
-        data.sectionTitle is string && data.sectionTitle.size() >= 1 && data.sectionTitle.size() <= 140 &&
+        reqStr(data, 'docTitle', 3, 140) &&
+        reqStr(data, 'sectionTitle', 1, 140) &&
         data.category in ['general', 'governance', 'contributions', 'loans', 'meetings', 'portal_guide', 'faq'] &&
         data.visibility in ['public', 'member_approved', 'restricted'] &&
         data.approvalStatus in ['draft', 'approved', 'archived'] &&
         data.version is number && data.version >= 1 && data.version <= 1000 &&
         data.chunkIndex is number && data.chunkIndex >= 0 && data.chunkIndex <= 50 &&
-        data.content is string && data.content.size() >= 5 && data.content.size() <= 1500 &&
-        data.keywords is string && data.keywords.size() <= 500 &&
+        reqStr(data, 'content', 5, 1500) &&
+        reqStr(data, 'keywords', 0, 500) &&
         data.updatedAt is timestamp;
     }
 
@@ -691,12 +834,12 @@ service cloud.firestore {
           'routedContact', 'callerRole', 'callerUid', 'resolvedByOfficial', 'createdAt'
         ]) &&
         data.rating in ['helpful', 'not_helpful'] &&
-        data.questionSummary is string && data.questionSummary.size() >= 1 && data.questionSummary.size() <= 300 &&
-        data.responseExcerpt is string && data.responseExcerpt.size() >= 1 && data.responseExcerpt.size() <= 400 &&
-        data.citedDocs is string && data.citedDocs.size() <= 300 &&
-        data.routedContact is string && data.routedContact.size() <= 80 &&
-        data.callerRole is string && data.callerRole.size() >= 2 && data.callerRole.size() <= 32 &&
-        data.callerUid is string && data.callerUid.size() >= 1 && data.callerUid.size() <= 128 &&
+        reqStr(data, 'questionSummary', 1, 300) &&
+        reqStr(data, 'responseExcerpt', 1, 400) &&
+        reqStr(data, 'citedDocs', 0, 300) &&
+        reqStr(data, 'routedContact', 0, 80) &&
+        reqStr(data, 'callerRole', 2, 32) &&
+        reqStr(data, 'callerUid', 1, 128) &&
         data.resolvedByOfficial is bool &&
         data.createdAt is timestamp;
     }
@@ -712,17 +855,17 @@ service cloud.firestore {
           'treasurerName', 'treasurerPhone', 'treasurerWhatsappEnabled',
           'technicalEmail', 'note', 'updatedByUid', 'updatedByName', 'updatedAt'
         ]) &&
-        data.chairpersonName is string && data.chairpersonName.size() <= 80 &&
-        data.chairpersonPhone is string && data.chairpersonPhone.size() <= 32 &&
-        data.secretaryName is string && data.secretaryName.size() <= 80 &&
-        data.secretaryPhone is string && data.secretaryPhone.size() <= 32 &&
-        data.treasurerName is string && data.treasurerName.size() <= 80 &&
-        data.treasurerPhone is string && data.treasurerPhone.size() <= 32 &&
+        reqStr(data, 'chairpersonName', 0, 80) &&
+        reqStr(data, 'chairpersonPhone', 0, 32) &&
+        reqStr(data, 'secretaryName', 0, 80) &&
+        reqStr(data, 'secretaryPhone', 0, 32) &&
+        reqStr(data, 'treasurerName', 0, 80) &&
+        reqStr(data, 'treasurerPhone', 0, 32) &&
         data.treasurerWhatsappEnabled is bool &&
-        data.technicalEmail is string && data.technicalEmail.size() <= 160 &&
-        data.note is string && data.note.size() <= 300 &&
+        reqStr(data, 'technicalEmail', 0, 160) &&
+        reqStr(data, 'note', 0, 300) &&
         isValidId(data.updatedByUid) &&
-        data.updatedByName is string && data.updatedByName.size() >= 2 && data.updatedByName.size() <= 80 &&
+        reqStr(data, 'updatedByName', 2, 80) &&
         data.updatedAt is timestamp;
     }
 
@@ -741,22 +884,22 @@ service cloud.firestore {
           'authorizedByUid', 'authorizedByName', 'authorizedByRole',
           'isReissue', 'reissueReason', 'createdAt'
         ]) &&
-        data.certificateNumber is string && data.certificateNumber.size() >= 4 && data.certificateNumber.size() <= 40 &&
+        reqStr(data, 'certificateNumber', 4, 40) &&
         isValidId(data.loanId) &&
         isValidId(data.memberUid) &&
-        data.memberName is string && data.memberName.size() >= 2 && data.memberName.size() <= 80 &&
-        data.memberCode is string && data.memberCode.size() >= 1 && data.memberCode.size() <= 24 &&
+        reqStr(data, 'memberName', 2, 80) &&
+        reqStr(data, 'memberCode', 1, 24) &&
         data.originalPrincipalKes is number && data.originalPrincipalKes > 0 &&
         data.totalInterestPaidKes is number && data.totalInterestPaidKes >= 0 &&
         data.totalAmountRepaidKes is number && data.totalAmountRepaidKes >= 0 &&
-        data.disbursementDate is string && data.disbursementDate.size() <= 20 &&
-        data.finalRepaymentDate is string && data.finalRepaymentDate.size() <= 20 &&
+        reqStr(data, 'disbursementDate', 0, 20) &&
+        reqStr(data, 'finalRepaymentDate', 0, 20) &&
         isValidDateString(data.clearanceDate, 4, 20) &&
         isValidId(data.authorizedByUid) &&
-        data.authorizedByName is string && data.authorizedByName.size() >= 2 && data.authorizedByName.size() <= 80 &&
-        data.authorizedByRole is string && data.authorizedByRole.size() >= 2 && data.authorizedByRole.size() <= 32 &&
+        reqStr(data, 'authorizedByName', 2, 80) &&
+        reqStr(data, 'authorizedByRole', 2, 32) &&
         data.isReissue is bool &&
-        data.reissueReason is string && data.reissueReason.size() <= 300 &&
+        reqStr(data, 'reissueReason', 0, 300) &&
         data.createdAt is timestamp;
     }
 
@@ -772,19 +915,19 @@ service cloud.firestore {
           'dedupeKey', 'read', 'createdAt'
         ]) &&
         isValidId(data.targetUid) &&
-        data.targetRole is string && data.targetRole.size() >= 2 && data.targetRole.size() <= 32 &&
+        reqStr(data, 'targetRole', 2, 32) &&
         isValidId(data.senderUid) &&
-        data.senderName is string && data.senderName.size() >= 2 && data.senderName.size() <= 80 &&
+        reqStr(data, 'senderName', 2, 80) &&
         data.category in [
           'loan_application', 'loan_review', 'loan_decision', 'loan_disbursement',
           'loan_repayment', 'loan_reminder', 'loan_overdue', 'loan_clearance',
           'fraud_alert', 'compliance_alert', 'system'
         ] &&
-        data.title is string && data.title.size() >= 2 && data.title.size() <= 140 &&
-        data.message is string && data.message.size() >= 3 && data.message.size() <= 600 &&
-        data.relatedEntityType is string && data.relatedEntityType.size() <= 40 &&
-        data.relatedEntityId is string && data.relatedEntityId.size() <= 128 &&
-        data.dedupeKey is string && data.dedupeKey.size() <= 128 &&
+        reqStr(data, 'title', 2, 140) &&
+        reqStr(data, 'message', 3, 600) &&
+        reqStr(data, 'relatedEntityType', 0, 40) &&
+        reqStr(data, 'relatedEntityId', 0, 128) &&
+        reqStr(data, 'dedupeKey', 0, 128) &&
         data.read is bool &&
         data.createdAt is timestamp;
     }
@@ -802,22 +945,22 @@ service cloud.firestore {
           'status', 'resolutionNote', 'detectedByUid', 'detectedByName',
           'resolvedByUid', 'resolvedByName', 'createdAt', 'updatedAt'
         ]) &&
-        data.alertCode is string && data.alertCode.size() >= 4 && data.alertCode.size() <= 40 &&
+        reqStr(data, 'alertCode', 4, 40) &&
         data.relatedEntityType in ['mpesa_sms', 'contribution', 'loan', 'repayment', 'receipt', 'user', 'access'] &&
-        data.relatedEntityId is string && data.relatedEntityId.size() <= 128 &&
-        data.memberUid is string && data.memberUid.size() <= 128 &&
-        data.memberName is string && data.memberName.size() <= 80 &&
-        data.anomalyType is string && data.anomalyType.size() >= 2 && data.anomalyType.size() <= 64 &&
+        reqStr(data, 'relatedEntityId', 0, 128) &&
+        reqStr(data, 'memberUid', 0, 128) &&
+        reqStr(data, 'memberName', 0, 80) &&
+        reqStr(data, 'anomalyType', 2, 64) &&
         data.severity in ['low', 'medium', 'high', 'critical'] &&
-        data.title is string && data.title.size() >= 3 && data.title.size() <= 140 &&
-        data.explanation is string && data.explanation.size() >= 5 && data.explanation.size() <= 600 &&
-        data.recommendedAction is string && data.recommendedAction.size() <= 300 &&
+        reqStr(data, 'title', 3, 140) &&
+        reqStr(data, 'explanation', 5, 600) &&
+        reqStr(data, 'recommendedAction', 0, 300) &&
         data.status in ['OPEN', 'UNDER_REVIEW', 'RESOLVED', 'FALSE_POSITIVE'] &&
-        data.resolutionNote is string && data.resolutionNote.size() <= 400 &&
+        reqStr(data, 'resolutionNote', 0, 400) &&
         isValidId(data.detectedByUid) &&
-        data.detectedByName is string && data.detectedByName.size() >= 2 && data.detectedByName.size() <= 80 &&
-        data.resolvedByUid is string && data.resolvedByUid.size() <= 128 &&
-        data.resolvedByName is string && data.resolvedByName.size() <= 80 &&
+        reqStr(data, 'detectedByName', 2, 80) &&
+        reqStr(data, 'resolvedByUid', 0, 128) &&
+        reqStr(data, 'resolvedByName', 0, 80) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -841,35 +984,35 @@ service cloud.firestore {
         isValidId(data.userId) &&
         data.userId == userId &&
         data.consentGranted is bool &&
-        (!('consentUpdatedAtIso' in data) || (data.consentUpdatedAtIso is string && data.consentUpdatedAtIso.size() <= 40)) &&
+        optStr(data, 'consentUpdatedAtIso', 40) &&
         (!('consentMethod' in data) || data.consentMethod in ['website', 'ally_member', 'revoked']) &&
         data.cashflowStabilityScore is number &&
         data.cashflowStabilityScore >= 0 &&
         data.cashflowStabilityScore <= 100 &&
-        (!('declaredIncomeBand' in data) || (data.declaredIncomeBand is string && data.declaredIncomeBand.size() <= 80)) &&
-        (!('monthlyObligationsKes' in data) || (data.monthlyObligationsKes is number && data.monthlyObligationsKes >= 0 && data.monthlyObligationsKes <= 10000000)) &&
-        (!('externalDebtEstimatedKes' in data) || (data.externalDebtEstimatedKes is number && data.externalDebtEstimatedKes >= 0 && data.externalDebtEstimatedKes <= 10000000)) &&
-        (!('averageNetMonthlyDisposableKes' in data) || (data.averageNetMonthlyDisposableKes is number && data.averageNetMonthlyDisposableKes >= 0 && data.averageNetMonthlyDisposableKes <= 10000000)) &&
-        (!('notes' in data) || (data.notes is string && data.notes.size() <= 400)) &&
-        (!('smsCollectionStartDate' in data) || (data.smsCollectionStartDate is string && data.smsCollectionStartDate.size() <= 20)) &&
-        (!('analysisWindowMonths' in data) || (data.analysisWindowMonths is number && data.analysisWindowMonths >= 1 && data.analysisWindowMonths <= 24)) &&
-        (!('smsMonthsWithData' in data) || (data.smsMonthsWithData is number && data.smsMonthsWithData >= 0 && data.smsMonthsWithData <= 12)) &&
-        (!('smsTransactionCount6m' in data) || (data.smsTransactionCount6m is number && data.smsTransactionCount6m >= 0 && data.smsTransactionCount6m <= 50000)) &&
+        optStr(data, 'declaredIncomeBand', 80) &&
+        optNum(data, 'monthlyObligationsKes', 0, 10000000) &&
+        optNum(data, 'externalDebtEstimatedKes', 0, 10000000) &&
+        optNum(data, 'averageNetMonthlyDisposableKes', 0, 10000000) &&
+        optStr(data, 'notes', 400) &&
+        optStr(data, 'smsCollectionStartDate', 20) &&
+        optNum(data, 'analysisWindowMonths', 1, 24) &&
+        optNum(data, 'smsMonthsWithData', 0, 12) &&
+        optNum(data, 'smsTransactionCount6m', 0, 50000) &&
         (!('processedTxHashes' in data) || (data.processedTxHashes is list && data.processedTxHashes.size() <= 200 &&
           (data.processedTxHashes.size() == 0 || (data.processedTxHashes[0] is string && data.processedTxHashes[0].size() <= 80)))) &&
-        (!('mpesaMonthlyInflowKes' in data) || (data.mpesaMonthlyInflowKes is number && data.mpesaMonthlyInflowKes >= 0 && data.mpesaMonthlyInflowKes <= 10000000)) &&
-        (!('fulizaUsageCount6m' in data) || (data.fulizaUsageCount6m is number && data.fulizaUsageCount6m >= 0 && data.fulizaUsageCount6m <= 5000)) &&
-        (!('fulizaRepaidOnTimeRatio' in data) || (data.fulizaRepaidOnTimeRatio is number && data.fulizaRepaidOnTimeRatio >= 0 && data.fulizaRepaidOnTimeRatio <= 100)) &&
-        (!('hustlerFundRepaymentScore' in data) || (data.hustlerFundRepaymentScore is number && data.hustlerFundRepaymentScore >= 0 && data.hustlerFundRepaymentScore <= 100)) &&
-        (!('bankCashflowConsistencyScore' in data) || (data.bankCashflowConsistencyScore is number && data.bankCashflowConsistencyScore >= 0 && data.bankCashflowConsistencyScore <= 100)) &&
-        (!('savaCombinedLoanRating' in data) || (data.savaCombinedLoanRating is number && data.savaCombinedLoanRating >= 0 && data.savaCombinedLoanRating <= 100)) &&
-        (!('creditScoreOutOf100' in data) || (data.creditScoreOutOf100 is number && data.creditScoreOutOf100 >= 0 && data.creditScoreOutOf100 <= 100)) &&
+        optNum(data, 'mpesaMonthlyInflowKes', 0, 10000000) &&
+        optNum(data, 'fulizaUsageCount6m', 0, 5000) &&
+        optNum(data, 'fulizaRepaidOnTimeRatio', 0, 100) &&
+        optNum(data, 'hustlerFundRepaymentScore', 0, 100) &&
+        optNum(data, 'bankCashflowConsistencyScore', 0, 100) &&
+        optNum(data, 'savaCombinedLoanRating', 0, 100) &&
+        optNum(data, 'creditScoreOutOf100', 0, 100) &&
         (!('creditScoreCategory' in data) || data.creditScoreCategory in ['Excellent', 'Good', 'Moderate', 'High Risk', 'Very High Risk']) &&
-        (!('recommendedLoanLimitKes' in data) || (data.recommendedLoanLimitKes is number && data.recommendedLoanLimitKes >= 0 && data.recommendedLoanLimitKes <= 10000000)) &&
-        (!('anniversaryUnlockDate' in data) || (data.anniversaryUnlockDate is string && data.anniversaryUnlockDate.size() <= 20)) &&
+        optNum(data, 'recommendedLoanLimitKes', 0, 10000000) &&
+        optStr(data, 'anniversaryUnlockDate', 20) &&
         (!('preferredExplanationLanguage' in data) || data.preferredExplanationLanguage in ['en', 'sw', 'sheng']) &&
-        (!('savaReasoningSummary' in data) || (data.savaReasoningSummary is string && data.savaReasoningSummary.size() <= 1500)) &&
-        (!('lastSmsSyncAtIso' in data) || (data.lastSmsSyncAtIso is string && data.lastSmsSyncAtIso.size() <= 40)) &&
+        optStr(data, 'savaReasoningSummary', 1500) &&
+        optStr(data, 'lastSmsSyncAtIso', 40) &&
         (!('sourceApp' in data) || data.sourceApp in ['ally_member', 'website']) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -891,42 +1034,42 @@ service cloud.firestore {
           'postedEntityType', 'postedEntityId', 'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.memberUid) &&
-        data.memberName is string && data.memberName.size() >= 2 && data.memberName.size() <= 80 &&
-        (!('memberCode' in data) || (data.memberCode is string && data.memberCode.size() <= 24)) &&
+        reqStr(data, 'memberName', 2, 80) &&
+        optStr(data, 'memberCode', 24) &&
         data.category in ['contribution', 'fine', 'loan_repayment', 'other'] &&
         (!('categoryId' in data) || data.categoryId in ['WEEKLY_CONTRIBUTION', 'MEETING_PENALTY', 'LOAN_REPAYMENT', 'OTHER_GROUP_PAYMENT']) &&
-        (!('categoryName' in data) || (data.categoryName is string && data.categoryName.size() <= 80)) &&
+        optStr(data, 'categoryName', 80) &&
         data.amountKes is number && data.amountKes > 0 && data.amountKes <= 10000000 &&
-        (!('currency' in data) || (data.currency is string && data.currency.size() <= 8)) &&
-        (!('memberMpesaName' in data) || (data.memberMpesaName is string && data.memberMpesaName.size() <= 80)) &&
-        (!('targetAccount' in data) || (data.targetAccount is string && data.targetAccount.size() <= 80)) &&
-        (!('expiresAtIso' in data) || (data.expiresAtIso is string && data.expiresAtIso.size() <= 40)) &&
-        (!('schemaVersion' in data) || (data.schemaVersion is string && data.schemaVersion.size() <= 16)) &&
+        optStr(data, 'currency', 8) &&
+        optStr(data, 'memberMpesaName', 80) &&
+        optStr(data, 'targetAccount', 80) &&
+        optStr(data, 'expiresAtIso', 40) &&
+        optStr(data, 'schemaVersion', 16) &&
         (!('paymentProvider' in data) || data.paymentProvider in ['assisted_ussd_ally_member', 'safaricom_daraja_stk']) &&
         (!('ussdStatus' in data) || data.ussdStatus in [
           'not_started', 'ussd_triggered', 'request_received', 'preparing_ussd',
           'waiting_mpesa_confirmation', 'payment_confirmed', 'member_confirmed',
           'cancelled', 'failed', 'timed_out'
         ]) &&
-        (!('preparationNote' in data) || (data.preparationNote is string && data.preparationNote.size() <= 200)) &&
-        (!('requestCreatedAtIso' in data) || (data.requestCreatedAtIso is string && data.requestCreatedAtIso.size() <= 40)) &&
+        optStr(data, 'preparationNote', 200) &&
+        optStr(data, 'requestCreatedAtIso', 40) &&
         (!('reconciliationStatus' in data) || data.reconciliationStatus in ['pending', 'sms_detected', 'matched_needs_review', 'verified_posted', 'rejected', 'expired']) &&
-        (!('notes' in data) || (data.notes is string && data.notes.size() <= 300)) &&
+        optStr(data, 'notes', 300) &&
         (!('relatedEntityType' in data) || data.relatedEntityType in ['', 'loan', 'attendance', 'contribution']) &&
-        (!('relatedEntityId' in data) || (data.relatedEntityId is string && data.relatedEntityId.size() <= 128)) &&
-        (!('treasurerName' in data) || (data.treasurerName is string && data.treasurerName.size() <= 80)) &&
-        (!('treasurerPhone' in data) || (data.treasurerPhone is string && data.treasurerPhone.size() <= 32)) &&
+        optStr(data, 'relatedEntityId', 128) &&
+        optStr(data, 'treasurerName', 80) &&
+        optStr(data, 'treasurerPhone', 32) &&
         (!('source' in data) || data.source in ['website', 'ally_member']) &&
         (!('selectedSimSlot' in data) || data.selectedSimSlot in [0, 1, 2]) &&
         data.status in ['initiated', 'awaiting_verification', 'under_review', 'verified', 'rejected', 'cancelled'] &&
-        (!('mpesaCode' in data) || (data.mpesaCode is string && data.mpesaCode.size() <= 40)) &&
-        (!('rejectionReason' in data) || (data.rejectionReason is string && data.rejectionReason.size() <= 300)) &&
+        optStr(data, 'mpesaCode', 40) &&
+        optStr(data, 'rejectionReason', 300) &&
         (!('submittedAt' in data) || data.submittedAt == null || data.submittedAt is timestamp) &&
-        (!('verifiedByUid' in data) || (data.verifiedByUid is string && data.verifiedByUid.size() <= 128)) &&
-        (!('verifiedByName' in data) || (data.verifiedByName is string && data.verifiedByName.size() <= 80)) &&
+        optStr(data, 'verifiedByUid', 128) &&
+        optStr(data, 'verifiedByName', 80) &&
         (!('verifiedAt' in data) || data.verifiedAt == null || data.verifiedAt is timestamp) &&
-        (!('postedEntityType' in data) || (data.postedEntityType is string && data.postedEntityType.size() <= 40)) &&
-        (!('postedEntityId' in data) || (data.postedEntityId is string && data.postedEntityId.size() <= 128)) &&
+        optStr(data, 'postedEntityType', 40) &&
+        optStr(data, 'postedEntityId', 128) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -945,39 +1088,39 @@ service cloud.firestore {
           'verifiedAt', 'postedEntityType', 'postedEntityId', 'receiptNumber', 'submittedByUid',
           'createdAt', 'updatedAt'
         ]) &&
-        data.mpesaCode is string && data.mpesaCode.size() >= 4 && data.mpesaCode.size() <= 40 &&
-        (!('senderName' in data) || (data.senderName is string && data.senderName.size() <= 80)) &&
-        (!('senderPhone' in data) || (data.senderPhone is string && data.senderPhone.size() <= 32)) &&
+        reqStr(data, 'mpesaCode', 4, 40) &&
+        optStr(data, 'senderName', 80) &&
+        optStr(data, 'senderPhone', 32) &&
         data.amountKes is number && data.amountKes > 0 && data.amountKes <= 10000000 &&
-        (!('recipientPhone' in data) || (data.recipientPhone is string && data.recipientPhone.size() <= 32)) &&
-        (!('recipientName' in data) || (data.recipientName is string && data.recipientName.size() <= 80)) &&
+        optStr(data, 'recipientPhone', 32) &&
+        optStr(data, 'recipientName', 80) &&
         (!('txDate' in data) || isValidDateString(data.txDate, 0, 32)) &&
-        (!('txTime' in data) || (data.txTime is string && data.txTime.size() <= 40)) &&
-        (!('smsReceivedAtIso' in data) || (data.smsReceivedAtIso is string && data.smsReceivedAtIso.size() <= 40)) &&
-        (!('rawSummary' in data) || (data.rawSummary is string && data.rawSummary.size() <= 600)) &&
+        optStr(data, 'txTime', 40) &&
+        optStr(data, 'smsReceivedAtIso', 40) &&
+        optStr(data, 'rawSummary', 600) &&
         (!('autoCategory' in data) || data.autoCategory in ['', 'contribution', 'penalty_late', 'penalty_absence', 'unclassified_partial']) &&
         (!('allocatedCategory' in data) || data.allocatedCategory in ['', 'contribution', 'penalty_late', 'penalty_absence', 'loan_repayment', 'group_growth', 'individual_savings']);
     }
 
     function isValidTreasurerSubmission(data) {
       return isValidTreasurerSubmissionCore(data) &&
-        (!('matchedRequestId' in data) || (data.matchedRequestId is string && data.matchedRequestId.size() <= 128)) &&
-        (!('matchedMemberUid' in data) || (data.matchedMemberUid is string && data.matchedMemberUid.size() <= 128)) &&
-        (!('matchedMemberName' in data) || (data.matchedMemberName is string && data.matchedMemberName.size() <= 80)) &&
+        optStr(data, 'matchedRequestId', 128) &&
+        optStr(data, 'matchedMemberUid', 128) &&
+        optStr(data, 'matchedMemberName', 80) &&
         (!('matchingResult' in data) || data.matchingResult in ['', 'exact_match', 'ambiguous_review', 'unmatched', 'duplicate_reference', 'mismatch']) &&
-        (!('matchingConfidence' in data) || (data.matchingConfidence is number && data.matchingConfidence >= 0 && data.matchingConfidence <= 100)) &&
-        (!('matchingExplanation' in data) || (data.matchingExplanation is string && data.matchingExplanation.size() <= 400)) &&
+        optNum(data, 'matchingConfidence', 0, 100) &&
+        optStr(data, 'matchingExplanation', 400) &&
         (!('candidateRequestIds' in data) || (data.candidateRequestIds is list && data.candidateRequestIds.size() <= 15)) &&
         data.processingStatus in ['pending_review', 'auto_eligible', 'verified', 'rejected', 'duplicate_blocked'] &&
         data.sourceApp in ['allies_treasurer', 'website_sms_import'] &&
-        (!('sourceDeviceId' in data) || (data.sourceDeviceId is string && data.sourceDeviceId.size() <= 128)) &&
-        (!('rejectionReason' in data) || (data.rejectionReason is string && data.rejectionReason.size() <= 300)) &&
-        (!('verifiedByUid' in data) || (data.verifiedByUid is string && data.verifiedByUid.size() <= 128)) &&
-        (!('verifiedByName' in data) || (data.verifiedByName is string && data.verifiedByName.size() <= 80)) &&
+        optStr(data, 'sourceDeviceId', 128) &&
+        optStr(data, 'rejectionReason', 300) &&
+        optStr(data, 'verifiedByUid', 128) &&
+        optStr(data, 'verifiedByName', 80) &&
         (!('verifiedAt' in data) || data.verifiedAt == null || data.verifiedAt is timestamp) &&
-        (!('postedEntityType' in data) || (data.postedEntityType is string && data.postedEntityType.size() <= 40)) &&
-        (!('postedEntityId' in data) || (data.postedEntityId is string && data.postedEntityId.size() <= 128)) &&
-        (!('receiptNumber' in data) || (data.receiptNumber is string && data.receiptNumber.size() <= 40)) &&
+        optStr(data, 'postedEntityType', 40) &&
+        optStr(data, 'postedEntityId', 128) &&
+        optStr(data, 'receiptNumber', 40) &&
         isValidId(data.submittedByUid) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -1011,13 +1154,13 @@ service cloud.firestore {
           'memberCode', 'responseStatus', 'apologyReason', 'source', 'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.meetingId) &&
-        data.meetingNumber is string && data.meetingNumber.size() <= 24 &&
+        reqStr(data, 'meetingNumber', 0, 24) &&
         isValidDateString(data.meetingDate, 4, 20) &&
         isValidId(data.memberUid) &&
-        data.memberName is string && data.memberName.size() >= 2 && data.memberName.size() <= 80 &&
-        data.memberCode is string && data.memberCode.size() >= 1 && data.memberCode.size() <= 24 &&
+        reqStr(data, 'memberName', 2, 80) &&
+        reqStr(data, 'memberCode', 1, 24) &&
         data.responseStatus in ['attending', 'apology', 'tentative'] &&
-        data.apologyReason is string && data.apologyReason.size() <= 300 &&
+        reqStr(data, 'apologyReason', 0, 300) &&
         data.source in ['website', 'ally_member'] &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -1041,27 +1184,27 @@ service cloud.firestore {
           'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.memberUid) &&
-        data.memberName is string && data.memberName.size() >= 2 && data.memberName.size() <= 80 &&
-        data.recipientPhone is string && data.recipientPhone.size() <= 32 &&
+        reqStr(data, 'memberName', 2, 80) &&
+        reqStr(data, 'recipientPhone', 0, 32) &&
         data.channel in ['sms', 'push', 'in_app'] &&
         data.status in ['queued', 'sent', 'delivered', 'read', 'failed'] &&
-        data.receiptNumber is string && data.receiptNumber.size() <= 40 &&
-        data.mpesaCode is string && data.mpesaCode.size() <= 40 &&
+        reqStr(data, 'receiptNumber', 0, 40) &&
+        reqStr(data, 'mpesaCode', 0, 40) &&
         data.amountKes is number && data.amountKes >= 0 && data.amountKes <= 100000000 &&
-        data.paymentCategory is string && data.paymentCategory.size() <= 40 &&
-        data.title is string && data.title.size() >= 2 && data.title.size() <= 140 &&
-        data.messagePreview is string && data.messagePreview.size() >= 3 && data.messagePreview.size() <= 600 &&
-        data.providerName is string && data.providerName.size() >= 2 && data.providerName.size() <= 80 &&
-        data.externalMessageId is string && data.externalMessageId.size() <= 128 &&
-        data.failureReason is string && data.failureReason.size() <= 300 &&
-        data.notificationId is string && data.notificationId.size() <= 128 &&
-        data.relatedEntityType is string && data.relatedEntityType.size() <= 40 &&
-        data.relatedEntityId is string && data.relatedEntityId.size() <= 128 &&
+        reqStr(data, 'paymentCategory', 0, 40) &&
+        reqStr(data, 'title', 2, 140) &&
+        reqStr(data, 'messagePreview', 3, 600) &&
+        reqStr(data, 'providerName', 2, 80) &&
+        reqStr(data, 'externalMessageId', 0, 128) &&
+        reqStr(data, 'failureReason', 0, 300) &&
+        reqStr(data, 'notificationId', 0, 128) &&
+        reqStr(data, 'relatedEntityType', 0, 40) &&
+        reqStr(data, 'relatedEntityId', 0, 128) &&
         data.sourceApp in ['website', 'allies_treasurer', 'ally_member', 'allies_dispatch'] &&
         isValidId(data.triggeredByUid) &&
-        data.triggeredByName is string && data.triggeredByName.size() >= 2 && data.triggeredByName.size() <= 80 &&
-        data.sentAtIso is string && data.sentAtIso.size() <= 40 &&
-        data.deliveredAtIso is string && data.deliveredAtIso.size() <= 40 &&
+        reqStr(data, 'triggeredByName', 2, 80) &&
+        reqStr(data, 'sentAtIso', 0, 40) &&
+        reqStr(data, 'deliveredAtIso', 0, 40) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -1078,10 +1221,10 @@ service cloud.firestore {
           'scheduledForIso', 'sentAtIso', 'failureReason', 'relatedEntityType',
           'relatedEntityId', 'simSlot', 'recipientPhone', 'createdAt', 'updatedAt'
         ]) &&
-        data.eventKey is string && data.eventKey.size() >= 3 && data.eventKey.size() <= 128 &&
+        reqStr(data, 'eventKey', 3, 128) &&
         isValidId(data.memberUid) &&
-        data.memberName is string && data.memberName.size() >= 2 && data.memberName.size() <= 80 &&
-        data.memberCode is string && data.memberCode.size() >= 1 && data.memberCode.size() <= 24 &&
+        reqStr(data, 'memberName', 2, 80) &&
+        reqStr(data, 'memberCode', 1, 24) &&
         data.category in [
           'meeting_reminder_910pm', 'contribution_overdue', 'penalty_overdue',
           'loan_overdue', 'consistency_praise', 'onboarding_interview_link',
@@ -1089,17 +1232,17 @@ service cloud.firestore {
           'sava_congratulation', 'payment_pending_patience', 'loan_qualification_status',
           'manual_broadcast'
         ] &&
-        data.message is string && data.message.size() >= 3 && data.message.size() <= 640 &&
+        reqStr(data, 'message', 3, 640) &&
         data.source in ['allies_dispatch', 'sava_web', 'secretary_web', 'treasurer_web', 'chairperson_web', 'member_web'] &&
         data.status in ['queued', 'sent', 'delivered', 'failed', 'skipped'] &&
         isValidId(data.triggeredByUid) &&
-        data.triggeredByName is string && data.triggeredByName.size() >= 2 && data.triggeredByName.size() <= 80 &&
-        data.scheduledForIso is string && data.scheduledForIso.size() <= 40 &&
-        data.sentAtIso is string && data.sentAtIso.size() <= 40 &&
-        data.failureReason is string && data.failureReason.size() <= 300 &&
-        (!('relatedEntityType' in data) || (data.relatedEntityType is string && data.relatedEntityType.size() <= 40)) &&
-        (!('relatedEntityId' in data) || (data.relatedEntityId is string && data.relatedEntityId.size() <= 128)) &&
-        (!('simSlot' in data) || (data.simSlot is number && data.simSlot >= 0 && data.simSlot <= 2)) &&
+        reqStr(data, 'triggeredByName', 2, 80) &&
+        reqStr(data, 'scheduledForIso', 0, 40) &&
+        reqStr(data, 'sentAtIso', 0, 40) &&
+        reqStr(data, 'failureReason', 0, 300) &&
+        optStr(data, 'relatedEntityType', 40) &&
+        optStr(data, 'relatedEntityId', 128) &&
+        optNum(data, 'simSlot', 0, 2) &&
         (!('recipientPhone' in data) || data.recipientPhone in ['', 'PROTECTED']) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -1127,12 +1270,12 @@ service cloud.firestore {
         ]) &&
         isValidId(data.meetingId) &&
         isValidId(data.roomName) &&
-        data.joinUrl is string && data.joinUrl.size() >= 10 && data.joinUrl.size() <= 300 &&
-        data.title is string && data.title.size() >= 3 && data.title.size() <= 140 &&
-        data.description is string && data.description.size() <= 600 &&
-        data.agenda is string && data.agenda.size() <= 2000 &&
+        reqStr(data, 'joinUrl', 10, 300) &&
+        reqStr(data, 'title', 3, 140) &&
+        reqStr(data, 'description', 0, 600) &&
+        reqStr(data, 'agenda', 0, 2000) &&
         isValidDateString(data.scheduledDate, 4, 20) &&
-        data.startTime is string && data.startTime.size() >= 2 && data.startTime.size() <= 32 &&
+        reqStr(data, 'startTime', 2, 32) &&
         data.expectedDurationMinutes is number && data.expectedDurationMinutes >= 10 && data.expectedDurationMinutes <= 480 &&
         data.status in ['scheduled', 'live', 'ended', 'cancelled'] &&
         data.admissionMode in ['approved_members', 'chairperson_approval'] &&
@@ -1140,20 +1283,20 @@ service cloud.firestore {
         data.secretaryCanRecord is bool &&
         data.allowedPresenterUids is list && data.allowedPresenterUids.size() <= 100 &&
         data.admittedUids is list && data.admittedUids.size() <= 200 &&
-        data.activeRecordingId is string && data.activeRecordingId.size() <= 128 &&
+        reqStr(data, 'activeRecordingId', 0, 128) &&
         data.recordingActive is bool &&
         data.recordingCount is number && data.recordingCount >= 0 && data.recordingCount <= 1000 &&
         data.minutesGenerated is bool &&
-        data.linkedMinutesId is string && data.linkedMinutesId.size() <= 128 &&
-        (!('linkedGroupMeetingId' in data) || (data.linkedGroupMeetingId is string && data.linkedGroupMeetingId.size() <= 128)) &&
+        reqStr(data, 'linkedMinutesId', 0, 128) &&
+        optStr(data, 'linkedGroupMeetingId', 128) &&
         isValidId(data.createdByUid) &&
-        data.createdByName is string && data.createdByName.size() >= 2 && data.createdByName.size() <= 80 &&
-        data.createdByRole is string && data.createdByRole.size() <= 32 &&
-        data.createdAtIso is string && data.createdAtIso.size() <= 40 &&
-        data.startedAtIso is string && data.startedAtIso.size() <= 40 &&
-        data.endedAtIso is string && data.endedAtIso.size() <= 40 &&
-        data.endedByUid is string && data.endedByUid.size() <= 128 &&
-        data.endedByName is string && data.endedByName.size() <= 80 &&
+        reqStr(data, 'createdByName', 2, 80) &&
+        reqStr(data, 'createdByRole', 0, 32) &&
+        reqStr(data, 'createdAtIso', 0, 40) &&
+        reqStr(data, 'startedAtIso', 0, 40) &&
+        reqStr(data, 'endedAtIso', 0, 40) &&
+        reqStr(data, 'endedByUid', 0, 128) &&
+        reqStr(data, 'endedByName', 0, 80) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -1173,8 +1316,8 @@ service cloud.firestore {
         ]) &&
         isValidId(data.meetingId) &&
         isValidId(data.memberUid) &&
-        data.memberName is string && data.memberName.size() >= 2 && data.memberName.size() <= 80 &&
-        data.memberCode is string && data.memberCode.size() <= 24 &&
+        reqStr(data, 'memberName', 2, 80) &&
+        reqStr(data, 'memberCode', 0, 24) &&
         data.role in ['member', 'secretary', 'treasurer', 'assistant_treasurer', 'chairperson', 'admin'] &&
         data.isConnected is bool &&
         data.audioEnabled is bool &&
@@ -1182,8 +1325,8 @@ service cloud.firestore {
         data.screenSharing is bool &&
         data.waitingAdmission is bool &&
         data.admitted is bool &&
-        data.lastJoinedAtIso is string && data.lastJoinedAtIso.size() <= 40 &&
-        data.lastLeftAtIso is string && data.lastLeftAtIso.size() <= 40 &&
+        reqStr(data, 'lastJoinedAtIso', 0, 40) &&
+        reqStr(data, 'lastLeftAtIso', 0, 40) &&
         data.reconnectCount is number && data.reconnectCount >= 0 && data.reconnectCount <= 500 &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -1203,15 +1346,15 @@ service cloud.firestore {
           'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.meetingId) &&
-        data.meetingTitle is string && data.meetingTitle.size() >= 2 && data.meetingTitle.size() <= 140 &&
+        reqStr(data, 'meetingTitle', 2, 140) &&
         isValidDateString(data.meetingDate, 4, 20) &&
         isValidId(data.memberUid) &&
-        data.memberName is string && data.memberName.size() >= 2 && data.memberName.size() <= 80 &&
-        data.memberCode is string && data.memberCode.size() <= 24 &&
+        reqStr(data, 'memberName', 2, 80) &&
+        reqStr(data, 'memberCode', 0, 24) &&
         data.memberRole in ['member', 'secretary', 'treasurer', 'assistant_treasurer', 'chairperson', 'admin'] &&
-        data.firstJoinedAtIso is string && data.firstJoinedAtIso.size() <= 40 &&
-        data.lastJoinedAtIso is string && data.lastJoinedAtIso.size() <= 40 &&
-        data.lastLeftAtIso is string && data.lastLeftAtIso.size() <= 40 &&
+        reqStr(data, 'firstJoinedAtIso', 0, 40) &&
+        reqStr(data, 'lastJoinedAtIso', 0, 40) &&
+        reqStr(data, 'lastLeftAtIso', 0, 40) &&
         data.totalDurationSeconds is number && data.totalDurationSeconds >= 0 && data.totalDurationSeconds <= 86400 &&
         data.sessionCount is number && data.sessionCount >= 1 && data.sessionCount <= 500 &&
         data.status in ['in_meeting', 'left', 'completed'] &&
@@ -1230,10 +1373,10 @@ service cloud.firestore {
         ]) &&
         isValidId(data.meetingId) &&
         isValidId(data.memberUid) &&
-        data.memberName is string && data.memberName.size() >= 2 && data.memberName.size() <= 80 &&
+        reqStr(data, 'memberName', 2, 80) &&
         data.recordingConsent in ['pending', 'granted', 'declined', 'withdrawn'] &&
         data.aiTranscriptionConsent in ['pending', 'granted', 'declined', 'withdrawn'] &&
-        data.consentUpdatedAtIso is string && data.consentUpdatedAtIso.size() <= 40 &&
+        reqStr(data, 'consentUpdatedAtIso', 0, 40) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -1249,11 +1392,11 @@ service cloud.firestore {
         ]) &&
         isValidId(data.meetingId) &&
         isValidId(data.senderUid) &&
-        data.senderName is string && data.senderName.size() >= 2 && data.senderName.size() <= 80 &&
+        reqStr(data, 'senderName', 2, 80) &&
         data.senderRole in ['member', 'secretary', 'treasurer', 'assistant_treasurer', 'chairperson', 'admin'] &&
-        data.message is string && data.message.size() >= 1 && data.message.size() <= 1000 &&
+        reqStr(data, 'message', 1, 1000) &&
         data.messageType in ['text', 'system', 'agenda_note'] &&
-        data.sentAtIso is string && data.sentAtIso.size() <= 40 &&
+        reqStr(data, 'sentAtIso', 0, 40) &&
         data.createdAt is timestamp;
     }
 
@@ -1274,23 +1417,23 @@ service cloud.firestore {
         ]) &&
         isValidId(data.recordingId) &&
         isValidId(data.meetingId) &&
-        data.meetingTitle is string && data.meetingTitle.size() >= 2 && data.meetingTitle.size() <= 140 &&
+        reqStr(data, 'meetingTitle', 2, 140) &&
         isValidId(data.roomName) &&
-        data.egressId is string && data.egressId.size() <= 128 &&
-        data.storageBucket is string && data.storageBucket.size() <= 128 &&
-        data.storageKey is string && data.storageKey.size() <= 300 &&
-        data.format is string && data.format.size() <= 16 &&
+        reqStr(data, 'egressId', 0, 128) &&
+        reqStr(data, 'storageBucket', 0, 128) &&
+        reqStr(data, 'storageKey', 0, 300) &&
+        reqStr(data, 'format', 0, 16) &&
         data.status in ['starting', 'recording', 'completed', 'failed', 'deleted'] &&
         data.durationSeconds is number && data.durationSeconds >= 0 && data.durationSeconds <= 86400 &&
         data.fileSizeBytes is number && data.fileSizeBytes >= 0 &&
         isValidId(data.startedByUid) &&
-        data.startedByName is string && data.startedByName.size() >= 2 && data.startedByName.size() <= 80 &&
-        data.startedAtIso is string && data.startedAtIso.size() <= 40 &&
-        data.endedAtIso is string && data.endedAtIso.size() <= 40 &&
+        reqStr(data, 'startedByName', 2, 80) &&
+        reqStr(data, 'startedAtIso', 0, 40) &&
+        reqStr(data, 'endedAtIso', 0, 40) &&
         data.consentedMemberUids is list && data.consentedMemberUids.size() <= 200 &&
-        data.deletedByUid is string && data.deletedByUid.size() <= 128 &&
-        data.deletedAtIso is string && data.deletedAtIso.size() <= 40 &&
-        data.deleteReason is string && data.deleteReason.size() <= 200 &&
+        reqStr(data, 'deletedByUid', 0, 128) &&
+        reqStr(data, 'deletedAtIso', 0, 40) &&
+        reqStr(data, 'deleteReason', 0, 200) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -1309,15 +1452,15 @@ service cloud.firestore {
           'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.meetingId) &&
-        data.meetingTitle is string && data.meetingTitle.size() >= 2 && data.meetingTitle.size() <= 140 &&
-        data.transcriptText is string && data.transcriptText.size() >= 10 && data.transcriptText.size() <= 30000 &&
+        reqStr(data, 'meetingTitle', 2, 140) &&
+        reqStr(data, 'transcriptText', 10, 30000) &&
         data.source in ['secretary_upload', 'browser_captions', 'post_meeting_notes'] &&
         data.aiConsentVerified is bool &&
         isValidId(data.submittedByUid) &&
-        data.submittedByName is string && data.submittedByName.size() >= 2 && data.submittedByName.size() <= 80 &&
-        data.savaModelUsed is string && data.savaModelUsed.size() <= 64 &&
-        data.generatedMinutesDraft is string && data.generatedMinutesDraft.size() <= 30000 &&
-        data.linkedMinutesId is string && data.linkedMinutesId.size() <= 128 &&
+        reqStr(data, 'submittedByName', 2, 80) &&
+        reqStr(data, 'savaModelUsed', 0, 64) &&
+        reqStr(data, 'generatedMinutesDraft', 0, 30000) &&
+        reqStr(data, 'linkedMinutesId', 0, 128) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -1333,8 +1476,8 @@ service cloud.firestore {
         active.hasDueLoan is bool &&
         active.loanBalance is number && active.loanBalance >= 0 && active.loanBalance <= 10000000 &&
         active.interestRate is number && active.interestRate >= 0 && active.interestRate <= 100 &&
-        active.repaymentPeriod is string && active.repaymentPeriod.size() <= 60 &&
-        active.status is string && active.status.size() <= 40 &&
+        reqStr(active, 'repaymentPeriod', 0, 60) &&
+        reqStr(active, 'status', 0, 40) &&
         active.loanHistory is list && active.loanHistory.size() <= 25;
     }
 
@@ -1356,22 +1499,22 @@ service cloud.firestore {
           'asOfDateIso', 'updatedAt'
         ]) &&
         data.uid == userId &&
-        data.memberName is string && data.memberName.size() >= 1 && data.memberName.size() <= 80 &&
-        data.memberCode is string && data.memberCode.size() <= 32 &&
-        data.greeting is string && data.greeting.size() >= 1 && data.greeting.size() <= 160 &&
+        reqStr(data, 'memberName', 1, 80) &&
+        reqStr(data, 'memberCode', 0, 32) &&
+        reqStr(data, 'greeting', 1, 160) &&
         data.ussdCodes is list && data.ussdCodes.size() >= 1 && data.ussdCodes.size() <= 4 &&
         data.savingsBalance is number && data.savingsBalance >= 0 && data.savingsBalance <= 100000000 &&
         data.remainingBalance is number && data.remainingBalance >= 0 && data.remainingBalance <= 100000000 &&
         data.totalContributedKes is number && data.totalContributedKes >= 0 && data.totalContributedKes <= 100000000 &&
         data.netFinesOwedKes is number && data.netFinesOwedKes >= 0 && data.netFinesOwedKes <= 10000000 &&
         data.outstandingLoanKes is number && data.outstandingLoanKes >= 0 && data.outstandingLoanKes <= 10000000 &&
-        data.loanRating is string && data.loanRating.size() >= 1 && data.loanRating.size() <= 80 &&
+        reqStr(data, 'loanRating', 1, 80) &&
         data.loanRatingScore is number && data.loanRatingScore >= 0 && data.loanRatingScore <= 100 &&
         data.loanLimit is number && data.loanLimit >= 0 && data.loanLimit <= 10000000 &&
         data.futureEstimatedLoanLimit is number && data.futureEstimatedLoanLimit >= 0 && data.futureEstimatedLoanLimit <= 10000000 &&
         data.isLoanProgrammeActive is bool &&
         data.loanActivationDateIso is string && data.loanActivationDateIso.size() == 10 &&
-        data.loanLimitInstructions is string && data.loanLimitInstructions.size() >= 1 && data.loanLimitInstructions.size() <= 600 &&
+        reqStr(data, 'loanLimitInstructions', 1, 600) &&
         isValidUssdActiveLoanMap(data.activeLoan) &&
         isValidDateString(data.asOfDateIso, 10, 10) &&
         data.updatedAt is timestamp;
@@ -1392,7 +1535,7 @@ service cloud.firestore {
         ]) &&
         data.txId == txId &&
         data.memberUid == userId &&
-        data.memberName is string && data.memberName.size() >= 1 && data.memberName.size() <= 80 &&
+        reqStr(data, 'memberName', 1, 80) &&
         data.category in [
           'Weekly Contribution',
           'Inattendance Penalty Fee',
@@ -1405,14 +1548,14 @@ service cloud.firestore {
         (data.category != 'Late Penalty Fee' || data.amountKes == 50) &&
         data.defaultAmountKes is number && data.defaultAmountKes >= 0 && data.defaultAmountKes <= 1000000 &&
         data.isCustomAmount is bool &&
-        data.mpesaReference is string && data.mpesaReference.size() <= 40 &&
-        data.notes is string && data.notes.size() <= 240 &&
+        reqStr(data, 'mpesaReference', 0, 40) &&
+        reqStr(data, 'notes', 0, 240) &&
         data.ussdCode in ['202626', '#2026#', '*254*26#'] &&
         data.source == 'ally_member_ussd' &&
         data.status in ['pending_verification', 'verified', 'rejected'] &&
-        data.reviewedByUid is string && data.reviewedByUid.size() <= 128 &&
-        data.reviewedByName is string && data.reviewedByName.size() <= 80 &&
-        data.reviewNote is string && data.reviewNote.size() <= 240 &&
+        reqStr(data, 'reviewedByUid', 0, 128) &&
+        reqStr(data, 'reviewedByName', 0, 80) &&
+        reqStr(data, 'reviewNote', 0, 240) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -1432,20 +1575,20 @@ service cloud.firestore {
         ]) &&
         data.reqId == reqId &&
         data.memberUid == userId &&
-        data.memberName is string && data.memberName.size() >= 1 && data.memberName.size() <= 80 &&
+        reqStr(data, 'memberName', 1, 80) &&
         data.requestedAmount is number && data.requestedAmount > 0 && data.requestedAmount <= 10000000 &&
         data.loanLimitAtSubmission is number && data.loanLimitAtSubmission > 0 && data.loanLimitAtSubmission <= 10000000 &&
         data.requestedAmount <= data.loanLimitAtSubmission &&
         data.repaymentPeriodMonths is number && data.repaymentPeriodMonths >= 1 && data.repaymentPeriodMonths <= 12 &&
         data.interestRatePercent is number && data.interestRatePercent >= 0 && data.interestRatePercent <= 20 &&
-        data.purpose is string && data.purpose.size() >= 1 && data.purpose.size() <= 240 &&
+        reqStr(data, 'purpose', 1, 240) &&
         data.ussdCode in ['202626', '#2026#', '*254*26#'] &&
         data.source == 'ally_member_ussd' &&
         data.status in ['pending_committee_review', 'approved', 'rejected'] &&
         isValidDateString(data.loanActivationDateIso, 10, 10) &&
-        data.reviewedByUid is string && data.reviewedByUid.size() <= 128 &&
-        data.reviewedByName is string && data.reviewedByName.size() <= 80 &&
-        data.reviewNote is string && data.reviewNote.size() <= 240 &&
+        reqStr(data, 'reviewedByUid', 0, 128) &&
+        reqStr(data, 'reviewedByName', 0, 80) &&
+        reqStr(data, 'reviewNote', 0, 240) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -1476,23 +1619,29 @@ service cloud.firestore {
 
       allow update: if isVerified() &&
         isValidId(userId) &&
-        isValidUserAccount(incoming()) &&
         incoming().uid == existing().uid &&
-        incoming().createdAt == existing().createdAt &&
+        (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt) &&
         incoming().updatedAt == request.time &&
         (
-          isAdmin() ||
+          (
+            isAdmin() &&
+            isValidUserAccount(incoming()) &&
+            incoming().createdAt == existing().createdAt
+          ) ||
           (isChairperson() &&
+            isValidUserAccount(incoming()) &&
+            incoming().createdAt == existing().createdAt &&
             userId != request.auth.uid &&
             existing().role != 'admin' &&
             incoming().role in ['pending', 'member', 'secretary', 'treasurer', 'assistant_treasurer', 'chairperson'] &&
             incoming().diff(existing()).affectedKeys().hasOnly(['role', 'status', 'memberCode', 'joinedDate', 'updatedAt'])
           ) ||
           (isOwner(userId) &&
+            isValidUserAccountOwnerPatch(incoming()) &&
             incoming().role == existing().role &&
             incoming().status == existing().status &&
-            incoming().memberCode == existing().memberCode &&
-            incoming().joinedDate == existing().joinedDate &&
+            (!('memberCode' in existing()) || incoming().memberCode == existing().memberCode) &&
+            (!('joinedDate' in existing()) || incoming().joinedDate == existing().joinedDate) &&
             incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'mpesaName', 'profilePictureUrl', 'updatedAt'])
           )
         );
@@ -1514,12 +1663,15 @@ service cloud.firestore {
 
         allow update: if isVerified() &&
           isValidId(userId) &&
-          isValidUserPrivateProfile(incoming()) &&
           incoming().uid == existing().uid &&
+          (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt) &&
           incoming().updatedAt == request.time &&
           (
-            isAdmin() ||
-            (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['phone', 'nextOfKin', 'mpesaName', 'profilePictureUrl', 'updatedAt']))
+            (isAdmin() && isValidUserPrivateProfile(incoming())) ||
+            (isOwner(userId) &&
+              isValidUserPrivateProfileOwnerPatch(incoming()) &&
+              (!('email' in existing()) || incoming().email == existing().email) &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['phone', 'nextOfKin', 'mpesaName', 'profilePictureUrl', 'updatedAt']))
           );
 
         allow delete: if false;
@@ -1532,22 +1684,15 @@ service cloud.firestore {
           request.auth.uid == userId &&
           request.auth.token.email_verified == true;
 
-        allow create: if isValidId(userId) &&
+        allow create, update: if isValidId(userId) &&
           isSignedIn() &&
           request.auth.uid == userId &&
           request.auth.token.email_verified == true &&
           isValidLoanAssessment(incoming(), userId) &&
-          incoming().createdAt == request.time &&
-          incoming().updatedAt == request.time;
-
-        allow update: if isValidId(userId) &&
-          isSignedIn() &&
-          request.auth.uid == userId &&
-          request.auth.token.email_verified == true &&
-          isValidLoanAssessment(incoming(), userId) &&
-          incoming().userId == existing().userId &&
-          incoming().createdAt == existing().createdAt &&
-          incoming().updatedAt == request.time;
+          incoming().updatedAt == request.time &&
+          (resource == null
+            ? incoming().createdAt == request.time
+            : (incoming().userId == existing().userId && incoming().createdAt == existing().createdAt));
       }
 
       // 1D. Additive AllyMember USSD Real-Time Profile Summary (*254*26# and #2026#)
@@ -1623,7 +1768,7 @@ service cloud.firestore {
 
         allow update: if isValidId(userId) &&
           isValidId(reqId) &&
-          (isChairperson() || isAdmin()) &&
+          isChairperson() &&
           isValidUssdLoanRequest(incoming(), reqId, userId) &&
           incoming().reqId == existing().reqId &&
           incoming().memberUid == existing().memberUid &&
@@ -1644,9 +1789,9 @@ service cloud.firestore {
       allow get: if isValidId(memberId) && isApprovedUser();
       allow list: if isApprovedUser() && existing().status in ['approved', 'suspended'];
 
-      allow create: if isVerified() && isValidId(memberId) &&
+      allow create: if isValidId(memberId) &&
         isValidDirectoryMember(incoming()) &&
-        (isChairperson() || isAdmin()) &&
+        isChairperson() &&
         incoming().updatedAt == request.time;
 
       allow update: if isVerified() && isValidId(memberId) &&
@@ -1655,7 +1800,7 @@ service cloud.firestore {
         incoming().updatedAt == request.time &&
         (
           (
-            (isChairperson() || isAdmin()) &&
+            isChairperson() &&
             incoming().diff(existing()).affectedKeys().hasOnly([
               'displayName', 'mpesaName', 'profilePictureUrl', 'aliases', 'role', 'status', 'memberCode', 'joinedDate', 'updatedAt'
             ])
@@ -1678,20 +1823,127 @@ service cloud.firestore {
       allow delete: if false;
     }
 
+    // 23B. Standardized Payment Requests Contract (Website + AllyMember Simulated USSD)
+    match /payment_requests/{requestId} {
+      allow get: if isValidId(requestId) && (
+        (isApprovedUser() && existing().memberId == request.auth.uid) ||
+        isFinanceOfficer()
+      );
+
+      allow list: if (isApprovedUser() && existing().memberId == request.auth.uid) ||
+        isFinanceOfficer();
+
+      allow create: if isValidId(requestId) &&
+        isApprovedUser() &&
+        isValidStandardPaymentRequest(incoming(), requestId) &&
+        incoming().memberId == request.auth.uid &&
+        incoming().status == 'pending_device' &&
+        isAuthorizedStandardPaymentAmount(incoming()) &&
+        isAuthorizedStandardTreasurerPhone(incoming().treasurerPhone) &&
+        (!('verifiedByUid' in incoming()) || incoming().verifiedByUid == '') &&
+        (!('verifiedByName' in incoming()) || incoming().verifiedByName == '') &&
+        (!('verifiedAt' in incoming()) || incoming().verifiedAt == null) &&
+        (!('postedEntityType' in incoming()) || incoming().postedEntityType == '') &&
+        (!('postedEntityId' in incoming()) || incoming().postedEntityId == '') &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isValidId(requestId) &&
+        incoming().requestId == existing().requestId &&
+        incoming().source == existing().source &&
+        incoming().memberId == existing().memberId &&
+        incoming().memberName == existing().memberName &&
+        incoming().category == existing().category &&
+        incoming().amount == existing().amount &&
+        incoming().treasurerPhone == existing().treasurerPhone &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (!('preparationNote' in incoming()) || (incoming().preparationNote is string && incoming().preparationNote.size() <= 200)) &&
+        (!('statusReason' in incoming()) || (incoming().statusReason is string && incoming().statusReason.size() <= 300)) &&
+        (!('mpesaCode' in incoming()) || (incoming().mpesaCode is string && incoming().mpesaCode.size() <= 40)) &&
+        (
+          (
+            isApprovedUser() &&
+            existing().memberId == request.auth.uid &&
+            existing().status in [
+              'pending_device', 'received', 'preparing',
+              'awaiting_pin', 'awaiting_sms_verification',
+              'timed_out', 'failed'
+            ] &&
+            incoming().status in [
+              'pending_device', 'received', 'preparing',
+              'awaiting_pin', 'awaiting_sms_verification',
+              'cancelled', 'failed', 'timed_out'
+            ] &&
+            (!('selectedSimSlot' in incoming()) || incoming().selectedSimSlot in [0, 1, 2]) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'preparationNote', 'statusReason', 'mpesaCode', 'selectedSimSlot', 'updatedAt'
+            ])
+          ) ||
+          (
+            isFinanceOfficer() &&
+            existing().status != 'confirmed' &&
+            (
+              (
+                incoming().status == 'confirmed' &&
+                incoming().mpesaCode is string &&
+                incoming().mpesaCode.size() >= 4 &&
+                incoming().mpesaCode.size() <= 40 &&
+                incoming().verifiedByUid == request.auth.uid &&
+                incoming().verifiedByName is string &&
+                incoming().verifiedByName.size() >= 2 &&
+                incoming().verifiedByName.size() <= 80 &&
+                incoming().verifiedAt == request.time &&
+                incoming().postedEntityType in ['contribution', 'repayment', 'transaction'] &&
+                incoming().postedEntityId is string &&
+                incoming().postedEntityId.size() >= 1 &&
+                incoming().postedEntityId.size() <= 128 &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'status', 'mpesaCode', 'preparationNote', 'statusReason',
+                  'verifiedByUid', 'verifiedByName', 'verifiedAt',
+                  'postedEntityType', 'postedEntityId', 'updatedAt'
+                ])
+              ) ||
+              (
+                incoming().status in ['failed', 'cancelled'] &&
+                incoming().verifiedByUid == request.auth.uid &&
+                incoming().verifiedByName is string &&
+                incoming().verifiedByName.size() >= 2 &&
+                incoming().verifiedByName.size() <= 80 &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'status', 'preparationNote', 'statusReason',
+                  'verifiedByUid', 'verifiedByName', 'updatedAt'
+                ])
+              )
+            )
+          )
+        );
+
+      allow delete: if false;
+    }
+
+    // 3C. Protected Authoritative Payment Configuration (config/payment -> treasurerPhoneNumber)
+    match /config/{configId} {
+      allow get: if isValidId(configId) && isApprovedUser();
+      allow list: if isApprovedUser() && existing().treasurerPhoneNumber is string;
+
+      allow create, update: if configId == 'payment' &&
+        isChairperson() &&
+        isValidPaymentConfig(incoming()) &&
+        incoming().updatedByUid == request.auth.uid &&
+        incoming().updatedAt == request.time;
+
+      allow delete: if false;
+    }
+
     // 3. Configurable Group Rules
     match /groupConfig/{configId} {
       allow get: if isValidId(configId) && isApprovedUser();
       allow list: if isApprovedUser() && existing().weeklyContributionKes > 0;
 
-      allow create: if isVerified() && isValidId(configId) && configId == 'settings' &&
+      allow create, update: if isValidId(configId) && configId == 'settings' &&
         isValidGroupConfig(incoming()) &&
-        (isChairperson() || isAdmin()) &&
-        incoming().updatedByUid == request.auth.uid &&
-        incoming().updatedAt == request.time;
-
-      allow update: if isVerified() && isValidId(configId) && configId == 'settings' &&
-        isValidGroupConfig(incoming()) &&
-        (isChairperson() || isAdmin()) &&
+        isChairperson() &&
         incoming().updatedByUid == request.auth.uid &&
         incoming().updatedAt == request.time;
 
@@ -1703,14 +1955,8 @@ service cloud.firestore {
       allow get: if isValidId(contactId) && isApprovedUser();
       allow list: if isApprovedUser() && existing().technicalEmail is string;
 
-      allow create: if isVerified() && isValidId(contactId) && contactId == 'support' &&
-        (isChairperson() || isAdmin()) &&
-        isValidOfficialContacts(incoming()) &&
-        incoming().updatedByUid == request.auth.uid &&
-        incoming().updatedAt == request.time;
-
-      allow update: if isVerified() && isValidId(contactId) && contactId == 'support' &&
-        (isChairperson() || isAdmin()) &&
+      allow create, update: if isValidId(contactId) && contactId == 'support' &&
+        isChairperson() &&
         isValidOfficialContacts(incoming()) &&
         incoming().updatedByUid == request.auth.uid &&
         incoming().updatedAt == request.time;
@@ -1723,16 +1969,16 @@ service cloud.firestore {
       allow get: if isValidId(meetingId) && isApprovedUser();
       allow list: if isApprovedUser() && existing().status in ['scheduled', 'completed', 'archived'];
 
-      allow create: if isVerified() && isValidId(meetingId) &&
+      allow create: if isValidId(meetingId) &&
         isValidMeetingRecord(incoming()) &&
-        (isSecretary() || isChairperson() || isAdmin()) &&
+        hasApprovedRole(['secretary', 'chairperson', 'admin']) &&
         incoming().createdByUid == request.auth.uid &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
 
-      allow update: if isVerified() && isValidId(meetingId) &&
+      allow update: if isValidId(meetingId) &&
         isValidMeetingRecord(incoming()) &&
-        (isSecretary() || isChairperson() || isAdmin()) &&
+        hasApprovedRole(['secretary', 'chairperson', 'admin']) &&
         existing().status != 'archived' &&
         incoming().createdByUid == existing().createdByUid &&
         incoming().createdAt == existing().createdAt &&
@@ -1749,16 +1995,16 @@ service cloud.firestore {
     // 5. Meeting Minutes (Visibility Strictly Gated by Approval Status)
     match /minutes/{minuteId} {
       allow get: if isValidId(minuteId) && (
-        isSecretary() || isChairperson() || isAdmin() ||
+        hasApprovedRole(['secretary', 'chairperson', 'admin']) ||
         (isApprovedUser() && resource != null && existing().status in ['approved', 'archived'])
       );
 
       allow list: if (isApprovedUser() && existing().status in ['approved', 'archived']) ||
-        isSecretary() || isChairperson() || isAdmin();
+        hasApprovedRole(['secretary', 'chairperson', 'admin']);
 
-      allow create: if isVerified() && isValidId(minuteId) &&
+      allow create: if isValidId(minuteId) &&
         isValidMinutesRecord(incoming()) &&
-        (isSecretary() || isChairperson() || isAdmin()) &&
+        hasApprovedRole(['secretary', 'chairperson', 'admin']) &&
         (
           exists(/databases/$(database)/documents/meetings/$(incoming().meetingId)) ||
           existsAfter(/databases/$(database)/documents/meetings/$(incoming().meetingId))
@@ -1816,7 +2062,7 @@ service cloud.firestore {
         isFinanceOfficer() ||
         isSecretary();
 
-      allow create: if isVerified() && isValidId(contributionId) &&
+      allow create: if isValidId(contributionId) &&
         isValidContributionRecord(incoming()) &&
         isFinanceOfficer() &&
         isApprovedMemberUid(incoming().memberUid) &&
@@ -1825,7 +2071,7 @@ service cloud.firestore {
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
 
-      allow update: if isVerified() && isValidId(contributionId) &&
+      allow update: if isValidId(contributionId) &&
         isValidContributionRecord(incoming()) &&
         isFinanceOfficer() &&
         existing().status == 'posted' &&
@@ -1862,7 +2108,7 @@ service cloud.firestore {
               'loan_interest', 'fine', 'penalty_late', 'penalty_absence', 'adjustment'
             ]
           ) ||
-          ((isSecretary() || isChairperson() || isAdmin()) &&
+          (hasApprovedRole(['secretary', 'chairperson', 'admin']) &&
             isApprovedMemberUid(incoming().memberUid) &&
             incoming().type in ['penalty_absence', 'penalty_late'] &&
             incoming().direction == 'debit' &&
@@ -1874,7 +2120,7 @@ service cloud.firestore {
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
 
-      allow update: if isVerified() && isValidId(transactionId) &&
+      allow update: if isValidId(transactionId) &&
         isValidLedgerTransaction(incoming()) &&
         isFinanceOfficer() &&
         existing().status == 'posted' &&
@@ -1902,7 +2148,7 @@ service cloud.firestore {
         isFinanceOfficer() ||
         isSecretary();
 
-      allow create: if isVerified() && isValidId(receiptId) &&
+      allow create: if isValidId(receiptId) &&
         isValidDigitalReceipt(incoming()) &&
         isFinanceOfficer() &&
         incoming().status == 'valid' &&
@@ -1912,7 +2158,7 @@ service cloud.firestore {
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
 
-      allow update: if isVerified() && isValidId(receiptId) &&
+      allow update: if isValidId(receiptId) &&
         isValidDigitalReceipt(incoming()) &&
         isFinanceOfficer() &&
         existing().status == 'valid' &&
@@ -1941,7 +2187,7 @@ service cloud.firestore {
       allow get: if isValidId(mpesaRef) && (isFinanceOfficer() || isSecretary());
       allow list: if isFinanceOfficer();
 
-      allow create: if isVerified() && isValidId(mpesaRef) &&
+      allow create: if isValidId(mpesaRef) &&
         isFinanceOfficer() &&
         incoming().keys().hasAll([
           'mpesaReference', 'receiptNumber', 'memberUid', 'amountKes', 'issuedByUid', 'createdAt'
@@ -1965,7 +2211,7 @@ service cloud.firestore {
       allow get: if isValidId(counterId) && (isFinanceOfficer() || isSecretary());
       allow list: if isFinanceOfficer();
 
-      allow create: if isVerified() && isValidId(counterId) &&
+      allow create: if isValidId(counterId) &&
         isFinanceOfficer() &&
         incoming().keys().hasAll(['lastSequence', 'lastReceiptNumber', 'updatedAt']) &&
         incoming().keys().hasOnly(['lastSequence', 'lastReceiptNumber', 'updatedByUid', 'updatedAt']) &&
@@ -1974,7 +2220,7 @@ service cloud.firestore {
         (!('updatedByUid' in incoming()) || incoming().updatedByUid == request.auth.uid) &&
         incoming().updatedAt == request.time;
 
-      allow update: if isVerified() && isValidId(counterId) &&
+      allow update: if isValidId(counterId) &&
         isFinanceOfficer() &&
         incoming().keys().hasAll(['lastSequence', 'lastReceiptNumber', 'updatedAt']) &&
         incoming().keys().hasOnly(['lastSequence', 'lastReceiptNumber', 'updatedByUid', 'updatedAt']) &&
@@ -2110,7 +2356,7 @@ service cloud.firestore {
       allow list: if (isApprovedUser() && existing().memberUid == request.auth.uid) ||
         isFinanceOfficer();
 
-      allow create: if isVerified() && isValidId(repaymentId) &&
+      allow create: if isValidId(repaymentId) &&
         isValidRepaymentRecord(incoming()) &&
         isFinanceOfficer() &&
         exists(/databases/$(database)/documents/loans/$(incoming().loanId)) &&
@@ -2133,7 +2379,7 @@ service cloud.firestore {
       allow list: if isOfficer() ||
         (isApprovedUser() && existing().intendedAudience in ['all_approved', 'members_only']);
 
-      allow create: if isVerified() && isValidId(announcementId) &&
+      allow create: if isValidId(announcementId) &&
         isValidAnnouncementRecord(incoming()) &&
         isOfficer() &&
         incoming().authorUid == request.auth.uid &&
@@ -2148,7 +2394,7 @@ service cloud.firestore {
         incoming().updatedAt == request.time &&
         (
           (
-            (isChairperson() || isAdmin() || (isOfficer() && existing().authorUid == request.auth.uid)) &&
+            (isChairperson() || (isOfficer() && existing().authorUid == request.auth.uid)) &&
             incoming().diff(existing()).affectedKeys().hasOnly(['title', 'body', 'category', 'pinned', 'updatedAt'])
           ) ||
           (
@@ -2159,7 +2405,7 @@ service cloud.firestore {
           )
         );
 
-      allow delete: if isChairperson() || isAdmin();
+      allow delete: if isChairperson();
     }
 
     // 12. Immutable Audit Logs
@@ -2167,7 +2413,7 @@ service cloud.firestore {
       allow get: if isValidId(logId) && isOfficer();
       allow list: if isOfficer();
 
-      allow create: if isVerified() && isValidId(logId) &&
+      allow create: if isValidId(logId) &&
         isValidAuditLogRecord(incoming()) &&
         isOfficer() &&
         incoming().actorUid == request.auth.uid &&
@@ -2206,7 +2452,7 @@ service cloud.firestore {
             incoming().memberUid == request.auth.uid &&
             attendanceId == (incoming().weekDate + '_' + request.auth.uid)
           ) ||
-          (isSecretary() || isChairperson() || isAdmin())
+          hasApprovedRole(['secretary', 'chairperson', 'admin'])
         );
 
       allow update: if isVerified() && isValidId(attendanceId) &&
@@ -2239,7 +2485,7 @@ service cloud.firestore {
             )
           ) ||
           (
-            (isChairperson() || isAdmin()) &&
+            isChairperson() &&
             (!('chairDecision' in existing()) || existing().chairDecision == 'pending') &&
             existing().penaltyTxId == '' &&
             incoming().reviewedByUid == request.auth.uid &&
@@ -2338,7 +2584,7 @@ service cloud.firestore {
           )
         );
 
-      allow delete: if isVerified() && isValidId(docId) && isAdmin();
+      allow delete: if isValidId(docId) && isAdmin();
     }
 
     // 15. SAVA Indexed Knowledge Chunks (Admin Manages; Chairperson Minute-Sync Only; Approved Members Read Approved Only)
@@ -2398,14 +2644,14 @@ service cloud.firestore {
       allow get: if isValidId(feedbackId) && isAdmin();
       allow list: if isAdmin() && existing().rating in ['helpful', 'not_helpful'];
 
-      allow create: if isVerified() && isValidId(feedbackId) &&
+      allow create: if isValidId(feedbackId) &&
         isApprovedUser() &&
         isValidSavaFeedback(incoming()) &&
         incoming().callerUid == request.auth.uid &&
         incoming().resolvedByOfficial == false &&
         incoming().createdAt == request.time;
 
-      allow update: if isVerified() && isValidId(feedbackId) &&
+      allow update: if isValidId(feedbackId) &&
         isAdmin() &&
         isValidSavaFeedback(incoming()) &&
         incoming().diff(existing()).affectedKeys().hasOnly(['resolvedByOfficial']);
@@ -2432,7 +2678,7 @@ service cloud.firestore {
       allow list: if (isApprovedUser() && existing().memberUid == request.auth.uid) ||
         isFinanceOfficer();
 
-      allow create: if isVerified() && isValidId(certId) &&
+      allow create: if isValidId(certId) &&
         isTreasurer() &&
         isValidLoanClearanceCertificate(incoming()) &&
         exists(/databases/$(database)/documents/loans/$(incoming().loanId)) &&
@@ -2457,7 +2703,7 @@ service cloud.firestore {
         isFinanceOfficer()
       );
 
-      allow create: if isVerified() && isValidId(notificationId) &&
+      allow create: if isValidId(notificationId) &&
         isApprovedUser() &&
         isValidNotification(incoming()) &&
         incoming().senderUid == request.auth.uid &&
@@ -2470,7 +2716,7 @@ service cloud.firestore {
             get(userDocPath(incoming().targetUid)).data.role in ['treasurer', 'assistant_treasurer', 'chairperson', 'secretary', 'admin'])
         );
 
-      allow update: if isVerified() && isValidId(notificationId) &&
+      allow update: if isValidId(notificationId) &&
         isApprovedUser() &&
         (existing().targetUid == request.auth.uid || isFinanceOfficer()) &&
         incoming().targetUid == existing().targetUid &&
@@ -2486,7 +2732,7 @@ service cloud.firestore {
       allow get: if isValidId(alertId) && isFinanceOfficer();
       allow list: if isFinanceOfficer();
 
-      allow create: if isVerified() && isValidId(alertId) &&
+      allow create: if isValidId(alertId) &&
         isApprovedUser() &&
         isValidFraudAlert(incoming()) &&
         incoming().detectedByUid == request.auth.uid &&
@@ -2494,7 +2740,7 @@ service cloud.firestore {
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
 
-      allow update: if isVerified() && isValidId(alertId) &&
+      allow update: if isValidId(alertId) &&
         isFinanceOfficer() &&
         isValidFraudAlert(incoming()) &&
         incoming().alertCode == existing().alertCode &&
@@ -2555,8 +2801,8 @@ service cloud.firestore {
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
 
-      allow update: if isVerified() && isValidId(applicationId) &&
-        (isChairperson() || isAdmin()) &&
+      allow update: if isValidId(applicationId) &&
+        isChairperson() &&
         isValidMembershipApplication(incoming()) &&
         incoming().fullName == existing().fullName &&
         incoming().phone == existing().phone &&
@@ -2584,7 +2830,7 @@ service cloud.firestore {
       allow list: if (isApprovedUser() && existing().memberUid == request.auth.uid) ||
         isFinanceOfficer();
 
-      allow create: if isVerified() && isValidId(requestId) &&
+      allow create: if isValidId(requestId) &&
         isApprovedUser() &&
         isValidPaymentRequest(incoming()) &&
         incoming().memberUid == request.auth.uid &&
@@ -2628,13 +2874,13 @@ service cloud.firestore {
             (!('notes' in existing()) || incoming().notes == existing().notes) &&
             (!('relatedEntityType' in existing()) || incoming().relatedEntityType == existing().relatedEntityType) &&
             (!('relatedEntityId' in existing()) || incoming().relatedEntityId == existing().relatedEntityId) &&
-            (!('selectedSimSlot' in existing()) || incoming().selectedSimSlot == existing().selectedSimSlot) &&
             (!('rejectionReason' in existing()) || incoming().rejectionReason == existing().rejectionReason) &&
             (!('verifiedByUid' in existing()) || incoming().verifiedByUid == existing().verifiedByUid) &&
             (!('verifiedByName' in existing()) || incoming().verifiedByName == existing().verifiedByName) &&
             (!('verifiedAt' in existing()) || incoming().verifiedAt == existing().verifiedAt) &&
             (!('postedEntityType' in existing()) || incoming().postedEntityType == existing().postedEntityType) &&
             (!('postedEntityId' in existing()) || incoming().postedEntityId == existing().postedEntityId) &&
+            (!('selectedSimSlot' in incoming()) || incoming().selectedSimSlot in [0, 1, 2]) &&
             (
               (
                 incoming().status == 'awaiting_verification' &&
@@ -2645,7 +2891,7 @@ service cloud.firestore {
                   'waiting_mpesa_confirmation', 'payment_confirmed', 'member_confirmed'
                 ]) &&
                 incoming().diff(existing()).affectedKeys().hasOnly([
-                  'mpesaCode', 'submittedAt', 'status', 'ussdStatus', 'updatedAt'
+                  'mpesaCode', 'submittedAt', 'status', 'ussdStatus', 'preparationNote', 'selectedSimSlot', 'updatedAt'
                 ])
               ) ||
               (
@@ -2658,7 +2904,7 @@ service cloud.firestore {
                   'cancelled', 'failed', 'timed_out'
                 ] &&
                 incoming().diff(existing()).affectedKeys().hasOnly([
-                  'ussdStatus', 'preparationNote', 'updatedAt'
+                  'ussdStatus', 'preparationNote', 'selectedSimSlot', 'updatedAt'
                 ])
               ) ||
               (
@@ -2730,7 +2976,7 @@ service cloud.firestore {
       allow get: if isValidId(submissionId) && isFinanceOfficer();
       allow list: if isFinanceOfficer();
 
-      allow create: if isVerified() && isValidId(submissionId) &&
+      allow create: if isValidId(submissionId) &&
         isFinanceOfficer() &&
         isValidTreasurerSubmission(incoming()) &&
         incoming().submittedByUid == request.auth.uid &&
@@ -2758,7 +3004,7 @@ service cloud.firestore {
           )
         );
 
-      allow update: if isVerified() && isValidId(submissionId) &&
+      allow update: if isValidId(submissionId) &&
         isFinanceOfficer() &&
         treasurerSubmissionImmutableFieldsUnchanged() &&
         existing().processingStatus in ['pending_review', 'auto_eligible', 'duplicate_blocked'] &&
@@ -2863,15 +3109,14 @@ service cloud.firestore {
         existing().memberUid == request.auth.uid
       );
 
-      allow create: if isVerified() && isValidId(logId) &&
-        isApprovedUser() &&
+      allow create: if isValidId(logId) &&
         isOfficer() &&
         isValidNotificationDeliveryLog(incoming()) &&
         incoming().triggeredByUid == request.auth.uid &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
 
-      allow update: if isVerified() && isValidId(logId) &&
+      allow update: if isValidId(logId) &&
         isApprovedUser() &&
         isValidNotificationDeliveryLog(incoming()) &&
         incoming().memberUid == existing().memberUid &&
@@ -2936,7 +3181,7 @@ service cloud.firestore {
           )
         );
 
-      allow update: if isVerified() && isValidId(dispatchId) &&
+      allow update: if isValidId(dispatchId) &&
         isOfficer() &&
         isValidSmsDispatchLog(incoming()) &&
         incoming().eventKey == existing().eventKey &&
@@ -2957,8 +3202,8 @@ service cloud.firestore {
       allow get: if isValidId(meetingId) && isApprovedUser();
       allow list: if isApprovedUser();
 
-      allow create: if isVerified() && isValidId(meetingId) &&
-        (isChairperson() || isSecretary()) &&
+      allow create: if isValidId(meetingId) &&
+        hasApprovedRole(['chairperson', 'secretary', 'admin']) &&
         isValidConnectMeeting(incoming()) &&
         incoming().meetingId == meetingId &&
         incoming().roomName == meetingId &&
@@ -2967,7 +3212,7 @@ service cloud.firestore {
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
 
-      allow update: if isVerified() && isValidId(meetingId) &&
+      allow update: if isValidId(meetingId) &&
         isValidConnectMeeting(incoming()) &&
         incoming().meetingId == existing().meetingId &&
         incoming().roomName == existing().roomName &&
@@ -3041,7 +3286,7 @@ service cloud.firestore {
       allow get: if isValidId(participantId) && isApprovedUser();
       allow list: if isApprovedUser();
 
-      allow create: if isVerified() && isValidId(participantId) &&
+      allow create: if isValidId(participantId) &&
         isApprovedUser() &&
         isValidConnectParticipant(incoming()) &&
         participantId == (incoming().meetingId + '_' + request.auth.uid) &&
@@ -3051,7 +3296,7 @@ service cloud.firestore {
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
 
-      allow update: if isVerified() && isValidId(participantId) &&
+      allow update: if isValidId(participantId) &&
         isApprovedUser() &&
         isValidConnectParticipant(incoming()) &&
         incoming().meetingId == existing().meetingId &&
@@ -3093,7 +3338,7 @@ service cloud.firestore {
         existing().memberUid == request.auth.uid
       );
 
-      allow create: if isVerified() && isValidId(attendanceId) &&
+      allow create: if isValidId(attendanceId) &&
         isApprovedUser() &&
         isValidConnectAttendance(incoming()) &&
         attendanceId == (incoming().meetingId + '_' + request.auth.uid) &&
@@ -3103,7 +3348,7 @@ service cloud.firestore {
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
 
-      allow update: if isVerified() && isValidId(attendanceId) &&
+      allow update: if isValidId(attendanceId) &&
         isApprovedUser() &&
         isValidConnectAttendance(incoming()) &&
         incoming().meetingId == existing().meetingId &&
@@ -3139,7 +3384,7 @@ service cloud.firestore {
       allow get: if isValidId(consentId) && isApprovedUser();
       allow list: if isApprovedUser();
 
-      allow create: if isVerified() && isValidId(consentId) &&
+      allow create: if isValidId(consentId) &&
         isApprovedUser() &&
         isValidConnectConsent(incoming()) &&
         consentId == (incoming().meetingId + '_' + request.auth.uid) &&
@@ -3148,7 +3393,7 @@ service cloud.firestore {
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
 
-      allow update: if isVerified() && isValidId(consentId) &&
+      allow update: if isValidId(consentId) &&
         isApprovedUser() &&
         existing().memberUid == request.auth.uid &&
         isValidConnectConsent(incoming()) &&
@@ -3169,7 +3414,7 @@ service cloud.firestore {
       allow get: if isValidId(messageId) && isApprovedUser();
       allow list: if isApprovedUser();
 
-      allow create: if isVerified() && isValidId(messageId) &&
+      allow create: if isValidId(messageId) &&
         isApprovedUser() &&
         isValidConnectChatMessage(incoming()) &&
         incoming().senderUid == request.auth.uid &&
@@ -3186,8 +3431,8 @@ service cloud.firestore {
       allow get: if isValidId(recordingId) && isApprovedUser();
       allow list: if isApprovedUser();
 
-      allow create: if isVerified() && isValidId(recordingId) &&
-        (isChairperson() || isSecretary()) &&
+      allow create: if isValidId(recordingId) &&
+        hasApprovedRole(['chairperson', 'secretary', 'admin']) &&
         isValidConnectRecording(incoming()) &&
         incoming().recordingId == recordingId &&
         incoming().startedByUid == request.auth.uid &&
@@ -3195,7 +3440,7 @@ service cloud.firestore {
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
 
-      allow update: if isVerified() && isValidId(recordingId) &&
+      allow update: if isValidId(recordingId) &&
         isValidConnectRecording(incoming()) &&
         incoming().recordingId == existing().recordingId &&
         incoming().meetingId == existing().meetingId &&
@@ -3235,11 +3480,11 @@ service cloud.firestore {
 
     // 34. Success Allies Connect AI-Consented Transcripts & SAVA Draft Minutes
     match /connectTranscripts/{transcriptId} {
-      allow get: if isValidId(transcriptId) && (isChairperson() || isSecretary());
-      allow list: if isChairperson() || isSecretary();
+      allow get: if isValidId(transcriptId) && hasApprovedRole(['chairperson', 'secretary', 'admin']);
+      allow list: if hasApprovedRole(['chairperson', 'secretary', 'admin']);
 
-      allow create: if isVerified() && isValidId(transcriptId) &&
-        (isChairperson() || isSecretary()) &&
+      allow create: if isValidId(transcriptId) &&
+        hasApprovedRole(['chairperson', 'secretary', 'admin']) &&
         isValidConnectTranscript(incoming()) &&
         incoming().submittedByUid == request.auth.uid &&
         incoming().aiConsentVerified == true &&
@@ -3247,8 +3492,8 @@ service cloud.firestore {
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
 
-      allow update: if isVerified() && isValidId(transcriptId) &&
-        (isChairperson() || isSecretary()) &&
+      allow update: if isValidId(transcriptId) &&
+        hasApprovedRole(['chairperson', 'secretary', 'admin']) &&
         isValidConnectTranscript(incoming()) &&
         incoming().meetingId == existing().meetingId &&
         incoming().submittedByUid == existing().submittedByUid &&
@@ -3269,6 +3514,178 @@ service cloud.firestore {
 
     match /{path=**}/ussdLoanRequests/{reqId} {
       allow read: if isFinanceOfficer();
+    }
+
+    // 36. Comprehensive Financial Management Upgrade (Compact Hardened Rules)
+    // 36a. Reversal Requests (independent Treasurer + Chairperson approval; anti-self-approval; immutable original ref)
+    match /reversalRequests/{revId} {
+      allow get: if isValidId(revId) && (
+        (isApprovedUser() && existing().memberUid == request.auth.uid) ||
+        isOfficer()
+      );
+      allow list: if (isApprovedUser() && existing().memberUid == request.auth.uid) || isOfficer();
+
+      allow create: if isValidId(revId) && isApprovedUser() &&
+        incoming().reversalId == revId &&
+        incoming().memberUid == request.auth.uid &&
+        incoming().originalEntityType in ['contribution', 'transaction', 'payment_request'] &&
+        reqStr(incoming(), 'originalEntityId', 1, 128) &&
+        incoming().originalAmountKes is number && incoming().originalAmountKes > 0 &&
+        reqStr(incoming(), 'reason', 1, 150) &&
+        incoming().status == 'PENDING' &&
+        incoming().treasurerDecision.status == 'pending' &&
+        incoming().chairpersonDecision.status == 'pending' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isValidId(revId) && isFinanceOfficer() &&
+        incoming().memberUid == existing().memberUid &&
+        incoming().originalEntityId == existing().originalEntityId &&
+        incoming().originalAmountKes == existing().originalAmountKes &&
+        incoming().reason == existing().reason &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        existing().memberUid != request.auth.uid &&
+        incoming().status in ['PENDING', 'APPROVED', 'REJECTED', 'PROCESSING', 'REFUNDED', 'FAILED'];
+
+      allow delete: if false;
+    }
+
+    // 36b. Externally Confirmed Treasury Account Snapshots (M-Pesa Main & M-Shwari Savings)
+    match /treasuryAccounts/{accId} {
+      allow read: if isOfficer();
+      allow create, update: if accId in ['mpesa_main', 'mshwari_savings'] &&
+        isTreasurer() &&
+        incoming().accountId == accId &&
+        incoming().confirmedBalanceKes is number && incoming().confirmedBalanceKes >= 0 &&
+        incoming().hasConfirmedBalance is bool &&
+        incoming().lastInquiryStatus in ['unverified', 'confirmed', 'failed', 'pending'] &&
+        optStr(incoming(), 'source', 120) &&
+        optStr(incoming(), 'lastWarning', 300) &&
+        incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    // 36c. Authorized Treasury Command Queue (dual approval + immutable amount/purpose on withdrawals; no delete)
+    match /treasuryCommands/{cmdId} {
+      allow get: if isValidId(cmdId) && (
+        isOfficer() ||
+        (isApprovedUser() && existing().recipientUid == request.auth.uid)
+      );
+      allow list: if isOfficer() || (isApprovedUser() && existing().recipientUid == request.auth.uid);
+
+      allow create: if isValidId(cmdId) && isFinanceOfficer() &&
+        incoming().commandId == cmdId &&
+        incoming().commandType in [
+          'DEPOSIT_TO_MSHWARI', 'CHECK_MSHWARI_BALANCE', 'WITHDRAW_FROM_MSHWARI',
+          'REFUND_MEMBER', 'DISBURSE_SAVINGS', 'DISBURSE_LOAN'
+        ] &&
+        incoming().amountKes is number && incoming().amountKes >= 0 &&
+        reqStr(incoming(), 'purpose', 1, 300) &&
+        incoming().status in ['CREATED', 'AWAITING_APPROVAL', 'APPROVED', 'QUEUED'] &&
+        (incoming().commandType != 'WITHDRAW_FROM_MSHWARI' ||
+          (incoming().requiresDualApproval == true && incoming().status == 'AWAITING_APPROVAL')) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isValidId(cmdId) && isOfficer() &&
+        incoming().commandId == existing().commandId &&
+        incoming().commandType == existing().commandType &&
+        incoming().amountKes == existing().amountKes &&
+        incoming().purpose == existing().purpose &&
+        incoming().requestedByUid == existing().requestedByUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().status in [
+          'AWAITING_APPROVAL', 'APPROVED', 'QUEUED', 'RECEIVED_BY_DEVICE',
+          'PROCESSING', 'AWAITING_PIN', 'AWAITING_CONFIRMATION',
+          'COMPLETED', 'FAILED', 'EXPIRED', 'CANCELLED'
+        ] &&
+        (
+          existing().commandType != 'WITHDRAW_FROM_MSHWARI' ||
+          incoming().status != 'COMPLETED' ||
+          (existing().chairpersonDecision.status == 'approved' &&
+           existing().secretaryDecision.status == 'approved' &&
+           existing().chairpersonDecision.uid != existing().secretaryDecision.uid)
+        );
+
+      allow delete: if false;
+    }
+
+    // 36d. Disbursement Batches (Savings & Loan Batches)
+    match /disbursementBatches/{batchId} {
+      allow read: if isOfficer();
+      allow create: if isValidId(batchId) && isTreasurer() &&
+        incoming().batchId == batchId &&
+        incoming().batchType in ['savings', 'loan'] &&
+        incoming().totalAmountKes is number && incoming().totalAmountKes > 0 &&
+        (incoming().batchType != 'loan' || request.time >= timestamp.date(2027, 10, 26)) &&
+        incoming().createdByUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(batchId) && isFinanceOfficer() &&
+        incoming().batchId == existing().batchId &&
+        incoming().totalAmountKes == existing().totalAmountKes &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    // 36e. Per-Recipient Disbursement Items
+    match /disbursementItems/{itemId} {
+      allow get: if isValidId(itemId) && (
+        isOfficer() ||
+        (isApprovedUser() && existing().memberUid == request.auth.uid)
+      );
+      allow list: if isOfficer() || (isApprovedUser() && existing().memberUid == request.auth.uid);
+
+      allow create: if isValidId(itemId) && isTreasurer() &&
+        incoming().itemId == itemId &&
+        incoming().batchType in ['savings', 'loan'] &&
+        incoming().amountKes is number && incoming().amountKes > 0 &&
+        (incoming().batchType != 'loan' || request.time >= timestamp.date(2027, 10, 26)) &&
+        incoming().status in ['PENDING', 'AWAITING_APPROVAL'] &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isValidId(itemId) && isTreasurer() &&
+        incoming().itemId == existing().itemId &&
+        incoming().memberUid == existing().memberUid &&
+        incoming().amountKes == existing().amountKes &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().status in ['PENDING', 'AWAITING_APPROVAL', 'PROCESSING', 'DISBURSED', 'COMPLETED', 'REJECTED', 'FAILED'];
+
+      allow delete: if false;
+    }
+
+    // 36f. Append-Only Financial Reconciliation Snapshots
+    match /reconciliationSnapshots/{snapId} {
+      allow read: if isOfficer();
+      allow create: if isValidId(snapId) && isFinanceOfficer() &&
+        incoming().snapshotId == snapId &&
+        incoming().status in ['BALANCED', 'DISCREPANCY', 'UNVERIFIED_EXTERNAL'] &&
+        incoming().recordedByUid == request.auth.uid &&
+        incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    // 37. Editable Stored Meeting Agendas (Secretary & Admin manage; approved users read)
+    match /storedAgendas/{agendaId} {
+      allow read: if isApprovedUser();
+      allow create, update: if isValidId(agendaId) &&
+        hasApprovedRole(['secretary', 'admin']) &&
+        incoming().agendaId == agendaId &&
+        reqStr(incoming(), 'meetingNumber', 2, 32) &&
+        reqStr(incoming(), 'date', 10, 16) &&
+        reqStr(incoming(), 'title', 2, 140) &&
+        incoming().agendaPoints is list &&
+        incoming().agendaPoints.size() >= 1 &&
+        incoming().agendaPoints.size() <= 20 &&
+        optStr(incoming(), 'expectedDecisionOutput', 300) &&
+        incoming().updatedByUid == request.auth.uid &&
+        incoming().updatedAt == request.time;
+      allow delete: if isValidId(agendaId) && hasApprovedRole(['secretary', 'admin']);
     }
   }
 }

@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { filterCountedApprovedMembers } from '../lib/memberVisibility';
 import {
   ArrowUpCircle,
   Bell,
@@ -45,13 +46,20 @@ import type {
   MinutesRecord,
   OfficialContactsSupportDoc,
   PaymentCategory,
+  PaymentConfigRecord,
   PaymentRequestRecord,
   PaymentSimSlot,
   RepaymentFrequency,
   RepaymentIncomeSource,
   RepaymentRecord,
   SavaCoachingLanguage,
+  StandardPaymentCategory,
+  StandardPaymentRequestRecord,
   UserAccount,
+} from '../types/portal';
+import type {
+  DisbursementItemRecord,
+  ReversalRequestRecord,
 } from '../types/portal';
 import {
   assessMemberLoanCapacity,
@@ -89,6 +97,7 @@ import {
   buildAllyMemberPayUri,
   buildLoanApprovedMessage,
   cancelPaymentRequest,
+  cancelStandardPaymentRequest,
   createPaymentRequest,
   generatePaymentRequestId,
   getOwnPrivateLoanAssessment,
@@ -96,6 +105,7 @@ import {
   launchAllyMemberApp,
   LOAN_REJECTED_MESSAGE,
   markExternalAppLaunchWindow,
+  markStandardPaymentRequestTimedOut,
   resubmitClarifiedLoan,
   saveOwnPrivateLoanAssessment,
   subscribeOwnPrivateLoanAssessment,
@@ -103,15 +113,20 @@ import {
   submitMeetingResponse,
   submitPaymentMpesaCode,
   submitSelfAttendanceCheckIn,
+  submitStandardPaymentMpesaCode,
   updatePaymentRequestUssdStatus,
 } from '../lib/portalService';
 import { dedupeMeetingsByDate } from '../lib/fortnightly2027Calendar';
 import {
   clearActivePaymentSession,
   detectUntrustedBrowserPaymentQueryOverrides,
+  FIXED_INATTENDANCE_PENALTY_KES,
+  FIXED_LATE_PENALTY_KES,
   getActivePaymentProvider,
+  PAYMENT_PREPARATION_TIMEOUT_MS,
   PAYMENT_PREPARING_MESSAGE,
   readActivePaymentSession,
+  resolveStandardPaymentRequestDisplay,
   saveActivePaymentSession,
 } from '../lib/paymentProviders';
 import { MemberAvatar } from './MemberAvatar';
@@ -152,6 +167,7 @@ import {
 } from '../lib/companionApps';
 import { PWAInstallButton } from './PWAControls';
 import { ReceiptPreviewCard } from './ReceiptPreviewCard';
+import { MemberFinancialStatusPanel } from './MemberFinancialStatusPanel';
 
 interface MemberWorkspaceProps {
   currentUser: UserAccount;
@@ -168,7 +184,9 @@ interface MemberWorkspaceProps {
   announcements: AnnouncementRecord[];
   attendanceRecords: AttendanceCheckInRecord[];
   officialContacts?: OfficialContactsSupportDoc | null;
+  paymentConfig?: PaymentConfigRecord | null;
   paymentRequests?: PaymentRequestRecord[];
+  standardPaymentRequests?: StandardPaymentRequestRecord[];
   meetingResponses?: MeetingResponseRecord[];
   clockState: NairobiClockState;
   alertsEnabled: boolean;
@@ -177,6 +195,10 @@ interface MemberWorkspaceProps {
   onChangeSubTab: (tab: 'overview' | 'statement' | 'receipts' | 'loans' | 'minutes') => void;
   onOpenProfile?: () => void;
   onOpenLoanCalculator?: () => void;
+  reversalRequests?: ReversalRequestRecord[];
+  disbursementItems?: DisbursementItemRecord[];
+  memberPhone?: string;
+  payFocusTick?: number;
 }
 
 const PAYMENT_CATEGORY_LABELS: Record<PaymentCategory, string> = {
@@ -237,7 +259,9 @@ export function MemberWorkspace({
   announcements,
   attendanceRecords,
   officialContacts = null,
+  paymentConfig = null,
   paymentRequests = [],
+  standardPaymentRequests = [],
   meetingResponses = [],
   clockState,
   alertsEnabled,
@@ -246,9 +270,46 @@ export function MemberWorkspace({
   onChangeSubTab,
   onOpenProfile,
   onOpenLoanCalculator,
+  reversalRequests = [],
+  disbursementItems = [],
+  memberPhone = '',
+  payFocusTick = 0,
 }: MemberWorkspaceProps) {
+  const [paySectionHighlighted, setPaySectionHighlighted] = useState(false);
+
+  useEffect(() => {
+    if (!payFocusTick) return;
+    let attempts = 0;
+    let cancelled = false;
+    let highlightTimer: number | undefined;
+    let retryTimer: number | undefined;
+
+    const tryScrollToPay = () => {
+      if (cancelled) return;
+      const el = document.getElementById('pay-contribution-section');
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        setPaySectionHighlighted(true);
+        highlightTimer = window.setTimeout(() => {
+          if (!cancelled) setPaySectionHighlighted(false);
+        }, 2200);
+        return;
+      }
+      attempts += 1;
+      if (attempts < 25) {
+        retryTimer = window.setTimeout(tryScrollToPay, 60);
+      }
+    };
+
+    retryTimer = window.setTimeout(tryScrollToPay, 40);
+    return () => {
+      cancelled = true;
+      if (retryTimer) window.clearTimeout(retryTimer);
+      if (highlightTimer) window.clearTimeout(highlightTimer);
+    };
+  }, [payFocusTick, activeSubTab]);
   const approvedGroupDirectory = useMemo(
-    () => directory.filter((m) => m.status === 'approved'),
+    () => filterCountedApprovedMembers(directory),
     [directory]
   );
   const [minuteQuery, setMinuteQuery] = useState('');
@@ -279,6 +340,12 @@ export function MemberWorkspace({
   // Member Payment Initiation & Verification Modal State
   const [payModalOpen, setPayModalOpen] = useState(false);
   const [payCategory, setPayCategory] = useState<PaymentCategory>('contribution');
+  const [payFineType, setPayFineType] = useState<'Inattendance Penalty Fee' | 'Late Penalty Fee'>(
+    'Inattendance Penalty Fee'
+  );
+  const [payLoanType, setPayLoanType] = useState<'Full Loan Repayment' | 'Partial Loan Repayment'>(
+    'Partial Loan Repayment'
+  );
   const [payAmount, setPayAmount] = useState(String(groupConfig.weeklyContributionKes || 200));
   const [payNotes, setPayNotes] = useState('');
   const [payLoanId, setPayLoanId] = useState('');
@@ -291,7 +358,9 @@ export function MemberWorkspace({
   const [payErr, setPayErr] = useState('');
   const [payMsg, setPayMsg] = useState('');
   const [activeRequestId, setActiveRequestId] = useState<string | null>(null);
+  const [dismissedBannerReqId, setDismissedBannerReqId] = useState<string | null>(null);
   const [mpesaCodeDraft, setMpesaCodeDraft] = useState('');
+  const timedOutMarkedRef = useRef<Set<string>>(new Set());
   const [copiedField, setCopiedField] = useState<'phone' | 'amount' | null>(null);
   const [localPayStartByReqId, setLocalPayStartByReqId] = useState<Record<string, number>>({});
   const [payNowMs, setPayNowMs] = useState<number>(() => Date.now());
@@ -665,9 +734,25 @@ export function MemberWorkspace({
     return list;
   }, [paymentRequests, currentUser.uid]);
 
+  const myStandardPaymentRequests = useMemo(() => {
+    const list = standardPaymentRequests.filter((r) => r.memberId === currentUser.uid);
+    list.sort((a, b) => (b.createdAt?.toMillis?.() ?? 0) - (a.createdAt?.toMillis?.() ?? 0));
+    return list;
+  }, [standardPaymentRequests, currentUser.uid]);
+
   const activePaymentRequest = useMemo(
     () => (activeRequestId ? myPaymentRequests.find((r) => r.id === activeRequestId) || null : null),
     [activeRequestId, myPaymentRequests]
+  );
+
+  const activeStandardRequest = useMemo(
+    () =>
+      activeRequestId
+        ? myStandardPaymentRequests.find(
+            (r) => r.requestId === activeRequestId || r.id === activeRequestId
+          ) || null
+        : null,
+    [activeRequestId, myStandardPaymentRequests]
   );
 
   const hasOpenPaymentRequest = useMemo(
@@ -677,9 +762,39 @@ export function MemberWorkspace({
           r.status === 'initiated' ||
           r.status === 'awaiting_verification' ||
           r.status === 'under_review'
+      ) ||
+      myStandardPaymentRequests.some(
+        (r) =>
+          r.status === 'pending_device' ||
+          r.status === 'received' ||
+          r.status === 'preparing' ||
+          r.status === 'awaiting_pin' ||
+          r.status === 'awaiting_sms_verification'
       ),
-    [myPaymentRequests]
+    [myPaymentRequests, myStandardPaymentRequests]
   );
+
+  const liveBannerStandardRequest = useMemo(() => {
+    const open = myStandardPaymentRequests.find(
+      (r) =>
+        r.status === 'pending_device' ||
+        r.status === 'received' ||
+        r.status === 'preparing' ||
+        r.status === 'awaiting_pin' ||
+        r.status === 'awaiting_sms_verification'
+    );
+    if (open) return open;
+    const latest = myStandardPaymentRequests[0] || null;
+    if (!latest) return null;
+    const latestId = latest.requestId || latest.id || '';
+    if (dismissedBannerReqId && latestId === dismissedBannerReqId) return null;
+    const updatedMs =
+      latest.updatedAt?.toMillis?.() ?? latest.createdAt?.toMillis?.() ?? null;
+    if (updatedMs && Date.now() - updatedMs > 15 * 60 * 1000) {
+      return null;
+    }
+    return latest;
+  }, [dismissedBannerReqId, myStandardPaymentRequests]);
 
   useEffect(() => {
     if (!hasOpenPaymentRequest && Object.keys(localPayStartByReqId).length === 0) return;
@@ -689,6 +804,29 @@ export function MemberWorkspace({
     }, 1000);
     return () => window.clearInterval(timer);
   }, [hasOpenPaymentRequest, localPayStartByReqId]);
+
+  // Enforce 60-second auto-timeout if AllyMember does not pick up or finish *334# preparation
+  useEffect(() => {
+    for (const req of myStandardPaymentRequests) {
+      const reqId = req.requestId || req.id;
+      if (!reqId) continue;
+      if (
+        req.status !== 'pending_device' &&
+        req.status !== 'received' &&
+        req.status !== 'preparing'
+      ) {
+        continue;
+      }
+      if (timedOutMarkedRef.current.has(reqId)) continue;
+      const anchorMs =
+        localPayStartByReqId[reqId] ?? req.createdAt?.toMillis?.() ?? null;
+      if (!anchorMs) continue;
+      if (payNowMs - anchorMs >= PAYMENT_PREPARATION_TIMEOUT_MS) {
+        timedOutMarkedRef.current.add(reqId);
+        void markStandardPaymentRequestTimedOut(reqId);
+      }
+    }
+  }, [localPayStartByReqId, myStandardPaymentRequests, payNowMs]);
 
   // Restore active payment session if Android Chrome reloaded or returned from AllyMember / *334#
   useEffect(() => {
@@ -756,8 +894,13 @@ export function MemberWorkspace({
     payModalOpen,
   ]);
 
-  const officialTreasurerName = officialContacts?.treasurerName?.trim() || 'Official Treasurer';
-  const officialTreasurerPhone = resolveOfficialTreasurerPhone(officialContacts?.treasurerPhone);
+  const officialTreasurerName =
+    paymentConfig?.treasurerName?.trim() ||
+    officialContacts?.treasurerName?.trim() ||
+    'Official Treasurer';
+  const officialTreasurerPhone = resolveOfficialTreasurerPhone(
+    paymentConfig?.treasurerPhoneNumber || officialContacts?.treasurerPhone
+  );
 
   const visibleDashboardAnnouncements = useMemo(() => {
     return announcements.filter((a) => {
@@ -903,6 +1046,23 @@ export function MemberWorkspace({
     paySimSlot,
   ]);
 
+  const activeLoanOutstandingKes = useMemo(() => {
+    const target =
+      payCategory === 'loan_repayment'
+        ? activeRepayableLoans.find((l) => l.id === payLoanId) || activeRepayableLoans[0]
+        : null;
+    if (!target) return null;
+    const pos = computeLoanLivePosition({ loan: target, repayments });
+    return Math.max(0, Math.round(pos.totalOutstandingKes));
+  }, [activeRepayableLoans, payCategory, payLoanId, repayments]);
+
+  const selectedStandardCategory = useMemo<StandardPaymentCategory | undefined>(() => {
+    if (payCategory === 'contribution') return 'Weekly Contribution';
+    if (payCategory === 'fine') return payFineType;
+    if (payCategory === 'loan_repayment') return payLoanType;
+    return undefined;
+  }, [payCategory, payFineType, payLoanType]);
+
   const openPaymentModal = (category: PaymentCategory, prefillLoan?: LoanRecord) => {
     setPayErr('');
     setPayMsg('');
@@ -920,28 +1080,34 @@ export function MemberWorkspace({
       setPayNotes(`Weekly contribution (${groupConfig.growthPercentage}% growth / ${groupConfig.savingsPercentage}% savings)`);
       setPayLoanId('');
     } else if (category === 'fine') {
-      const owedPenalty =
-        netFinesOwedKes > 0
-          ? netFinesOwedKes
-          : thisWeekCheckIn?.penaltyKes && thisWeekCheckIn.penaltyKes > 0 && !thisWeekCheckIn.finePaid && thisWeekCheckIn.fineStatus !== 'paid'
-            ? thisWeekCheckIn.penaltyKes
-            : groupConfig.absencePenaltyKes || 100;
-      setPayAmount(String(owedPenalty));
-      setPayNotes('Payment for group fine / attendance penalty');
+      const preferLate =
+        thisWeekCheckIn?.status === 'late' || netFinesOwedKes === FIXED_LATE_PENALTY_KES;
+      const defaultFineType = preferLate ? 'Late Penalty Fee' : 'Inattendance Penalty Fee';
+      setPayFineType(defaultFineType);
+      setPayAmount(
+        String(
+          defaultFineType === 'Late Penalty Fee'
+            ? FIXED_LATE_PENALTY_KES
+            : FIXED_INATTENDANCE_PENALTY_KES
+        )
+      );
+      setPayNotes(`Payment for ${defaultFineType}`);
       setPayLoanId(thisWeekCheckIn?.id || (thisWeekCheckIn ? `${thisWeekCheckIn.weekDate}_${currentUser.uid}` : ''));
     } else if (category === 'loan_repayment') {
       const targetLoan = prefillLoan || activeRepayableLoans[0];
       if (targetLoan) {
         const pos = computeLoanLivePosition({ loan: targetLoan, repayments });
-        const suggested =
-          targetLoan.nextInstallmentKes && targetLoan.nextInstallmentKes > 0
-            ? Math.min(targetLoan.nextInstallmentKes, pos.totalOutstandingKes)
-            : pos.totalOutstandingKes || targetLoan.principalKes;
+        const totalOut = Math.max(1, Math.round(pos.totalOutstandingKes || targetLoan.principalKes));
+        const nextInst = Number(targetLoan.nextInstallmentKes) || 0;
+        const hasInstallment = nextInst > 0 && nextInst < totalOut;
+        const suggested = hasInstallment ? nextInst : totalOut;
         setPayLoanId(targetLoan.id || '');
+        setPayLoanType(hasInstallment ? 'Partial Loan Repayment' : 'Full Loan Repayment');
         setPayAmount(String(Math.max(1, Math.round(suggested))));
         setPayNotes(`Loan repayment for ${formatKes(targetLoan.principalKes)} loan`);
       } else {
         setPayLoanId('');
+        setPayLoanType('Partial Loan Repayment');
         setPayAmount('');
         setPayNotes('Loan repayment');
       }
@@ -991,7 +1157,7 @@ export function MemberWorkspace({
     });
     // Keep the clicked <a href="allymember://..."> mounted and unobstructed until
     // Android Chrome / PWA finishes dispatching the custom-scheme Intent.
-    markExternalAppLaunchWindow(180_000);
+    markExternalAppLaunchWindow(600_000);
     window.setTimeout(() => {
       setLocalPayStartByReqId((prev) => ({
         ...prev,
@@ -1015,9 +1181,11 @@ export function MemberWorkspace({
       const { requestId, reusedExisting } = await createPaymentRequest({
         actor: currentUser,
         category: 'contribution',
+        standardCategory: 'Weekly Contribution',
         amountKes: num,
         lockedPolicyAmountKes: num,
-        configuredTreasurerPhone: officialContacts?.treasurerPhone,
+        configuredTreasurerPhone:
+          paymentConfig?.treasurerPhoneNumber || officialContacts?.treasurerPhone,
         notes: `Weekly contribution (${groupConfig.growthPercentage}% growth / ${groupConfig.savingsPercentage}% savings)`,
         relatedEntityType: '',
         relatedEntityId: '',
@@ -1120,7 +1288,7 @@ export function MemberWorkspace({
       activeSubTab,
       wasBackgrounded: false,
     });
-    markExternalAppLaunchWindow(180_000);
+    markExternalAppLaunchWindow(600_000);
     if (!opts?.skipBrowserLaunch) {
       launchAllyMemberApp(allyUri);
     }
@@ -1147,8 +1315,17 @@ export function MemberWorkspace({
       const { requestId, reusedExisting } = await createPaymentRequest({
         actor: currentUser,
         category: payCategory,
+        standardCategory: selectedStandardCategory,
         amountKes: num,
-        configuredTreasurerPhone: officialContacts?.treasurerPhone,
+        lockedPolicyAmountKes:
+          selectedStandardCategory === 'Inattendance Penalty Fee'
+            ? FIXED_INATTENDANCE_PENALTY_KES
+            : selectedStandardCategory === 'Late Penalty Fee'
+              ? FIXED_LATE_PENALTY_KES
+              : undefined,
+        outstandingLoanBalanceKes: activeLoanOutstandingKes,
+        configuredTreasurerPhone:
+          paymentConfig?.treasurerPhoneNumber || officialContacts?.treasurerPhone,
         notes: combinedNotes,
         relatedEntityType: modalPayMeta.relType,
         relatedEntityId: modalPayMeta.relId,
@@ -1192,17 +1369,28 @@ export function MemberWorkspace({
 
   const handleSubmitMpesaCode = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!activePaymentRequest?.id) return;
+    const targetReqId =
+      activePaymentRequest?.id ||
+      activeStandardRequest?.requestId ||
+      activeStandardRequest?.id;
+    if (!targetReqId) return;
     setPayErr('');
     setPayMsg('');
     setPayBusy(true);
     try {
-      await submitPaymentMpesaCode({
-        requestId: activePaymentRequest.id,
-        mpesaCode: mpesaCodeDraft,
-      });
+      if (activePaymentRequest?.id) {
+        await submitPaymentMpesaCode({
+          requestId: activePaymentRequest.id,
+          mpesaCode: mpesaCodeDraft,
+        });
+      } else {
+        await submitStandardPaymentMpesaCode({
+          requestId: targetReqId,
+          mpesaCode: mpesaCodeDraft,
+        });
+      }
       setPayMsg(
-        'M-Pesa confirmation code submitted! Your request is now Awaiting Verification by the Treasurer.'
+        'M-Pesa confirmation code submitted! Your payment is now waiting for Treasurer M-Pesa SMS verification.'
       );
     } catch (err) {
       setPayErr(err instanceof Error ? err.message : 'Unable to submit confirmation code.');
@@ -1216,7 +1404,11 @@ export function MemberWorkspace({
     setPayMsg('');
     setPayBusy(true);
     try {
-      await cancelPaymentRequest(requestId);
+      if (activePaymentRequest?.id === requestId || myPaymentRequests.some((r) => r.id === requestId)) {
+        await cancelPaymentRequest(requestId);
+      } else {
+        await cancelStandardPaymentRequest(requestId);
+      }
       clearActivePaymentSession();
       setPayMsg('Payment request cancelled. Nothing was posted to your ledger.');
     } catch (err) {
@@ -1656,6 +1848,17 @@ export function MemberWorkspace({
 
       {activeSubTab === 'overview' && (
         <div className="space-y-6">
+          <MemberFinancialStatusPanel
+            currentUser={currentUser}
+            memberPhone={memberPhone}
+            contributions={contributions}
+            transactions={transactions}
+            loans={loans}
+            repayments={repayments}
+            attendance={attendanceRecords}
+            reversalRequests={reversalRequests}
+            disbursementItems={disbursementItems}
+          />
           <div className="bg-white dark:bg-[#18271D] border border-[#DCE5DC] dark:border-[#2A3D30] rounded-xl p-4 sm:p-5 flex flex-wrap items-center justify-between gap-4">
             <div className="flex items-center gap-3.5 min-w-0">
               <MemberAvatar
@@ -1958,10 +2161,92 @@ export function MemberWorkspace({
             </div>
           </div>
 
+          {/* Non-intrusive Live M-Pesa Payment Preparation Banner (payment_requests/{requestId}) */}
+          {liveBannerStandardRequest && (() => {
+            const reqId = liveBannerStandardRequest.requestId || liveBannerStandardRequest.id || '';
+            const stdDisplay = resolveStandardPaymentRequestDisplay({
+              status: liveBannerStandardRequest.status,
+              preparationNote: liveBannerStandardRequest.preparationNote,
+              statusReason: liveBannerStandardRequest.statusReason,
+              mpesaCode: liveBannerStandardRequest.mpesaCode,
+              createdAtMs: liveBannerStandardRequest.createdAt?.toMillis?.() ?? null,
+              localStartedAtMs: reqId ? localPayStartByReqId[reqId] : undefined,
+              nowMs: payNowMs,
+            });
+            const bannerClass =
+              stdDisplay.tone === 'success'
+                ? 'bg-emerald-50 dark:bg-emerald-950/35 border-emerald-200 dark:border-emerald-800 text-[#0E6B38] dark:text-[#6EE7A0]'
+                : stdDisplay.tone === 'error'
+                  ? 'bg-red-50 dark:bg-red-950/35 border-red-200 dark:border-red-800 text-red-900 dark:text-red-200'
+                  : stdDisplay.tone === 'warning'
+                    ? 'bg-amber-50 dark:bg-amber-950/35 border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-200'
+                    : 'bg-sky-50 dark:bg-sky-950/35 border-sky-200 dark:border-sky-800 text-sky-900 dark:text-sky-200';
+            const isTerminal =
+              liveBannerStandardRequest.status === 'confirmed' ||
+              liveBannerStandardRequest.status === 'cancelled' ||
+              liveBannerStandardRequest.status === 'failed' ||
+              liveBannerStandardRequest.status === 'timed_out' ||
+              stdDisplay.stage === 'timed_out';
+            return (
+              <div
+                role="status"
+                aria-live="polite"
+                className={`rounded-xl border p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${bannerClass}`}
+              >
+                <div className="space-y-1 min-w-0">
+                  <div className="flex flex-wrap items-center gap-2 text-xs font-bold">
+                    <Smartphone className="w-4 h-4 shrink-0" />
+                    <span>{stdDisplay.headline}</span>
+                    <span className="font-mono-num text-[10px] px-2 py-0.5 rounded bg-white/80 dark:bg-[#121F17] border border-current/20">
+                      {liveBannerStandardRequest.category} · {formatKes(liveBannerStandardRequest.amount)}
+                    </span>
+                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-white/70 dark:bg-[#121F17] uppercase">
+                      {liveBannerStandardRequest.source === 'allymember_ussd'
+                        ? 'AllyMember USSD'
+                        : 'Website'}
+                    </span>
+                  </div>
+                  <p className="text-[11px] opacity-90">{stdDisplay.detail}</p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  {reqId && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPayErr('');
+                        setPayMsg('');
+                        setActiveRequestId(reqId);
+                        setMpesaCodeDraft(liveBannerStandardRequest.mpesaCode || '');
+                        setPayModalOpen(true);
+                      }}
+                      className="px-3 py-1.5 min-h-[36px] rounded-lg bg-white dark:bg-[#121F17] border border-current/25 text-xs font-semibold cursor-pointer"
+                    >
+                      View Status / Code
+                    </button>
+                  )}
+                  {isTerminal && reqId && (
+                    <button
+                      type="button"
+                      onClick={() => setDismissedBannerReqId(reqId)}
+                      aria-label="Dismiss payment status notice"
+                      className="p-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  )}
+                </div>
+              </div>
+            );
+          })()}
+
           {/* Member Payment Initiation Center */}
           <div
             id="pay-contribution-section"
-            className="portal-card p-5 space-y-4 scroll-mt-20"
+            className={`portal-card p-5 space-y-4 scroll-mt-20 transition-all duration-300 ${
+              paySectionHighlighted
+                ? 'ring-2 ring-[#0E6B38] dark:ring-[#6EE7A0] shadow-md'
+                : ''
+            }`}
           >
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
               <div>
@@ -2072,6 +2357,31 @@ export function MemberWorkspace({
                 <CreditCard className="w-4 h-4 text-[#4B5E52] dark:text-[#9DB0A2] shrink-0" />
               </button>
             </div>
+
+            {(allyMemberStatus.available || isAllyMemberApkConfigured()) && (
+              <div className="pt-3 border-t border-[#DCE5DC] dark:border-[#2A3D30] flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                <div className="flex items-center gap-2 text-xs text-[#4B5E52] dark:text-[#9DB0A2]">
+                  <Smartphone className="w-4 h-4 text-[#0E6B38] dark:text-[#6EE7A0] shrink-0" />
+                  <span>
+                    Need the companion dialer for automatic <strong className="text-[#14231B] dark:text-[#EAF2EC]">*334#</strong> background payments? Download{' '}
+                    <strong className="text-[#14231B] dark:text-[#EAF2EC]">
+                      AllyMember {allyMemberStatus.latestVersionName || 'v1.3.4'}
+                    </strong>{' '}
+                    for Android.
+                  </span>
+                </div>
+                <a
+                  href={allyMemberStatus.apkUrl || ALLY_MEMBER_APK_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  download="AllyMember.apk"
+                  className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 min-h-[38px] rounded-lg bg-[#0E6B38] hover:bg-[#0B572D] text-white text-xs font-semibold whitespace-nowrap shrink-0"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  Download AllyMember APK ({allyMemberStatus.latestVersionName || 'v1.3.4'})
+                </a>
+              </div>
+            )}
           </div>
 
           {/* Monday Meeting Attendance & 7:00 PM EAT Alerts Card */}
@@ -2825,7 +3135,7 @@ export function MemberWorkspace({
             title="AllyMember Android App & Website PWA"
             badgeText={allyMemberStatus.latestVersionName ? `Latest ${allyMemberStatus.latestVersionName}` : undefined}
             summary="Install the Website PWA on any device or upgrade the Android APK for *334# dual-SIM dialing and meeting alarms."
-            defaultOpen={false}
+            defaultOpen={true}
           >
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div className="flex items-center gap-2 text-xs text-[#4B5E52] dark:text-[#9DB0A2]">
@@ -3689,9 +3999,9 @@ export function MemberWorkspace({
                           }`}
                         >
                           {savaBehaviourResult.analysisSource === 'gemini_live'
-                            ? `Gemini Free Tier (${savaBehaviourResult.model})`
+                            ? 'SAVA Smart Coach'
                             : savaBehaviourResult.aiStatus === 'quota_limited'
-                              ? 'Quota Limited — Deterministic Fallback'
+                              ? 'Standard Assessment Mode'
                               : 'Deterministic Fallback'}
                         </span>
                       )}
@@ -4322,7 +4632,7 @@ export function MemberWorkspace({
               </div>
             )}
 
-            {!activePaymentRequest ? (
+            {!activePaymentRequest && !activeStandardRequest ? (
               <form onSubmit={handleCreatePaymentRequest} className="space-y-4 text-xs">
                 <div>
                   <label className="block font-semibold mb-1 text-[#14231B] dark:text-[#EAF2EC]">
@@ -4335,8 +4645,39 @@ export function MemberWorkspace({
                       setPayCategory(nextCat);
                       if (nextCat === 'contribution') {
                         setPayAmount(String(groupConfig.weeklyContributionKes || 200));
-                      } else if (nextCat === 'fine' && netFinesOwedKes > 0) {
-                        setPayAmount(String(netFinesOwedKes));
+                      } else if (nextCat === 'fine') {
+                        const preferLate =
+                          thisWeekCheckIn?.status === 'late' ||
+                          netFinesOwedKes === FIXED_LATE_PENALTY_KES;
+                        const nextFineType = preferLate
+                          ? 'Late Penalty Fee'
+                          : 'Inattendance Penalty Fee';
+                        setPayFineType(nextFineType);
+                        setPayAmount(
+                          String(
+                            nextFineType === 'Late Penalty Fee'
+                              ? FIXED_LATE_PENALTY_KES
+                              : FIXED_INATTENDANCE_PENALTY_KES
+                          )
+                        );
+                      } else if (nextCat === 'loan_repayment') {
+                        const chosen =
+                          activeRepayableLoans.find((l) => l.id === payLoanId) ||
+                          activeRepayableLoans[0];
+                        if (chosen) {
+                          setPayLoanId(chosen.id || '');
+                          const pos = computeLoanLivePosition({ loan: chosen, repayments });
+                          const bal = Math.max(1, Math.round(pos.totalOutstandingKes));
+                          if (payLoanType === 'Full Loan Repayment') {
+                            setPayAmount(String(bal));
+                          } else {
+                            const sug =
+                              chosen.nextInstallmentKes && chosen.nextInstallmentKes > 0
+                                ? Math.min(chosen.nextInstallmentKes, bal)
+                                : bal;
+                            setPayAmount(String(Math.max(1, Math.round(sug))));
+                          }
+                        }
                       }
                     }}
                     className="w-full px-3 py-2.5 min-h-[42px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#121F17] text-[#14231B] dark:text-[#EAF2EC]"
@@ -4348,36 +4689,106 @@ export function MemberWorkspace({
                   </select>
                 </div>
 
-                {payCategory === 'loan_repayment' && activeRepayableLoans.length > 0 && (
+                {payCategory === 'fine' && (
                   <div>
                     <label className="block font-semibold mb-1 text-[#14231B] dark:text-[#EAF2EC]">
-                      Linked Active Loan
+                      Penalty Fee Type (Policy-Fixed Amount)
                     </label>
                     <select
-                      value={payLoanId}
+                      value={payFineType}
                       onChange={(e) => {
-                        setPayLoanId(e.target.value);
-                        const chosen = activeRepayableLoans.find((l) => l.id === e.target.value);
-                        if (chosen) {
-                          const pos = computeLoanLivePosition({ loan: chosen, repayments });
-                          const sug =
-                            chosen.nextInstallmentKes && chosen.nextInstallmentKes > 0
-                              ? Math.min(chosen.nextInstallmentKes, pos.totalOutstandingKes)
-                              : pos.totalOutstandingKes;
-                          setPayAmount(String(Math.max(1, Math.round(sug))));
-                        }
+                        const nextFine = e.target.value as
+                          | 'Inattendance Penalty Fee'
+                          | 'Late Penalty Fee';
+                        setPayFineType(nextFine);
+                        setPayAmount(
+                          String(
+                            nextFine === 'Late Penalty Fee'
+                              ? FIXED_LATE_PENALTY_KES
+                              : FIXED_INATTENDANCE_PENALTY_KES
+                          )
+                        );
+                        setPayNotes(`Payment for ${nextFine}`);
                       }}
                       className="w-full px-3 py-2.5 min-h-[42px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#121F17] text-[#14231B] dark:text-[#EAF2EC]"
                     >
-                      {activeRepayableLoans.map((l) => {
-                        const pos = computeLoanLivePosition({ loan: l, repayments });
-                        return (
-                          <option key={l.id} value={l.id}>
-                            Principal {formatKes(l.principalKes)} · Outstanding {formatKes(pos.totalOutstandingKes)}
-                          </option>
-                        );
-                      })}
+                      <option value="Inattendance Penalty Fee">
+                        Inattendance Penalty Fee — Fixed KSh 100
+                      </option>
+                      <option value="Late Penalty Fee">
+                        Late Penalty Fee — Fixed KSh 50
+                      </option>
                     </select>
+                  </div>
+                )}
+
+                {payCategory === 'loan_repayment' && (
+                  <div className="space-y-3">
+                    <div>
+                      <label className="block font-semibold mb-1 text-[#14231B] dark:text-[#EAF2EC]">
+                        Loan Repayment Type
+                      </label>
+                      <select
+                        value={payLoanType}
+                        onChange={(e) => {
+                          const nextType = e.target.value as
+                            | 'Full Loan Repayment'
+                            | 'Partial Loan Repayment';
+                          setPayLoanType(nextType);
+                          if (
+                            nextType === 'Full Loan Repayment' &&
+                            activeLoanOutstandingKes &&
+                            activeLoanOutstandingKes > 0
+                          ) {
+                            setPayAmount(String(activeLoanOutstandingKes));
+                          }
+                        }}
+                        className="w-full px-3 py-2.5 min-h-[42px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#121F17] text-[#14231B] dark:text-[#EAF2EC]"
+                      >
+                        <option value="Partial Loan Repayment">Partial Loan Repayment</option>
+                        <option value="Full Loan Repayment">
+                          Full Loan Repayment
+                          {activeLoanOutstandingKes && activeLoanOutstandingKes > 0
+                            ? ` (${formatKes(activeLoanOutstandingKes)})`
+                            : ''}
+                        </option>
+                      </select>
+                    </div>
+                    {activeRepayableLoans.length > 0 && (
+                      <div>
+                        <label className="block font-semibold mb-1 text-[#14231B] dark:text-[#EAF2EC]">
+                          Linked Active Loan
+                        </label>
+                        <select
+                          value={payLoanId}
+                          onChange={(e) => {
+                            setPayLoanId(e.target.value);
+                            const chosen = activeRepayableLoans.find((l) => l.id === e.target.value);
+                            if (chosen) {
+                              const pos = computeLoanLivePosition({ loan: chosen, repayments });
+                              const bal = Math.max(1, Math.round(pos.totalOutstandingKes));
+                              const sug =
+                                payLoanType === 'Full Loan Repayment'
+                                  ? bal
+                                  : chosen.nextInstallmentKes && chosen.nextInstallmentKes > 0
+                                    ? Math.min(chosen.nextInstallmentKes, bal)
+                                    : bal;
+                              setPayAmount(String(Math.max(1, Math.round(sug))));
+                            }
+                          }}
+                          className="w-full px-3 py-2.5 min-h-[42px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#121F17] text-[#14231B] dark:text-[#EAF2EC]"
+                        >
+                          {activeRepayableLoans.map((l) => {
+                            const pos = computeLoanLivePosition({ loan: l, repayments });
+                            return (
+                              <option key={l.id} value={l.id}>
+                                Principal {formatKes(l.principalKes)} · Outstanding {formatKes(pos.totalOutstandingKes)}
+                              </option>
+                            );
+                          })}
+                        </select>
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -4385,15 +4796,32 @@ export function MemberWorkspace({
                   <div>
                     <label className="block font-semibold mb-1 text-[#14231B] dark:text-[#EAF2EC]">
                       Amount (KES)
+                      {payCategory === 'fine' && (
+                        <span className="ml-1.5 text-[10px] font-normal text-[#0E6B38] dark:text-[#6EE7A0]">
+                          (Policy Locked)
+                        </span>
+                      )}
                     </label>
                     <input
                       type="number"
                       min={1}
-                      max={10000000}
+                      max={
+                        payCategory === 'loan_repayment' &&
+                        activeLoanOutstandingKes &&
+                        activeLoanOutstandingKes > 0
+                          ? activeLoanOutstandingKes
+                          : 10000000
+                      }
                       required
+                      readOnly={
+                        payCategory === 'fine' ||
+                        (payCategory === 'loan_repayment' &&
+                          payLoanType === 'Full Loan Repayment' &&
+                          Boolean(activeLoanOutstandingKes && activeLoanOutstandingKes > 0))
+                      }
                       value={payAmount}
                       onChange={(e) => setPayAmount(e.target.value)}
-                      className="w-full px-3 py-2.5 min-h-[42px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#121F17] text-[#14231B] dark:text-[#EAF2EC] font-mono-num"
+                      className="w-full px-3 py-2.5 min-h-[42px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#121F17] text-[#14231B] dark:text-[#EAF2EC] font-mono-num read-only:bg-[#F3F6F3] dark:read-only:bg-[#132018]"
                     />
                   </div>
                   <div>
@@ -4635,12 +5063,14 @@ export function MemberWorkspace({
                   )}
                 </div>
               </form>
-            ) : (
+            ) : activePaymentRequest ? (
               <div className="space-y-4 text-xs">
                 <div className="p-3.5 rounded-xl bg-[#F3F6F3] dark:bg-[#132018] border border-[#DCE5DC] dark:border-[#2A3D30] space-y-2">
                   <div className="flex items-center justify-between gap-2">
                     <span className="font-semibold text-[#14231B] dark:text-[#EAF2EC]">
-                      {activePaymentRequest.categoryName || PAYMENT_CATEGORY_LABELS[activePaymentRequest.category]}
+                      {activeStandardRequest?.category ||
+                        activePaymentRequest.categoryName ||
+                        PAYMENT_CATEGORY_LABELS[activePaymentRequest.category]}
                     </span>
                     <span
                       className={`px-2 py-0.5 rounded border text-[11px] font-semibold ${
@@ -4669,7 +5099,8 @@ export function MemberWorkspace({
                   <div className="flex items-center justify-between">
                     <span className="text-[#4B5E52] dark:text-[#9DB0A2]">Recipient:</span>
                     <strong>
-                      {activePaymentRequest.treasurerName} ({activePaymentRequest.treasurerPhone})
+                      {activePaymentRequest.treasurerName} (
+                      {activeStandardRequest?.treasurerPhone || activePaymentRequest.treasurerPhone})
                     </strong>
                   </div>
                   <div className="flex items-center justify-between">
@@ -4745,9 +5176,14 @@ export function MemberWorkspace({
                   const prepDisplay = activeProvider.describePreparation({
                     status: activePaymentRequest.status,
                     ussdStatus: activePaymentRequest.ussdStatus,
-                    preparationNote: activePaymentRequest.preparationNote,
-                    mpesaCode: activePaymentRequest.mpesaCode,
-                    createdAtMs: activePaymentRequest.createdAt?.toMillis?.() ?? null,
+                    standardStatus: activeStandardRequest?.status,
+                    preparationNote:
+                      activeStandardRequest?.preparationNote || activePaymentRequest.preparationNote,
+                    mpesaCode: activeStandardRequest?.mpesaCode || activePaymentRequest.mpesaCode,
+                    createdAtMs:
+                      activeStandardRequest?.createdAt?.toMillis?.() ??
+                      activePaymentRequest.createdAt?.toMillis?.() ??
+                      null,
                     localStartedAtMs: activePaymentRequest.id
                       ? localPayStartByReqId[activePaymentRequest.id]
                       : undefined,
@@ -4771,7 +5207,8 @@ export function MemberWorkspace({
                               : 'group_growth',
                     amountKes: activePaymentRequest.amountKes,
                     simSlot: activePaymentRequest.selectedSimSlot,
-                    treasurerPhone: activePaymentRequest.treasurerPhone,
+                    treasurerPhone:
+                      activeStandardRequest?.treasurerPhone || activePaymentRequest.treasurerPhone,
                     treasurerName: activePaymentRequest.treasurerName,
                     memberUid: activePaymentRequest.memberUid,
                     memberCode: activePaymentRequest.memberCode,
@@ -4854,7 +5291,7 @@ export function MemberWorkspace({
                         <a
                           href={retryUri}
                           onClick={() => {
-                            markExternalAppLaunchWindow(180_000);
+                            markExternalAppLaunchWindow(600_000);
                             if (activePaymentRequest.id) {
                               const reqId = activePaymentRequest.id;
                               const nowTs = Date.now();
@@ -4940,7 +5377,7 @@ export function MemberWorkspace({
                           <a
                             href="tel:*334%23"
                             onClick={() => {
-                              markExternalAppLaunchWindow(180_000);
+                              markExternalAppLaunchWindow(600_000);
                               if (activePaymentRequest.id) {
                                 const reqId = activePaymentRequest.id;
                                 setLocalPayStartByReqId((prev) => ({
@@ -4985,7 +5422,156 @@ export function MemberWorkspace({
                   );
                 })()}
               </div>
-            )}
+            ) : activeStandardRequest ? (
+              <div className="space-y-4 text-xs">
+                {(() => {
+                  const reqId = activeStandardRequest.requestId || activeStandardRequest.id || '';
+                  const stdDisplay = resolveStandardPaymentRequestDisplay({
+                    status: activeStandardRequest.status,
+                    preparationNote: activeStandardRequest.preparationNote,
+                    statusReason: activeStandardRequest.statusReason,
+                    mpesaCode: activeStandardRequest.mpesaCode,
+                    createdAtMs: activeStandardRequest.createdAt?.toMillis?.() ?? null,
+                    localStartedAtMs: reqId ? localPayStartByReqId[reqId] : undefined,
+                    nowMs: payNowMs,
+                  });
+                  const canAction =
+                    activeStandardRequest.status !== 'confirmed' &&
+                    activeStandardRequest.status !== 'cancelled' &&
+                    activeStandardRequest.status !== 'failed';
+                  return (
+                    <>
+                      <div className="p-3.5 rounded-xl bg-[#F3F6F3] dark:bg-[#132018] border border-[#DCE5DC] dark:border-[#2A3D30] space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold text-[#14231B] dark:text-[#EAF2EC]">
+                            {activeStandardRequest.category}
+                          </span>
+                          <span className="px-2 py-0.5 rounded border text-[11px] font-semibold bg-white dark:bg-[#121F17] border-[#DCE5DC] dark:border-[#2A3D30]">
+                            {stdDisplay.stageLabel}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between">
+                          <span className="text-[#4B5E52] dark:text-[#9DB0A2]">Source:</span>
+                          <strong className="uppercase text-[11px]">
+                            {activeStandardRequest.source === 'allymember_ussd'
+                              ? 'AllyMember Simulated USSD (*254*26# / #2026#)'
+                              : 'Website'}
+                          </strong>
+                        </div>
+                        <div className="flex items-center justify-between">
+                          <span className="text-[#4B5E52] dark:text-[#9DB0A2]">Recipient Treasurer:</span>
+                          <strong className="font-mono-num">
+                            {activeStandardRequest.treasurerPhone}
+                          </strong>
+                        </div>
+                        <div className="flex items-center justify-between">
+                          <span className="text-[#4B5E52] dark:text-[#9DB0A2]">Amount:</span>
+                          <strong className="font-mono-num text-sm text-[#0E6B38] dark:text-[#6EE7A0]">
+                            {formatKes(activeStandardRequest.amount)}
+                          </strong>
+                        </div>
+                      </div>
+
+                      <div className="p-3.5 rounded-xl border border-emerald-200 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/30 space-y-1.5 text-[11px]">
+                        <div className="font-bold text-xs text-[#0E6B38] dark:text-[#6EE7A0] flex items-center gap-1.5">
+                          <Smartphone className="w-3.5 h-3.5 shrink-0" />
+                          <span>{stdDisplay.headline}</span>
+                        </div>
+                        <p className="text-[#4B5E52] dark:text-[#9DB0A2]">{stdDisplay.detail}</p>
+                        <p className="text-[10px] text-[#4B5E52] dark:text-[#9DB0A2]">
+                          Request ID: <span className="font-mono-num font-semibold">{reqId}</span>
+                        </p>
+                      </div>
+
+                      {canAction && (
+                        <form onSubmit={handleSubmitMpesaCode} className="space-y-2.5 pt-2 border-t border-[#DCE5DC] dark:border-[#2A3D30]">
+                          <label className="block font-semibold text-[#14231B] dark:text-[#EAF2EC]">
+                            Submit M-Pesa Confirmation Code
+                          </label>
+                          <div className="flex flex-col sm:flex-row gap-2">
+                            <input
+                              required
+                              minLength={4}
+                              maxLength={40}
+                              value={mpesaCodeDraft}
+                              onChange={(e) => setMpesaCodeDraft(e.target.value.toUpperCase())}
+                              placeholder="e.g. UBA4X912PQ"
+                              className="flex-1 px-3 py-2.5 min-h-[44px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#121F17] text-[#14231B] dark:text-[#EAF2EC] font-mono-num uppercase"
+                            />
+                            <button
+                              type="submit"
+                              disabled={payBusy || mpesaCodeDraft.trim().length < 4}
+                              className="px-4 py-2.5 min-h-[44px] rounded-lg bg-[#0E6B38] hover:bg-[#0B572D] text-white font-semibold disabled:opacity-50 cursor-pointer shrink-0"
+                            >
+                              {payBusy ? 'Submitting...' : 'Submit Code'}
+                            </button>
+                          </div>
+                        </form>
+                      )}
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
+                        {canAction && reqId && (
+                          <button
+                            type="button"
+                            disabled={payBusy}
+                            onClick={() => void handleCancelRequest(reqId)}
+                            className="px-3.5 py-2 min-h-[40px] rounded-lg border border-red-200 dark:border-red-900/60 text-red-700 dark:text-red-300 font-semibold hover:bg-red-50 dark:hover:bg-red-950/30 cursor-pointer disabled:opacity-50"
+                          >
+                            Cancel Request
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            clearActivePaymentSession();
+                            setPayModalOpen(false);
+                          }}
+                          className="px-4 py-2 min-h-[40px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] font-semibold cursor-pointer ml-auto"
+                        >
+                          Close
+                        </button>
+                      </div>
+                    </>
+                  );
+                })()}
+              </div>
+            ) : activeRequestId ? (
+              <div className="space-y-4 text-xs">
+                <div className="p-3.5 rounded-xl border border-emerald-200 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/30 space-y-2">
+                  <div className="font-bold text-xs text-[#0E6B38] dark:text-[#6EE7A0] flex items-center gap-1.5">
+                    <Smartphone className="w-3.5 h-3.5 shrink-0" />
+                    <span>{PAYMENT_PREPARING_MESSAGE}</span>
+                  </div>
+                  <p className="text-[#4B5E52] dark:text-[#9DB0A2]">
+                    Syncing request <span className="font-mono-num font-semibold">{activeRequestId}</span>{' '}
+                    to Firestore for AllyMember (*334#). Keep this page open while the AllyMember overlay prepares your transfer.
+                  </p>
+                </div>
+                {modalPayMeta.directUri || quickWeeklyPaymentMeta.directUri ? (
+                  <a
+                    href={modalPayMeta.directUri || quickWeeklyPaymentMeta.directUri}
+                    onClick={() => markExternalAppLaunchWindow(600_000)}
+                    className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 min-h-[44px] rounded-lg bg-[#0E6B38] hover:bg-[#0B572D] text-white font-semibold text-center"
+                  >
+                    <Smartphone className="w-4 h-4 shrink-0" />
+                    <span>Dial *334# via AllyMember</span>
+                    <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                  </a>
+                ) : null}
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      clearActivePaymentSession();
+                      setPayModalOpen(false);
+                    }}
+                    className="px-4 py-2 min-h-[40px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] font-semibold cursor-pointer"
+                  >
+                    Close
+                  </button>
+                </div>
+              </div>
+            ) : null}
           </div>
         </div>
       )}

@@ -210,6 +210,17 @@ Because Android Chrome blocks hidden `<iframe>` custom-scheme navigation after a
    - When the member taps **Dial `*334#` in Background via AllyMember** (`allymember://pay?...&mode=background`), `AllyMember` routes the deep link to a dedicated **translucent, no-history Activity** (`android:theme="@android:style/Theme.Translucent.NoTitleBar"`, `android:noHistory="true"`).
    - That trampoline Activity fetches `paymentRequests/{requestId}`, places `*334#` on `selectedSimSlot`, and immediately calls `finish()` so `AllyMember`'s own dashboard never opens over the Website.
 
+### 4C. Payment Overlay Status Lifecycle (Website + `202626` / `#2026#` USSD Entry)
+- While `AllyMember` prepares `*334#` via its Accessibility Service / translucent overlay, it updates `paymentRequests/{requestId}.ussdStatus` (and optional `preparationNote`) in Firestore using these exact allowed values:
+  1. `request_received` -> Website shows `"Preparing your M-Pesa payment. Please wait."` (`Payment request received`)
+  2. `preparing_ussd` -> Website shows `"Preparing your M-Pesa payment. Please wait."` (`Payment preparation started`)
+  3. `waiting_mpesa_confirmation` -> `Waiting for M-Pesa confirmation` (Safaricom M-Pesa PIN prompt is active; **never** capture or store PINs)
+  4. `payment_confirmed` -> `Payment confirmed` (USSD step completed; contribution/loan ledger still remains unposted until Treasurer SMS verification marks `status: 'verified'`)
+  5. `cancelled` -> `Payment cancelled`
+  6. `failed` -> `Payment failed`
+  7. `timed_out` -> `Preparation timed out`
+- **Direct USSD Code Entry (`202626` or `#2026#`):** When a member dials `202626` or `#2026#` inside `AllyMember` (intercepted via `CallRedirectionService` and OEM dialer `AccessibilityService`) and selects a payment option (Weekly Contribution, Inattendance Penalty Fee, Late Penalty Fee, or Loan Repayment), `AllyMember` creates an authenticated `paymentRequests/{requestId}` (`source: 'ally_member'`, `status: 'initiated'`, `treasurerPhone` read from `officialContacts/support`), shows its translucent M-Pesa preparation overlay, drives `*334#`, and updates `ussdStatus` through the same lifecycle above.
+
 ---
 
 ## 5. Multi-Signal Matching Rules (`Allies Treasurer` & Website Queue)

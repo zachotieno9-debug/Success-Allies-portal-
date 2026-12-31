@@ -17,6 +17,7 @@ import {
   normalizeEffectiveGroupConfig,
 } from './accounting';
 import { getNormalizedChairDecision } from './attendanceSchedule';
+import { filterCountedApprovedMembers } from './memberVisibility';
 import {
   getApproved2027MeetingByDate,
   isScheduledMeetingMonday,
@@ -24,7 +25,7 @@ import {
 
 export const PORTAL_URL = 'https://success-allies-2026-za.web.app';
 export const ALLY_MEMBER_APK_URL =
-  'https://github.com/zachotieno9-debug/Success-allies-apps/releases/download/v1.3.2/AllyMember.apk';
+  'https://github.com/zachotieno9-debug/Success-allies-apps/releases/download/v1.3.4/AllyMember.apk';
 
 export interface SavaSmsRecommendation {
   eventKey: string;
@@ -91,7 +92,7 @@ export function buildSavaSmsRecommendations(params: {
     });
   };
 
-  const approvedMembers = params.directory.filter((m) => m.status === 'approved');
+  const approvedMembers = filterCountedApprovedMembers(params.directory);
   const activeMeeting =
     params.meetings.find((m) => m.date === mondayIso && m.status === 'scheduled') ||
     params.meetings.find((m) => m.date === mondayIso) ||

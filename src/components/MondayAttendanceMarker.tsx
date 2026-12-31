@@ -20,6 +20,7 @@ import type {
   UserAccount,
 } from '../types/portal';
 import { formatKes } from '../lib/accounting';
+import { filterCountedApprovedMembers } from '../lib/memberVisibility';
 import {
   buildAttendanceRollCallCsv,
   buildQuorumSummaryText,
@@ -144,15 +145,20 @@ export function MondayAttendanceMarker({
     return map;
   }, [meetingResponses, activeWeekDate]);
 
+  const countedApprovedMembers = useMemo(
+    () => filterCountedApprovedMembers(approvedMembers),
+    [approvedMembers]
+  );
+
   const quorum = useMemo(
     () =>
       calculateMondayQuorum({
-        approvedMembers,
+        approvedMembers: countedApprovedMembers,
         records: attendanceRecords,
         weekDate: activeWeekDate,
         quorumPercent: quorumRule,
       }),
-    [approvedMembers, attendanceRecords, activeWeekDate, quorumRule]
+    [countedApprovedMembers, attendanceRecords, activeWeekDate, quorumRule]
   );
 
   const sessionWindow = useMemo(
@@ -166,8 +172,8 @@ export function MondayAttendanceMarker({
   );
 
   const sortedMembers = useMemo(
-    () => [...approvedMembers].sort((a, b) => a.displayName.localeCompare(b.displayName)),
-    [approvedMembers]
+    () => [...countedApprovedMembers].sort((a, b) => a.displayName.localeCompare(b.displayName)),
+    [countedApprovedMembers]
   );
 
   const filteredMembers = useMemo(() => {

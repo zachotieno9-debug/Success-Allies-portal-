@@ -30,8 +30,8 @@ import type {
   UserAccount,
 } from '../types/portal';
 
-export const USSD_CODES = ['*254*26#', '#2026#'] as const;
-export type SupportedUssdCode = (typeof USSD_CODES)[number];
+export const USSD_CODES = ['202626', '#2026#'] as const;
+export type SupportedUssdCode = (typeof USSD_CODES)[number] | '*254*26#';
 
 export const USSD_PAYMENT_CATEGORIES = [
   'Weekly Contribution',
@@ -140,7 +140,8 @@ function sanitizeSafeId(raw: string, fallbackPrefix: string): string {
 
 export function normalizeUssdCode(raw?: unknown): SupportedUssdCode {
   if (raw === '#2026#') return '#2026#';
-  return '*254*26#';
+  if (raw === '*254*26#') return '*254*26#';
+  return '202626';
 }
 
 export function isLoanProgrammeOpenOnDate(asOfDateIso?: string): boolean {

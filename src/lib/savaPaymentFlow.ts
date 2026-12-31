@@ -126,14 +126,14 @@ export function evaluateSavaPaymentEntry(params: {
   const wantsCustomize = isCustomizeReply(q);
 
   const mentionsContribution = /\b(weekly|contribution|contribute|mchango|dues)\b/.test(q);
-  const mentionsFine = /\b(fine|fines|penalty|penalties|late|absence|absent)\b/.test(q);
+  const mentionsFine = /\b(fine|fines|penalty|penalties|late|absence|absent|inattendance|in[\s-]+attendance|missed\s+meeting)\b/.test(q);
   const mentionsLoan = /\b(loan|repay|repayment|installment)\b/.test(q);
   const mentionsOther = /\b(savings|growth|other|extra|top\s*up|deposit)\b/.test(q);
 
   // 1. Penalty / Fine — STRICTLY FIXED (never customizable)
   if (mentionsFine) {
     const isLate = /\blate\b/.test(q);
-    const isAbsence = /\b(absence|absent)\b/.test(q);
+    const isAbsence = /\b(absence|absent|inattendance|in[\s-]+attendance|missed\s+meeting)\b/.test(q);
     if (isLate) {
       return {
         kind: 'ready',
@@ -148,7 +148,7 @@ export function evaluateSavaPaymentEntry(params: {
         kind: 'ready',
         category: 'fine',
         amountKes: base.absencePenaltyKes,
-        notes: 'Fixed absence penalty settlement via SAVA *334#',
+        notes: 'Fixed inattendance/absence penalty settlement via SAVA *334#',
         immediateAllowed: !wantsCustomize,
       };
     }
@@ -275,7 +275,7 @@ export function advanceSavaPaymentGuide(
   const wantsCustomize = isCustomizeReply(q);
 
   if (guide.step === 'select_category') {
-    if (/\b(fine|fines|penalty|penalties|late|absence|absent)\b/.test(q)) {
+    if (/\b(fine|fines|penalty|penalties|late|absence|absent|inattendance|in[\s-]+attendance|missed\s+meeting)\b/.test(q)) {
       if (/\blate\b/.test(q)) {
         return {
           kind: 'ready',
@@ -285,12 +285,12 @@ export function advanceSavaPaymentGuide(
           immediateAllowed: true,
         };
       }
-      if (/\b(absence|absent)\b/.test(q)) {
+      if (/\b(absence|absent|inattendance|in[\s-]+attendance|missed\s+meeting)\b/.test(q)) {
         return {
           kind: 'ready',
           category: 'fine',
           amountKes: guide.absencePenaltyKes,
-          notes: 'Fixed absence penalty settlement via SAVA *334#',
+          notes: 'Fixed inattendance/absence penalty settlement via SAVA *334#',
           immediateAllowed: true,
         };
       }
@@ -427,12 +427,12 @@ export function advanceSavaPaymentGuide(
         immediateAllowed: true,
       };
     }
-    if (/\b(absence|absent)\b/.test(q) || explicitAmount === guide.absencePenaltyKes) {
+    if (/\b(absence|absent|inattendance|in[\s-]+attendance|missed\s+meeting)\b/.test(q) || explicitAmount === guide.absencePenaltyKes) {
       return {
         kind: 'ready',
         category: 'fine',
         amountKes: guide.absencePenaltyKes,
-        notes: 'Fixed absence penalty settlement via SAVA *334#',
+        notes: 'Fixed inattendance/absence penalty settlement via SAVA *334#',
         immediateAllowed: true,
       };
     }

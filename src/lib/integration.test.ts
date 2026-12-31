@@ -5,6 +5,7 @@ import http from 'node:http';
 import path from 'node:path';
 import {
   buildAllyMemberAudioAssistUri,
+  buildAllyMemberNativeHostUri,
   buildAllyMemberPipUri,
   buildAllyMemberPresentUri,
   buildAllyMemberScreenShareUri,
@@ -12,6 +13,43 @@ import {
   evaluateCompanionAppStatus,
   getEligibleCompanionAppsForRole,
 } from './companionApps.ts';
+import {
+  advanceSavaPaymentGuide,
+  evaluateSavaPaymentEntry,
+} from './savaPaymentFlow.ts';
+import type { GroupConfig } from '../types/portal';
+import {
+  REVERSAL_REASON_MAX_LEN,
+  buildReconciliationSnapshotPayload,
+  canExecuteTreasuryCommand,
+  categorizeTreasuryLedgers,
+  computeFinancialReconciliation,
+  computeMemberFinancialStatus,
+  computeVerifiedMpesaHoldingForMshwariDeposit,
+  evaluateBackupTreasurerContinuity,
+  evaluatePostMeetingDepositReminder,
+  evaluateTreasuryCashMismatch,
+  hasDuplicatePendingReversal,
+  isLoanDisbursementWindowOpen,
+  isTreasuryBalanceStale,
+  makeEmptyDecision,
+  parseMshwariBalanceSms,
+  resolveMemberDisbursementLifecycle,
+  resolveWeeklyTreasuryReminderWave,
+  splitEqualSavingsDistribution,
+  validateReversalReason,
+} from './treasuryEngine.ts';
+import {
+  filterCountedApprovedMembers,
+  isCountedApprovedMember,
+  isExcludedDuplicateMemberAccount,
+} from './memberVisibility.ts';
+import {
+  SAVA_AVATAR_URL,
+  SAVA_IDENTITY,
+  detectSavaPdfExportIntent,
+  stripInternalAiBranding,
+} from './savaDirectory.ts';
 import {
   ADAPTIVE_MIC_GAIN_MAX,
   ADAPTIVE_MIC_GAIN_MIN,
@@ -85,6 +123,8 @@ import {
   evaluateConnectMeetingActivationGate,
   evaluateConnectMeetingJoinWindow,
   evaluateRecordingConsentGate,
+  extractConnectMeetingIdFromSearch,
+  extractConnectMeetingIdFromText,
   extractMeetingIdFromPathname,
   formatBytesHuman,
   formatDurationClock,
@@ -97,6 +137,8 @@ import {
   parseMeetingIdFromInput,
   setConnectMeetingKeepAlive,
 } from './connectHelpers';
+import { mergeStoredAgendasWithDefaults } from './agendaService';
+import { DISBURSEMENT_INTER_PAYMENT_DELAY_SECONDS } from './treasuryService';
 import express from 'express';
 import {
   buildMeetingJoinUrl,
@@ -130,20 +172,27 @@ import {
   buildAllyMemberPayUri,
   clearExternalAppLaunchWindow,
   endBackgroundPickerActivity,
+  buildAlliesTreasurerCommandUri,
   isAllyMemberApkConfigured,
   isWithinExternalAppLaunchWindow,
   markExternalAppLaunchWindow,
   sanitizeProfilePictureUrl,
   shortenExternalAppLaunchGrace,
+  computeNoticeRecipientUids,
 } from './portalService';
 import {
+  AssistedUssdProvider,
   assistedUssdPaymentProvider,
+  DarajaStkProvider,
   darajaStkPaymentProvider,
   detectUntrustedBrowserPaymentQueryOverrides,
   getActivePaymentProvider,
+  PAYMENT_AWAITING_PIN_MESSAGE,
+  PAYMENT_AWAITING_SMS_MESSAGE,
   PAYMENT_PREPARATION_TIMEOUT_MS,
   PAYMENT_PREPARING_MESSAGE,
   resolvePaymentPreparationDisplay,
+  resolveStandardPaymentRequestDisplay,
   validateAuthoritativePaymentInitiation,
 } from './paymentProviders';
 import {
@@ -3868,7 +3917,8 @@ test('2027–2028 Approved Fortnightly Calendar: 33 sequenced agendas (27 + 6 ad
     assert.equal(matchedSlot.meetingNumber, rec.suggestedMeetingNumber);
   }
 
-  // Approved Mondays are active every 14 days; off-week Mondays (including 2027-12-27 between Dec 20 and Jan 3) are suppressed
+  // Pre-launch Mondays without explicit meeting are suppressed; approved Mondays are active every 14 days from 2027-01-04
+  assert.equal(isScheduledMeetingMonday('2026-12-28', []), false);
   assert.equal(isScheduledMeetingMonday('2027-01-04', []), true);
   assert.equal(isScheduledMeetingMonday('2027-01-11', []), false);
   assert.equal(isScheduledMeetingMonday('2027-12-20', []), true);
@@ -4508,17 +4558,26 @@ test('Payment Overlay Integration: translucent deep-link contract, authoritative
   assert.equal(cancelledState.stage, 'cancelled');
   assert.equal(cancelledState.showRetry, true);
 
+  assert.equal(receivedState.stageLabel, 'Payment request received');
+  assert.equal(preparingState.stageLabel, 'Payment preparation started');
+  assert.equal(waitingPinState.stageLabel, 'Waiting for M-Pesa confirmation');
+  assert.equal(ussdConfirmedNotLedgerPaid.stageLabel, 'Payment confirmed');
+  assert.equal(timedOutState.stageLabel, 'Preparation timed out');
+  assert.equal(cancelledState.stageLabel, 'Payment cancelled');
+
   const failedState = resolvePaymentPreparationDisplay({
     status: 'initiated',
     ussdStatus: 'failed',
   });
   assert.equal(failedState.stage, 'failed');
+  assert.equal(failedState.stageLabel, 'Payment failed');
   assert.equal(failedState.showRetry, true);
 
   const ledgerVerifiedState = resolvePaymentPreparationDisplay({
     status: 'verified',
     ussdStatus: 'payment_confirmed',
   });
+  assert.equal(ledgerVerifiedState.stageLabel, 'Payment confirmed & verified');
   assert.equal(ledgerVerifiedState.isLedgerVerified, true);
 
   // 4. Provider-agnostic adapter contract + security rules matrix checks
@@ -6743,13 +6802,25 @@ test('Success Allies Connect: Google-Meet lifecycle, pre-start lock, 50-60m blin
   assert.equal(autoEarlyGate.allowed, false);
   assert.equal(autoEarlyGate.reason, 'before_start');
 
-  const manualEarlyGate = evaluateConnectMeetingJoinWindow({
-    title: 'Secretary Instant Meeting',
-    description: 'Manual secretary-created link.',
+  // Scheduled 9:00 PM / 9:10 PM links also lock strictly until 9:00 PM EAT; ad-hoc non-9PM links open anytime!
+  const scheduledNineTenGate = evaluateConnectMeetingJoinWindow({
+    title: 'Scheduled 9:10 PM Sitting',
+    description: 'Manual secretary-created 9:10 PM sitting.',
     status: 'scheduled',
     scheduledDate: '2026-12-28',
     startTime: '21:10',
-    nowMs: staleNowMs, // Open anytime regardless of startTime
+    nowMs: staleNowMs, // Before 2026-12-28 21:00 EAT
+  });
+  assert.equal(scheduledNineTenGate.allowed, false);
+  assert.equal(scheduledNineTenGate.reason, 'before_start');
+
+  const manualEarlyGate = evaluateConnectMeetingJoinWindow({
+    title: 'Secretary Instant Meeting',
+    description: 'Manual secretary-created ad-hoc link.',
+    status: 'scheduled',
+    scheduledDate: '2026-12-28',
+    startTime: '14:00',
+    nowMs: staleNowMs,
   });
   assert.equal(manualEarlyGate.allowed, true);
   assert.equal(manualEarlyGate.reason, 'open');
@@ -6798,7 +6869,7 @@ test('Success Allies Connect: Google-Meet lifecycle, pre-start lock, 50-60m blin
         title: 'Secretary Manual Sitting',
         description: 'Created manually by secretary for immediate use.',
         scheduledDate: '2026-12-28',
-        startTime: '21:10',
+        startTime: '14:00',
         expectedDurationMinutes: 60,
         status: 'scheduled',
         admissionMode: 'approved_members',
@@ -7097,10 +7168,11 @@ test('Incoming Agendas (2027-01-04 onward) catalog, search, and day agenda resol
       },
     ],
   });
-  assert.ok(searchJan4.some((i) => i.source === 'connect_room' && i.meetingNumber === 'SA-2027-01'));
-  assert.ok(
-    searchJan4.some((i) => i.source === 'stored_2027_roadmap' && i.meetingNumber === 'SA-2027-01')
-  );
+  const jan4Entries = searchJan4.filter((i) => i.date === '2027-01-04');
+  assert.equal(jan4Entries.length, 1);
+  assert.equal(jan4Entries[0].source, 'connect_room');
+  assert.equal(jan4Entries[0].meetingNumber, 'SA-2027-01');
+  assert.ok(jan4Entries[0].agendaPoints.length > 0);
 });
 
 test('SAVA speaker identification formats and extracts member codes (SA001, SA002, SA003) and prayer leaders', () => {
@@ -7473,7 +7545,7 @@ test('AllyMember USSD (*254*26# and #2026#): profile sync, anniversary gate, fix
   assert.equal(preSummary.activeLoan.hasDueLoan, false);
   assert.equal(preSummary.activeLoan.loanBalance, 0);
   assert.ok(Array.isArray(preSummary.activeLoan.loanHistory));
-  assert.deepEqual(preSummary.ussdCodes, ['*254*26#', '#2026#']);
+  assert.deepEqual(preSummary.ussdCodes, ['202626', '#2026#']);
   assert.equal(
     computeUssdSummarySignature(preSummary),
     computeUssdSummarySignature({ ...preSummary })
@@ -7550,12 +7622,13 @@ test('AllyMember USSD (*254*26# and #2026#): profile sync, anniversary gate, fix
     memberUid: member.uid,
     memberName: member.displayName,
     category: 'Weekly Contribution',
-    ussdCode: '*254*26#',
+    ussdCode: '202626',
   });
   assert.equal(weeklyDefault.ok, true);
   if (weeklyDefault.ok) {
     assert.equal(weeklyDefault.payload.amountKes, 200);
     assert.equal(weeklyDefault.payload.isCustomAmount, false);
+    assert.equal(weeklyDefault.payload.ussdCode, '202626');
   }
 
   const weeklyCustom = validateUssdPaymentSubmission({
@@ -7700,11 +7773,1612 @@ test('AllyMember USSD (*254*26# and #2026#): profile sync, anniversary gate, fix
   assert.ok(rulesSrc.includes('timestamp.date(2027, 10, 26)'));
   assert.ok(rulesSrc.includes("data.category != 'Inattendance Penalty Fee' || data.amountKes == 100"));
   assert.ok(rulesSrc.includes("data.category != 'Late Penalty Fee' || data.amountKes == 50"));
+  assert.ok(rulesSrc.includes("data.ussdCode in ['202626', '#2026#', '*254*26#']"));
   assert.ok(rulesSrc.includes('match /{path=**}/ussdTransactions/{txId}'));
   assert.ok(rulesSrc.includes('match /{path=**}/ussdLoanRequests/{reqId}'));
 
   const serverSrc = readFileSync(resolve(process.cwd(), 'server.ts'), 'utf-8');
   assert.ok(serverSrc.includes("app.use('/api/ussd', createUssdRouter());"));
+});
+
+test('SAVA AI Loans System: Gemini free-tier structured behaviour clamping, /api/credit/allymember-sync auth, and live portal sync', async () => {
+  const {
+    buildDeterministicBehaviourAnalysis,
+    clampGeminiBehaviourOutput,
+    createCreditRouter,
+  } = await import('../../server/creditRoutes');
+
+  const cfg = {
+    ...DEFAULT_GROUP_CONFIG,
+    groupStartDate: '2026-10-26',
+    loanActivationDateIso: '2027-10-26',
+    updatedByUid: 'u_admin',
+    updatedByName: 'Admin',
+  };
+  const base = assessMemberLoanCapacity({
+    member: { uid: 'u_ai_01', displayName: 'Mercy Njeri', joinedDate: '2026-10-26' },
+    groupConfig: cfg,
+    transactions: [
+      {
+        id: 'tx_ai_1',
+        memberUid: 'u_ai_01',
+        memberName: 'Mercy Njeri',
+        transactionDate: '2026-12-20',
+        type: 'contribution_savings',
+        direction: 'credit',
+        fundCategory: 'individual_savings',
+        amountKes: 4000,
+        referenceNumber: 'AI01',
+        receiptNumber: 'SA-AI-01',
+        description: 'Savings',
+        manualEntryNotice: '',
+        status: 'posted',
+        reversalOfId: '',
+        actorUid: 'u_t',
+        actorName: 'Treasurer',
+      },
+      {
+        id: 'tx_ai_2',
+        memberUid: 'u_ai_01',
+        memberName: 'Mercy Njeri',
+        transactionDate: '2026-12-20',
+        type: 'mshwari_deposit',
+        direction: 'credit',
+        fundCategory: 'mshwari_holding',
+        amountKes: 20000,
+        referenceNumber: 'POOL01',
+        receiptNumber: 'SA-POOL-01',
+        description: 'Pool',
+        manualEntryNotice: '',
+        status: 'posted',
+        reversalOfId: '',
+        actorUid: 'u_t',
+        actorName: 'Treasurer',
+      },
+    ],
+    contributions: [],
+    loans: [],
+    repayments: [],
+    asOfDateIso: '2027-06-15',
+  });
+
+  const preRating = computeSavaSixMonthSmsLoanRating({
+    baseAssessment: base,
+    smsAssessment: {
+      userId: 'u_ai_01',
+      consentGranted: true,
+      cashflowStabilityScore: 80,
+      mpesaMonthlyInflowKes: 20000,
+      monthlyObligationsKes: 3000,
+      fulizaUsageCount6m: 12,
+      fulizaRepaidOnTimeRatio: 100,
+      hustlerFundRepaymentScore: 90,
+      bankCashflowConsistencyScore: 80,
+      smsMonthsWithData: 6,
+      smsTransactionCount6m: 42,
+    },
+    groupConfig: cfg,
+    asOfDateIso: '2027-06-15',
+  });
+  assert.equal(preRating.loanDisbursementEnabled, false);
+  assert.equal(preRating.currentAvailableLoanLimitKes, 0);
+
+  const det = buildDeterministicBehaviourAnalysis({
+    memberName: 'Mercy Njeri',
+    rating: preRating,
+    verifiedSavingsKes: 4000,
+    language: 'en',
+  });
+  assert.equal(det.currentAvailableLoanLimitKes, 0);
+  assert.equal(det.analysisSource, 'deterministic_fallback');
+  assert.ok(det.behaviouralSignals.length > 0);
+  assert.ok(det.sixMonthActionPlan.length > 0);
+
+  // Even if Gemini attempts to suggest a huge limit (e.g. KES 999,999), clamping MUST enforce <= future cap & 0 pre-unlock
+  const clamped = clampGeminiBehaviourOutput({
+    rawJson: {
+      explanation: 'Mercy has strong savings consistency and timely repayments across her 6-month history.',
+      paymentBehaviourProfile: 'Consistent Saver & Repayer',
+      riskLevel: 'Low',
+      recommendedMaxPostUnlockKes: 999999,
+      safeMonthlyInstallmentKes: 999999,
+      multiplierRationale: 'Strong verified savings and clean repayment record.',
+      behaviouralSignals: ['Consistent weekly savings', '100% Fuliza on-time clearance'],
+      sixMonthActionPlan: ['Continue weekly KSh 200 deposits'],
+    },
+    fallback: det,
+    rating: preRating,
+    model: 'gemini-helium',
+  });
+  assert.equal(clamped.currentAvailableLoanLimitKes, 0);
+  assert.ok(clamped.recommendedMaxPostUnlockKes <= preRating.futureEstimatedLoanEligibilityKes);
+  assert.equal(clamped.analysisSource, 'gemini_live');
+  assert.equal(clamped.model, 'gemini-helium');
+
+  // Verify /api/credit/allymember-sync requires Bearer auth
+  const app = express();
+  app.use('/api/credit', createCreditRouter());
+  const srv = await new Promise<ReturnType<typeof app.listen>>((res) => {
+    const s = app.listen(0, () => res(s));
+  });
+  try {
+    const addr = srv.address() as { port: number };
+    const r = await fetch(`http://127.0.0.1:${addr.port}/api/credit/allymember-sync`, {
+      method: 'POST',
+    });
+    assert.equal(r.status, 401);
+  } finally {
+    await new Promise<void>((res) => srv.close(() => res()));
+  }
+
+  // Verify free-tier models, structured JSON schema, and real-time portal wiring
+  const creditRoutesSrc = readFileSync(resolve(process.cwd(), 'server/creditRoutes.ts'), 'utf-8');
+  assert.ok(creditRoutesSrc.includes("['gemini-helium', 'gemini-3.5-flash-lite']"));
+  assert.ok(creditRoutesSrc.includes("mime_type: 'application/json'"));
+  assert.ok(creditRoutesSrc.includes('store: false'));
+  assert.ok(!creditRoutesSrc.includes('gemini-4-neon'));
+  assert.ok(!creditRoutesSrc.includes('gemini-4-carbon'));
+
+  const memberWsSrc = readFileSync(resolve(process.cwd(), 'src/components/MemberWorkspace.tsx'), 'utf-8');
+  assert.ok(memberWsSrc.includes('subscribeOwnPrivateLoanAssessment'));
+  assert.ok(memberWsSrc.includes('6-Month Behaviour Signals'));
+});
+
+test('Connect Meeting Continuity: Kiswahili/Sheng prayer detection, trilingual SAVA minutes prompt, and PiP mic shortcut', () => {
+  const insights = extractMeetingInsightsFromTranscript(
+    [
+      '[21:10:00 EAT] [SA001] Alice Wambui: Watu wangu tuanze na maombi ya kufungua.',
+      '[21:15:00 EAT] [SA002] Brian Otieno: Na-second hiyo proposal ya weekly KSh 200.',
+      '[21:58:00 EAT] [SA003] Carol Achieng: Tufunge na maombi ya kufunga.',
+    ].join('\n'),
+    [
+      { memberCode: 'SA001', displayName: 'Alice Wambui' },
+      { memberCode: 'SA002', displayName: 'Brian Otieno' },
+      { memberCode: 'SA003', displayName: 'Carol Achieng' },
+    ]
+  );
+  assert.equal(insights.openingPrayerBy, 'Alice Wambui');
+  assert.equal(insights.closingPrayerBy, 'Carol Achieng');
+
+  const connectRoutesSrc = readFileSync(resolve(process.cwd(), 'server/connectRoutes.ts'), 'utf-8');
+  assert.ok(connectRoutesSrc.includes('English, Kiswahili, Kenyan Sheng'));
+
+  const pipUri = buildAllyMemberPipUri({
+    roomId: 'sa-2027-01-04',
+    uid: 'u1',
+    role: 'chairperson',
+    name: 'Alice Wambui',
+    presenterName: 'Brian Otieno',
+    presenterRole: 'member',
+    audioEnabled: true,
+    joinUrl: 'https://success-allies-2026-za.web.app/#connect/sa-2027-01-04',
+  });
+  const parsed = new URL(pipUri);
+  assert.equal(parsed.searchParams.get('pipMicShortcut'), 'true');
+  assert.equal(parsed.searchParams.get('micToggleAction'), 'toggle_mic');
+  assert.equal(parsed.searchParams.get('silentMonitor'), 'true');
+  assert.equal(parsed.searchParams.get('closeAction'), 'dismiss_pip_only');
+});
+
+test('SAVA Guided Payment Flow: asks category, weekly KSh 200 vs customize, locks fixed penalties, and triggers AllyMember *334#', () => {
+  const cfg = {
+    weeklyContributionKes: 200,
+    latePenaltyKes: 50,
+    absencePenaltyKes: 100,
+  } as GroupConfig;
+
+  // 1. Generic "I want to pay via SAVA" must ask category first (no auto-dial)
+  const step1 = evaluateSavaPaymentEntry({
+    query: 'I want to pay via SAVA',
+    groupConfig: cfg,
+    netFinesOwedKes: 0,
+    outstandingLoanKes: 0,
+  });
+  assert.equal(step1.kind, 'ask_category');
+
+  // 2. Selecting "Weekly Contribution" asks KSh 200 vs Customize
+  const step2 = advanceSavaPaymentGuide(step1.guide, 'Weekly Contribution');
+  assert.equal(step2.kind, 'ask_weekly_choice');
+
+  // 3. Replying "Customize" prompts user to enter custom amount
+  const step3 = advanceSavaPaymentGuide(step2.guide, 'Customize');
+  assert.equal(step3.kind, 'ask_weekly_custom_amount');
+
+  // 4. Entering "500" resolves ready for AllyMember *334#
+  const step4 = advanceSavaPaymentGuide(step3.guide, '500');
+  assert.equal(step4.kind, 'ready');
+  assert.equal(step4.category, 'contribution');
+  assert.equal(step4.amountKes, 500);
+  assert.equal(step4.immediateAllowed, true);
+
+  // 5. Replying "200" / standard to weekly choice resolves KSh 200
+  const standardReply = advanceSavaPaymentGuide(step2.guide, '200');
+  assert.equal(standardReply.kind, 'ready');
+  assert.equal(standardReply.amountKes, 200);
+
+  // 6. Direct "I want to pay weekly contribution" without amount still asks KSh 200 vs Customize
+  const directWeeklyNoAmt = evaluateSavaPaymentEntry({
+    query: 'I want to pay weekly contribution',
+    groupConfig: cfg,
+    netFinesOwedKes: 0,
+    outstandingLoanKes: 0,
+  });
+  assert.equal(directWeeklyNoAmt.kind, 'ask_weekly_choice');
+
+  // 7. Direct "Pay weekly contribution 350" triggers immediately
+  const directWeeklyAmt = evaluateSavaPaymentEntry({
+    query: 'Pay weekly contribution 350',
+    groupConfig: cfg,
+    netFinesOwedKes: 0,
+    outstandingLoanKes: 0,
+  });
+  assert.equal(directWeeklyAmt.kind, 'ready');
+  assert.equal(directWeeklyAmt.amountKes, 350);
+  assert.equal(directWeeklyAmt.immediateAllowed, true);
+
+  // 8. Penalties cannot be customized (must stay fixed at KSh 50 / KSh 100)
+  const customPenaltyAttempt = evaluateSavaPaymentEntry({
+    query: 'Pay penalty 25',
+    groupConfig: cfg,
+    netFinesOwedKes: 0,
+    outstandingLoanKes: 0,
+  });
+  assert.equal(customPenaltyAttempt.kind, 'ask_penalty_type');
+
+  const latePenalty = evaluateSavaPaymentEntry({
+    query: 'Pay late penalty',
+    groupConfig: cfg,
+    netFinesOwedKes: 0,
+    outstandingLoanKes: 0,
+  });
+  assert.equal(latePenalty.kind, 'ready');
+  assert.equal(latePenalty.category, 'fine');
+  assert.equal(latePenalty.amountKes, 50);
+
+  const absencePenalty = evaluateSavaPaymentEntry({
+    query: 'Pay absence penalty',
+    groupConfig: cfg,
+    netFinesOwedKes: 0,
+    outstandingLoanKes: 0,
+  });
+  assert.equal(absencePenalty.kind, 'ready');
+  assert.equal(absencePenalty.category, 'fine');
+  assert.equal(absencePenalty.amountKes, 100);
+
+  // 9. Lookup questions are never hijacked
+  const lookup = evaluateSavaPaymentEntry({
+    query: 'Who has not paid this week?',
+    groupConfig: cfg,
+    netFinesOwedKes: 0,
+    outstandingLoanKes: 0,
+  });
+  assert.equal(lookup.kind, 'none');
+
+  // 10. Cancel cleanly exits the guided flow
+  const cancelled = advanceSavaPaymentGuide(step2.guide, 'cancel');
+  assert.equal(cancelled.kind, 'cancelled');
+
+  // 11. SavaChatbot UI locks fine amount inputs and renders guided payment buttons
+  const savaSrc = readFileSync(resolve(process.cwd(), 'src/components/SavaChatbot.tsx'), 'utf-8');
+  assert.ok(savaSrc.includes("readOnly={draft.category === 'fine'}"));
+  assert.ok(savaSrc.includes('Fixed penalty fee — cannot be customized.'));
+  assert.ok(savaSrc.includes('Customize Amount'));
+  assert.ok(savaSrc.includes('evaluateSavaPaymentEntry'));
+  assert.ok(savaSrc.includes('advanceSavaPaymentGuide'));
+});
+
+test('AllyMember Translucent Native Host Bridge & Website Controller Sync', () => {
+  const meetUri = buildAllyMemberNativeHostUri({
+    meetingId: 'sa-2027-01-04-meet',
+    meetingTitle: 'Fortnightly Sitting #1',
+    roomName: 'sa-2027-01-04-meet',
+    joinUrl: 'https://success-allies-2026-za.web.app/#connect/sa-2027-01-04-meet',
+    memberUid: 'u1',
+    memberCode: 'SA001',
+    memberName: 'Alice Wambui',
+    role: 'chairperson',
+    audioEnabled: true,
+    audioOnly: false,
+    canScreenShare: true,
+    savaConsent: true,
+    savaActive: true,
+  });
+  const parsed = new URL(meetUri);
+  assert.equal(parsed.protocol, 'allymember:');
+  assert.equal(parsed.hostname, 'meet');
+  assert.equal(parsed.searchParams.get('companionRole'), 'ally_member_native');
+  assert.equal(parsed.searchParams.get('overlay'), 'translucent');
+  assert.equal(parsed.searchParams.get('keepWebsiteOpen'), 'true');
+  assert.equal(parsed.searchParams.get('controllerMode'), 'website');
+  assert.equal(parsed.searchParams.get('suppressBrowserDuplicateAudio'), 'true');
+  assert.equal(parsed.searchParams.get('savaLangs'), 'en-KE,sw-KE');
+  assert.equal(parsed.searchParams.get('screenLockKeepAlive'), 'true');
+  assert.equal(parsed.searchParams.get('pipOnBackground'), 'true');
+  assert.equal(parsed.searchParams.get('closeAction'), 'dismiss_pip_only');
+
+  const liveRoomSrc = readFileSync(resolve(process.cwd(), 'src/components/connect/ConnectLiveRoom.tsx'), 'utf-8');
+  assert.ok(liveRoomSrc.includes('openAllyMemberNativeHostBridge'));
+  assert.ok(liveRoomSrc.includes("type: 'companion_control'"));
+  assert.ok(liveRoomSrc.includes("micOwnership.owner === 'ally_member'"));
+  assert.ok(liveRoomSrc.includes('leaveConnectMeetingApi(meeting.meetingId, true, true)'));
+
+  const connectRoutesSrc = readFileSync(resolve(process.cwd(), 'server/connectRoutes.ts'), 'utf-8');
+  assert.ok(connectRoutesSrc.includes('passiveDisconnect'));
+  assert.ok(connectRoutesSrc.includes('companionStillInRoom'));
+});
+
+test('Standardized Payment Requests (payment_requests & config/payment): status lifecycle, fixed penalties, loan bounds, and security rules', () => {
+  // 1. Class-based modular provider pattern (AssistedUssdProvider -> DarajaStkProvider)
+  const ussdProvider = new AssistedUssdProvider();
+  const darajaProvider = new DarajaStkProvider();
+  assert.equal(ussdProvider.id, 'assisted_ussd_ally_member');
+  assert.equal(ussdProvider.isConfigured, true);
+  assert.equal(darajaProvider.id, 'safaricom_daraja_stk');
+  assert.equal(darajaProvider.isConfigured, false);
+  assert.equal(darajaProvider.capabilities.supportsServerStkPush, true);
+
+  // 2. Authoritative validation: fixed penalties, loan bounds, and protected treasurer phone
+  assert.throws(() =>
+    validateAuthoritativePaymentInitiation({
+      memberUid: 'm_std_1',
+      memberName: 'Brian Otieno',
+      category: 'fine',
+      standardCategory: 'Inattendance Penalty Fee',
+      requestedAmountKes: 50,
+      configuredTreasurerPhone: OFFICIAL_TREASURER_PHONE,
+      requestedTreasurerPhone: OFFICIAL_TREASURER_PHONE,
+    })
+  );
+  assert.throws(() =>
+    validateAuthoritativePaymentInitiation({
+      memberUid: 'm_std_1',
+      memberName: 'Brian Otieno',
+      category: 'fine',
+      standardCategory: 'Late Penalty Fee',
+      requestedAmountKes: 100,
+      configuredTreasurerPhone: OFFICIAL_TREASURER_PHONE,
+      requestedTreasurerPhone: OFFICIAL_TREASURER_PHONE,
+    })
+  );
+  assert.throws(() =>
+    validateAuthoritativePaymentInitiation({
+      memberUid: 'm_std_1',
+      memberName: 'Brian Otieno',
+      category: 'loan_repayment',
+      standardCategory: 'Partial Loan Repayment',
+      requestedAmountKes: 1200,
+      outstandingLoanBalanceKes: 800,
+      configuredTreasurerPhone: OFFICIAL_TREASURER_PHONE,
+      requestedTreasurerPhone: OFFICIAL_TREASURER_PHONE,
+    })
+  );
+  const fullLoan = validateAuthoritativePaymentInitiation({
+    memberUid: 'm_std_1',
+    memberName: 'Brian Otieno',
+    category: 'loan_repayment',
+    standardCategory: 'Full Loan Repayment',
+    requestedAmountKes: 800,
+    outstandingLoanBalanceKes: 800,
+    configuredTreasurerPhone: OFFICIAL_TREASURER_PHONE,
+    requestedTreasurerPhone: OFFICIAL_TREASURER_PHONE,
+  });
+  assert.equal(fullLoan.standardCategory, 'Full Loan Repayment');
+  assert.equal(fullLoan.amountKes, 800);
+  assert.equal(fullLoan.treasurerPhone, OFFICIAL_TREASURER_PHONE);
+
+  // 3. Exact UX messages for every standardized payment_requests/{requestId} lifecycle status
+  const baseMs = Date.parse('2027-02-01T09:00:00.000Z');
+  for (const s of ['pending_device', 'received', 'preparing'] as const) {
+    const d = resolveStandardPaymentRequestDisplay({
+      status: s,
+      createdAtMs: baseMs,
+      nowMs: baseMs + 5000,
+    });
+    assert.equal(d.headline, PAYMENT_PREPARING_MESSAGE);
+    assert.equal(d.isPreparing, true);
+    assert.equal(d.isLedgerVerified, false);
+  }
+
+  const pinDisplay = resolveStandardPaymentRequestDisplay({
+    status: 'awaiting_pin',
+    createdAtMs: baseMs,
+    nowMs: baseMs + 15000,
+  });
+  assert.equal(pinDisplay.headline, PAYMENT_AWAITING_PIN_MESSAGE);
+  assert.equal(pinDisplay.isLedgerVerified, false);
+
+  const smsWaitDisplay = resolveStandardPaymentRequestDisplay({
+    status: 'awaiting_sms_verification',
+    createdAtMs: baseMs,
+    nowMs: baseMs + 35000,
+  });
+  assert.equal(smsWaitDisplay.headline, PAYMENT_AWAITING_SMS_MESSAGE);
+  assert.equal(smsWaitDisplay.isLedgerVerified, false);
+
+  const confirmedDisplay = resolveStandardPaymentRequestDisplay({
+    status: 'confirmed',
+    createdAtMs: baseMs,
+    nowMs: baseMs + 45000,
+  });
+  assert.equal(confirmedDisplay.isLedgerVerified, true);
+
+  const timedOutDisplay = resolveStandardPaymentRequestDisplay({
+    status: 'pending_device',
+    createdAtMs: baseMs,
+    nowMs: baseMs + PAYMENT_PREPARATION_TIMEOUT_MS + 500,
+  });
+  assert.equal(timedOutDisplay.stage, 'timed_out');
+  assert.equal(timedOutDisplay.showRetry, true);
+
+  const cancelledDisplay = resolveStandardPaymentRequestDisplay({ status: 'cancelled' });
+  assert.equal(cancelledDisplay.stage, 'cancelled');
+  assert.equal(cancelledDisplay.showRetry, true);
+
+  const failedDisplay = resolveStandardPaymentRequestDisplay({ status: 'failed' });
+  assert.equal(failedDisplay.stage, 'failed');
+  assert.equal(failedDisplay.showRetry, true);
+
+  // 4. Verify firestore.rules enforces config/payment & payment_requests contract
+  const rulesSrc = readFileSync(resolve(process.cwd(), 'firestore.rules'), 'utf-8');
+  assert.ok(rulesSrc.includes('match /config/{configId}'));
+  assert.ok(rulesSrc.includes('match /payment_requests/{requestId}'));
+  assert.ok(rulesSrc.includes("data.category != 'Inattendance Penalty Fee' || data.amount == 100"));
+  assert.ok(rulesSrc.includes("data.category != 'Late Penalty Fee' || data.amount == 50"));
+  assert.ok(rulesSrc.includes('isAuthorizedStandardTreasurerPhone(incoming().treasurerPhone)'));
+});
+
+test('Reversal Requests: enforces mandatory 150-char reason, rejects empty/overlong input, and blocks duplicate requests', () => {
+  assert.equal(validateReversalReason('').valid, false);
+  assert.equal(validateReversalReason('   ').valid, false);
+  assert.equal(validateReversalReason('x'.repeat(REVERSAL_REASON_MAX_LEN + 1)).valid, false);
+  const ok = validateReversalReason('Paid twice by mistake');
+  assert.equal(ok.valid, true);
+  assert.equal(ok.length, 'Paid twice by mistake'.length);
+
+  const existing = [
+    {
+      reversalId: 'REV-1',
+      memberUid: 'm1',
+      memberName: 'Alice',
+      memberCode: 'SA-001',
+      originalEntityType: 'contribution' as const,
+      originalEntityId: 'c_1',
+      originalTxRef: 'UAF111',
+      originalAmountKes: 200,
+      originalCategory: 'Weekly Contribution',
+      originalDate: '2027-01-11',
+      reason: 'Duplicate payment',
+      status: 'PENDING' as const,
+      treasurerDecision: makeEmptyDecision(),
+      chairpersonDecision: makeEmptyDecision(),
+      rejectionReason: '',
+      authorizationId: '',
+      commandId: '',
+      linkedRefundTxId: '',
+      refundMpesaCode: '',
+      refundRecipientPhone: '',
+      failureReason: '',
+      decisionHistorySummary: '',
+    },
+  ];
+  assert.equal(hasDuplicatePendingReversal(existing, 'contribution', 'c_1'), true);
+  assert.equal(hasDuplicatePendingReversal(existing, 'contribution', 'c_2'), false);
+  assert.equal(
+    hasDuplicatePendingReversal([{ ...existing[0], status: 'REJECTED' }], 'contribution', 'c_1'),
+    false
+  );
+});
+
+test('Treasury Command Queue: enforces dual Chairperson+Secretary approval, distinct approvers, expiry, and cancellation guards', () => {
+  const futureIso = new Date(Date.now() + 3600 * 1000).toISOString();
+  const pastIso = new Date(Date.now() - 3600 * 1000).toISOString();
+
+  const baseCmd = {
+    commandId: 'CMD-1',
+    commandType: 'WITHDRAW_FROM_MSHWARI' as const,
+    status: 'APPROVED' as const,
+    amountKes: 5000,
+    recipientUid: '',
+    recipientName: 'GROUP',
+    recipientPhone: '',
+    purpose: 'Group investment',
+    authorizationId: 'AUTH-W-1',
+    requestedByUid: 'treas_1',
+    requestedByName: 'Treasurer',
+    requestedByRole: 'treasurer',
+    chairpersonDecision: makeEmptyDecision(),
+    secretaryDecision: makeEmptyDecision(),
+    requiresDualApproval: true,
+    expiresAtIso: futureIso,
+    deviceAckAtIso: '',
+    deviceIdLabel: '',
+    verifiedMpesaCode: '',
+    reportedBalanceKes: 0,
+    linkedEntityType: '',
+    linkedEntityId: '',
+    linkedBatchId: '',
+    linkedTxId: '',
+    failureReason: '',
+    reviewNote: '',
+  };
+
+  // Missing dual approval -> blocked
+  assert.equal(canExecuteTreasuryCommand(baseCmd).allowed, false);
+
+  // Same account approving both -> blocked
+  assert.equal(
+    canExecuteTreasuryCommand({
+      ...baseCmd,
+      chairpersonDecision: { status: 'approved', uid: 'admin_1', name: 'A', role: 'admin', note: '', decidedAtIso: futureIso },
+      secretaryDecision: { status: 'approved', uid: 'admin_1', name: 'A', role: 'admin', note: '', decidedAtIso: futureIso },
+    }).allowed,
+    false
+  );
+
+  // Expired -> blocked even with dual approval
+  const dualApproved = {
+    ...baseCmd,
+    chairpersonDecision: { status: 'approved' as const, uid: 'chair_1', name: 'Chair', role: 'chairperson', note: '', decidedAtIso: futureIso },
+    secretaryDecision: { status: 'approved' as const, uid: 'sec_1', name: 'Sec', role: 'secretary', note: '', decidedAtIso: futureIso },
+  };
+  assert.equal(canExecuteTreasuryCommand({ ...dualApproved, expiresAtIso: pastIso }).allowed, false);
+  assert.equal(canExecuteTreasuryCommand({ ...dualApproved, status: 'CANCELLED' }).allowed, false);
+  assert.equal(canExecuteTreasuryCommand(dualApproved).allowed, true);
+});
+
+test('Disbursement Centre: splits savings equally with caps and locks ordinary loans before 2027-10-26', () => {
+  const splits = splitEqualSavingsDistribution(1000, [
+    { memberUid: 'u1', eligibleSavingsKes: 500 },
+    { memberUid: 'u2', eligibleSavingsKes: 200 },
+    { memberUid: 'u3', eligibleSavingsKes: 500 },
+  ]);
+  assert.equal(splits[0].amountKes, 333.34);
+  assert.equal(splits[1].amountKes, 200); // capped at eligible savings
+  assert.equal(splits[2].amountKes, 333.33);
+
+  const locked = isLoanDisbursementWindowOpen(undefined, '2027-10-25');
+  assert.equal(locked.open, false);
+  assert.equal(locked.activationDateIso, '2027-10-26');
+
+  const unlocked = isLoanDisbursementWindowOpen(undefined, '2027-10-26');
+  assert.equal(unlocked.open, true);
+});
+
+test('Financial Reconciliation Engine & Ledger Categorization: detects unverified, balanced, and discrepancy states without mutating ledger', () => {
+  const nowIso = new Date().toISOString();
+  const staleIso = new Date(Date.now() - 30 * 3600 * 1000).toISOString();
+  assert.equal(isTreasuryBalanceStale(undefined), true);
+  assert.equal(
+    isTreasuryBalanceStale({
+      accountId: 'mpesa_main',
+      accountLabel: 'M-Pesa',
+      confirmedBalanceKes: 100,
+      hasConfirmedBalance: true,
+      source: 'SMS',
+      lastConfirmedAtIso: staleIso,
+      confirmedByUid: 't1',
+      confirmedByName: 'T',
+      lastInquiryStatus: 'confirmed',
+      lastWarning: '',
+      lastCommandId: '',
+      lastMpesaCode: '',
+    }),
+    true
+  );
+
+  const tx = [
+    {
+      id: 't1',
+      memberUid: 'm1',
+      memberName: 'Alice',
+      transactionDate: '2027-01-11',
+      type: 'contribution_savings' as const,
+      direction: 'credit' as const,
+      fundCategory: 'individual_savings' as const,
+      amountKes: 150,
+      referenceNumber: 'UAF1',
+      receiptNumber: 'SA-1',
+      description: 'Savings',
+      manualEntryNotice: '',
+      status: 'posted' as const,
+      reversalOfId: '',
+      actorUid: 't',
+      actorName: 'T',
+    },
+    {
+      id: 't2',
+      memberUid: 'm1',
+      memberName: 'Alice',
+      transactionDate: '2027-01-11',
+      type: 'contribution_growth' as const,
+      direction: 'credit' as const,
+      fundCategory: 'group_growth' as const,
+      amountKes: 50,
+      referenceNumber: 'UAF1',
+      receiptNumber: 'SA-1',
+      description: 'Growth',
+      manualEntryNotice: '',
+      status: 'posted' as const,
+      reversalOfId: '',
+      actorUid: 't',
+      actorName: 'T',
+    },
+    {
+      id: 't3',
+      memberUid: 'm1',
+      memberName: 'Alice',
+      transactionDate: '2027-01-12',
+      type: 'reversal' as const,
+      direction: 'debit' as const,
+      fundCategory: 'individual_savings' as const,
+      amountKes: 50,
+      referenceNumber: 'UAF2',
+      receiptNumber: '',
+      description: 'Approved refund',
+      manualEntryNotice: '',
+      status: 'posted' as const,
+      reversalOfId: 't1',
+      actorUid: 't',
+      actorName: 'T',
+    },
+  ];
+
+  const buckets = categorizeTreasuryLedgers(tx);
+  assert.equal(buckets.memberSavingsMovements.length, 1);
+  assert.equal(buckets.mpesaMovements.length, 1);
+  assert.equal(buckets.refundMovements.length, 1);
+
+  const unverified = computeFinancialReconciliation({
+    transactions: tx,
+    contributions: [],
+    loans: [],
+    repayments: [],
+    treasuryAccounts: [],
+    reversalRequests: [],
+    disbursementItems: [],
+    treasuryCommands: [],
+    asOfDate: '2027-01-12',
+  });
+  assert.equal(unverified.status, 'UNVERIFIED_EXTERNAL');
+  assert.equal(unverified.expectedExternalTotalKes, 150);
+
+  const balanced = computeFinancialReconciliation({
+    transactions: tx,
+    contributions: [],
+    loans: [],
+    repayments: [],
+    treasuryAccounts: [
+      {
+        accountId: 'mpesa_main',
+        accountLabel: 'M-Pesa',
+        confirmedBalanceKes: 100,
+        hasConfirmedBalance: true,
+        source: 'SMS',
+        lastConfirmedAtIso: nowIso,
+        confirmedByUid: 't',
+        confirmedByName: 'T',
+        lastInquiryStatus: 'confirmed',
+        lastWarning: '',
+        lastCommandId: '',
+        lastMpesaCode: '',
+      },
+      {
+        accountId: 'mshwari_savings',
+        accountLabel: 'M-Shwari',
+        confirmedBalanceKes: 50,
+        hasConfirmedBalance: true,
+        source: 'Inquiry',
+        lastConfirmedAtIso: nowIso,
+        confirmedByUid: 't',
+        confirmedByName: 'T',
+        lastInquiryStatus: 'confirmed',
+        lastWarning: '',
+        lastCommandId: '',
+        lastMpesaCode: '',
+      },
+    ],
+    reversalRequests: [],
+    disbursementItems: [],
+    treasuryCommands: [],
+    asOfDate: '2027-01-12',
+  });
+  assert.equal(balanced.status, 'BALANCED');
+  assert.equal(balanced.differenceKes, 0);
+
+  const discrepancy = computeFinancialReconciliation({
+    transactions: tx,
+    contributions: [],
+    loans: [],
+    repayments: [],
+    treasuryAccounts: [
+      {
+        accountId: 'mpesa_main',
+        accountLabel: 'M-Pesa',
+        confirmedBalanceKes: 80,
+        hasConfirmedBalance: true,
+        source: 'SMS',
+        lastConfirmedAtIso: nowIso,
+        confirmedByUid: 't',
+        confirmedByName: 'T',
+        lastInquiryStatus: 'confirmed',
+        lastWarning: '',
+        lastCommandId: '',
+        lastMpesaCode: '',
+      },
+    ],
+    reversalRequests: [],
+    disbursementItems: [],
+    treasuryCommands: [],
+    asOfDate: '2027-01-12',
+  });
+  assert.equal(discrepancy.status, 'DISCREPANCY');
+  assert.equal(discrepancy.differenceKes, -70);
+
+  const snap = buildReconciliationSnapshotPayload(discrepancy, { uid: 't1', name: 'Treasurer' }, 'Check variance');
+  assert.equal(snap.status, 'DISCREPANCY');
+  assert.equal(snap.differenceKes, -70);
+
+  const memStatus = computeMemberFinancialStatus({
+    memberUid: 'm1',
+    transactions: tx,
+    contributions: [],
+    loans: [],
+    repayments: [],
+    attendance: [],
+    reversalRequests: [],
+    disbursementItems: [],
+  });
+  assert.equal(memStatus.currentSavingsBalanceKes, 100);
+});
+
+test('Firestore Security Rules: enforces all 6 comprehensive financial management collections and governance locks', () => {
+  const rulesSrc = readFileSync(resolve(process.cwd(), 'firestore.rules'), 'utf-8');
+  assert.ok(rulesSrc.includes('match /reversalRequests/{revId}'));
+  assert.ok(rulesSrc.includes('match /treasuryAccounts/{accId}'));
+  assert.ok(rulesSrc.includes('match /treasuryCommands/{cmdId}'));
+  assert.ok(rulesSrc.includes('match /disbursementBatches/{batchId}'));
+  assert.ok(rulesSrc.includes('match /disbursementItems/{itemId}'));
+  assert.ok(rulesSrc.includes('match /reconciliationSnapshots/{snapId}'));
+  assert.ok(rulesSrc.includes("reqStr(incoming(), 'reason', 1, 150)"));
+  assert.ok(rulesSrc.includes('existing().memberUid != request.auth.uid'));
+  assert.ok(rulesSrc.includes("existing().chairpersonDecision.status == 'approved'"));
+  assert.ok(rulesSrc.includes("existing().secretaryDecision.status == 'approved'"));
+  assert.ok(rulesSrc.includes('existing().chairpersonDecision.uid != existing().secretaryDecision.uid'));
+  assert.ok(rulesSrc.includes('timestamp.date(2027, 10, 26)'));
+});
+
+test('Connect links, 9 PM EAT gate, editable stored agendas, 1-minute disbursement pacing, and SAVA mic', () => {
+  // 1. Clickable Connect meeting URL extraction (both /meeting/{id} and ?connect={id})
+  assert.equal(
+    extractConnectMeetingIdFromText(
+      'Join now: https://success-allies-2026-za.web.app/meeting/sac_abc123456789'
+    ),
+    'sac_abc123456789'
+  );
+  assert.equal(
+    extractConnectMeetingIdFromText(
+      'Open room https://success-allies-2026-za.web.app/?connect=sac_xyz987654321'
+    ),
+    'sac_xyz987654321'
+  );
+  assert.equal(extractConnectMeetingIdFromSearch('?connect=sac_query123456'), 'sac_query123456');
+  assert.equal(extractConnectMeetingIdFromSearch('?meetingId=sac_mid987654'), 'sac_mid987654');
+
+  // 2. 9:00 PM EAT strict activation gate
+  const preGate = evaluateConnectMeetingJoinWindow({
+    title: 'Fortnightly Sitting',
+    description: 'Link for Monday',
+    status: 'scheduled',
+    scheduledDate: '2027-01-04',
+    startTime: '21:10',
+    nowMs: Date.UTC(2027, 0, 4, 17, 59, 59), // 20:59:59 EAT
+  });
+  assert.equal(preGate.allowed, false);
+  const atGate = evaluateConnectMeetingJoinWindow({
+    title: 'Fortnightly Sitting',
+    description: 'Link for Monday',
+    status: 'scheduled',
+    scheduledDate: '2027-01-04',
+    startTime: '21:10',
+    nowMs: Date.UTC(2027, 0, 4, 18, 0, 0), // 21:00:00 EAT
+  });
+  assert.equal(atGate.allowed, true);
+
+  // 3. Editable stored agendas merge overrides + custom additions cleanly
+  const firstBuiltIn = APPROVED_2027_MEETINGS[0];
+  const merged = mergeStoredAgendasWithDefaults(APPROVED_2027_MEETINGS, [
+    {
+      agendaId: 'AG_SA-2027-01',
+      meetingNumber: firstBuiltIn.meetingNumber,
+      date: firstBuiltIn.date,
+      startEatTime: '21:10 EAT',
+      title: 'Updated Founding Vision Sitting',
+      phaseLabel: firstBuiltIn.phaseLabel,
+      agendaPoints: ['Updated item 1', 'Updated item 2'],
+      expectedDecisionOutput: 'Ratify updated vision.',
+      isCustom: false,
+      updatedByUid: 'sec_1',
+      updatedByName: 'Secretary',
+    },
+    {
+      agendaId: 'AG_SA-CUST-01',
+      meetingNumber: 'SA-CUST-01',
+      date: '2027-01-11',
+      startEatTime: '21:10 EAT',
+      title: 'Special Budget Review',
+      phaseLabel: 'Custom Secretary Agenda',
+      agendaPoints: ['Review Q1 budget'],
+      expectedDecisionOutput: 'Approve Q1 plan.',
+      isCustom: true,
+      updatedByUid: 'sec_1',
+      updatedByName: 'Secretary',
+    },
+  ]);
+  assert.equal(merged.length, APPROVED_2027_MEETINGS.length + 1);
+  assert.equal(merged[0].title, 'Updated Founding Vision Sitting');
+  assert.equal(merged[0].isModified, true);
+  assert.equal(merged[1].meetingNumber, 'SA-CUST-01');
+  assert.equal(merged[1].isCustom, true);
+
+  // 4. 1-minute disbursement pacing invariant + Firestore rule for storedAgendas
+  assert.equal(DISBURSEMENT_INTER_PAYMENT_DELAY_SECONDS, 60);
+  const rulesSrc = readFileSync(resolve(process.cwd(), 'firestore.rules'), 'utf-8');
+  assert.ok(rulesSrc.includes('match /storedAgendas/{agendaId}'));
+  assert.ok(rulesSrc.includes("hasApprovedRole(['secretary', 'admin'])"));
+
+  // 5. DisbursementCentrePanel locks phones to Profile & Security and requires verification checkbox
+  const disbSrc = readFileSync(resolve(process.cwd(), 'src/components/DisbursementCentrePanel.tsx'), 'utf-8');
+  assert.ok(!disbSrc.includes('phoneOverrides'));
+  assert.ok(disbSrc.includes('Profile &amp; Security Phone'));
+  assert.ok(disbSrc.includes('1 minute (60 seconds)'));
+
+  // 6. SavaChatbot primes mic permission and handles language fallback
+  const savaSrc = readFileSync(resolve(process.cwd(), 'src/components/SavaChatbot.tsx'), 'utf-8');
+  assert.ok(savaSrc.includes('getUserMedia({ audio: true })'));
+  assert.ok(savaSrc.includes('language-not-supported'));
+});
+
+test('M-Shwari SMS parser, verified M-Pesa holding deposit calculation, Home default tab, and Android contract', () => {
+  // 1. Exact Safaricom M-Shwari SMS format from Treasurer
+  const exactParsed = parseMshwariBalanceSms(
+    'ULTH27AN1C Confirmed . Your M-Shwari Deposit Account balance is Ksh0.00 .Transaction cost Ksh 0.00.'
+  );
+  assert.equal(exactParsed.ok, true);
+  if (exactParsed.ok) {
+    assert.equal(exactParsed.mpesaCode, 'ULTH27AN1C');
+    assert.equal(exactParsed.balanceKes, 0);
+    assert.equal(exactParsed.transactionCostKes, 0);
+    assert.equal(exactParsed.messageKind, 'balance_inquiry');
+  }
+
+  // 2. Comma-formatted balance and deposit confirmation
+  const commaParsed = parseMshwariBalanceSms(
+    'ABC1234567 Confirmed. Your M-Shwari Deposit Account balance is Ksh12,450.50 .Transaction cost Ksh 0.00.'
+  );
+  assert.equal(commaParsed.ok, true);
+  if (commaParsed.ok) {
+    assert.equal(commaParsed.mpesaCode, 'ABC1234567');
+    assert.equal(commaParsed.balanceKes, 12450.5);
+    assert.equal(commaParsed.transactionCostKes, 0);
+  }
+
+  // 3. Invalid / non-M-Shwari message rejected
+  assert.equal(
+    parseMshwariBalanceSms('You have received Ksh200.00 from JOHN DOE').ok,
+    false
+  );
+  assert.equal(parseMshwariBalanceSms('').ok, false);
+
+  // 4. Verified M-Pesa holding deduplicates by M-Pesa code across contributions/submissions and deposit commands/transactions
+  const holding = computeVerifiedMpesaHoldingForMshwariDeposit({
+    contributions: [
+      {
+        memberUid: 'u1',
+        memberName: 'Jane',
+        weekDate: '2026-12-28',
+        totalAmountKes: 200,
+        growthAllocationKes: 50,
+        savingsAllocationKes: 150,
+        storageAccountLabel: 'M-Shwari',
+        referenceCode: 'DUPCODE001',
+        receiptNumber: 'SA-1',
+        status: 'posted',
+        reversalOfId: '',
+        recordedByUid: 't1',
+        recordedByName: 'Treasurer',
+        notes: '',
+      },
+      {
+        memberUid: 'u2',
+        memberName: 'John',
+        weekDate: '2026-12-28',
+        totalAmountKes: 400,
+        growthAllocationKes: 100,
+        savingsAllocationKes: 300,
+        storageAccountLabel: 'M-Shwari',
+        referenceCode: 'UNIQCODE02',
+        receiptNumber: 'SA-2',
+        status: 'posted',
+        reversalOfId: '',
+        recordedByUid: 't1',
+        recordedByName: 'Treasurer',
+        notes: '',
+      },
+    ],
+    treasurerSubmissions: [
+      { processingStatus: 'verified', amountKes: 200, mpesaCode: 'dupcode001' }, // duplicate of contribution u1
+      { processingStatus: 'verified', amountKes: 150, mpesaCode: 'EXTRAVER03' }, // not yet in contributions
+      { processingStatus: 'pending_review', amountKes: 999, mpesaCode: 'PEND999999' }, // excluded
+    ],
+    treasuryCommands: [
+      {
+        commandId: 'cmd_1',
+        commandType: 'DEPOSIT_TO_MSHWARI',
+        status: 'COMPLETED',
+        amountKes: 250,
+        verifiedMpesaCode: 'MSHDEP0001',
+      } as any,
+      {
+        commandId: 'cmd_2',
+        commandType: 'DEPOSIT_TO_MSHWARI',
+        status: 'PENDING_DEVICE',
+        amountKes: 500,
+        verifiedMpesaCode: '',
+      } as any,
+    ],
+    transactions: [
+      {
+        memberUid: 'group',
+        memberName: 'Group',
+        transactionDate: '2026-12-28',
+        type: 'mshwari_deposit',
+        direction: 'credit',
+        fundCategory: 'individual_savings',
+        amountKes: 250,
+        referenceNumber: 'mshdep0001', // duplicate of cmd_1
+        receiptNumber: '',
+        description: '',
+        manualEntryNotice: '',
+        status: 'posted',
+        reversalOfId: '',
+        actorUid: 't1',
+        actorName: 'Treasurer',
+      },
+      {
+        memberUid: 'group',
+        memberName: 'Group',
+        transactionDate: '2026-12-28',
+        type: 'mshwari_deposit',
+        direction: 'credit',
+        fundCategory: 'individual_savings',
+        amountKes: 100,
+        referenceNumber: 'MSHDEP0002', // extra ledger deposit
+        receiptNumber: '',
+        description: '',
+        manualEntryNotice: '',
+        status: 'posted',
+        reversalOfId: '',
+        actorUid: 't1',
+        actorName: 'Treasurer',
+      },
+    ],
+  });
+  assert.equal(holding.verifiedPaymentsTotalKes, 750);
+  assert.equal(holding.verifiedPaymentsCount, 3);
+  assert.equal(holding.alreadyDepositedToMshwariKes, 350);
+  assert.equal(holding.pendingDepositToMshwariKes, 400);
+  assert.equal(holding.suggestedDepositAmountKes, 400);
+
+  // 5. Default Home tab for all roles in AuthenticatedPortal.tsx
+  const portalSrc = readFileSync(resolve(process.cwd(), 'src/components/AuthenticatedPortal.tsx'), 'utf-8');
+  assert.match(portalSrc, /function getDefaultNavForRole\(_role[^)]*\)[^{]*\{\s*return 'member';\s*\}/);
+
+  // 6. Android treasury-contract exposes mshwariIntegration with *334# and balance SMS regex
+  const ussdRoutesSrc = readFileSync(resolve(process.cwd(), 'server/ussdRoutes.ts'), 'utf-8');
+  assert.ok(ussdRoutesSrc.includes('mshwariIntegration'));
+  assert.ok(ussdRoutesSrc.includes("ussdCode: '*334#'"));
+  assert.ok(ussdRoutesSrc.includes('smsBalanceRegex'));
+});
+
+test('Treasury Recommendations: Daily Cash Strip, Post-Meeting Reminder, Cash Mismatch Alert, Collapsible Sections, and Monthly Treasury Pack PDF', () => {
+  // 1. Post-meeting Tuesday/Wednesday deposit reminder in Nairobi time (UTC+3)
+  // Construct a known Tuesday timestamp: 2026-12-29 10:00:00 UTC -> 13:00:00 EAT (Tuesday)
+  const tuesdayUtcMs = Date.UTC(2026, 11, 29, 10, 0, 0); // Dec 29, 2026 is Tuesday
+  const tuesdayReminder = evaluatePostMeetingDepositReminder(650, tuesdayUtcMs);
+  assert.equal(tuesdayReminder.active, true);
+  assert.equal(tuesdayReminder.isPostMeetingCadence, true);
+  assert.equal(tuesdayReminder.dayName, 'Tuesday');
+  assert.equal(tuesdayReminder.pendingDepositKes, 650);
+  assert.ok(tuesdayReminder.message.includes('Post-Meeting Treasury Action (Tuesday)'));
+  assert.ok(tuesdayReminder.message.includes('*334#'));
+
+  // If pending amount is 0 on Tuesday, reminder is inactive
+  const zeroTuesdayReminder = evaluatePostMeetingDepositReminder(0, tuesdayUtcMs);
+  assert.equal(zeroTuesdayReminder.active, false);
+
+  // Sunday timestamp: 2026-12-27 10:00:00 UTC -> 13:00:00 EAT (Sunday)
+  const sundayUtcMs = Date.UTC(2026, 11, 27, 10, 0, 0);
+  const sundayWithPending = evaluatePostMeetingDepositReminder(400, sundayUtcMs);
+  assert.equal(sundayWithPending.active, true);
+  assert.equal(sundayWithPending.isPostMeetingCadence, false);
+  assert.equal(sundayWithPending.dayName, 'Sunday');
+
+  const sundayZero = evaluatePostMeetingDepositReminder(0, sundayUtcMs);
+  assert.equal(sundayZero.active, false);
+
+  // 2. Treasury Cash Mismatch evaluation (Ledger Cash vs Actual Held Cash)
+  // Balanced: ledger cash = 1000 KES, confirmed M-Shwari = 700 KES, pending M-Pesa = 300 KES
+  const balanced = evaluateTreasuryCashMismatch({
+    expectedLedgerTotalKes: 1000,
+    actualConfirmedMshwariKes: 700,
+    pendingMpesaHoldingKes: 300,
+    hasConfirmedExternal: true,
+  });
+  assert.equal(balanced.hasMismatch, false);
+  assert.equal(balanced.differenceKes, 0);
+  assert.equal(balanced.direction, 'balanced');
+  assert.ok(balanced.explanation.includes('reconcile with confirmed external cash holdings'));
+
+  // Shortage: ledger cash = 1200 KES, confirmed M-Shwari = 600 KES, pending M-Pesa = 300 KES -> short by 300 KES
+  const shortage = evaluateTreasuryCashMismatch({
+    expectedLedgerTotalKes: 1200,
+    actualConfirmedMshwariKes: 600,
+    pendingMpesaHoldingKes: 300,
+    hasConfirmedExternal: true,
+  });
+  assert.equal(shortage.hasMismatch, true);
+  assert.equal(shortage.differenceKes, 300);
+  assert.equal(shortage.direction, 'shortage');
+  assert.ok(shortage.explanation.includes('Variance: -KSh 300'));
+
+  // Surplus: ledger cash = 1000 KES, confirmed M-Shwari = 800 KES, pending M-Pesa = 350 KES -> surplus of 150 KES
+  const surplus = evaluateTreasuryCashMismatch({
+    expectedLedgerTotalKes: 1000,
+    actualConfirmedMshwariKes: 800,
+    pendingMpesaHoldingKes: 350,
+    hasConfirmedExternal: true,
+  });
+  assert.equal(surplus.hasMismatch, true);
+  assert.equal(surplus.differenceKes, 150);
+  assert.equal(surplus.direction, 'surplus');
+  assert.ok(surplus.explanation.includes('exceed expected ledger balances'));
+
+  // 3. One-Tap Monthly Treasury Pack (PDF) export in src/lib/pdfExport.ts
+  const pdfExportSrc = readFileSync(resolve(process.cwd(), 'src/lib/pdfExport.ts'), 'utf-8');
+  assert.ok(pdfExportSrc.includes('exportMonthlyTreasuryPackPdf'));
+  assert.ok(pdfExportSrc.includes('MonthlyTreasuryPackParams'));
+  assert.ok(pdfExportSrc.includes('MONTHLY TREASURY MANAGEMENT PACK & RECONCILIATION'));
+  assert.ok(pdfExportSrc.includes('Cash Holdings & Safaricom M-Shwari Storage Summary'));
+  assert.ok(pdfExportSrc.includes('Member Contribution & Savings Roster'));
+  assert.ok(pdfExportSrc.includes('Official Governance Ratification & Three-Officer Sign-Off'));
+  assert.ok(pdfExportSrc.includes("title: 'Treasurer'"));
+  assert.ok(pdfExportSrc.includes("title: 'Secretary'"));
+  assert.ok(pdfExportSrc.includes("title: 'Chairperson'"));
+  assert.ok(pdfExportSrc.includes('renderA4QrVerificationCard'));
+
+  // 4. Mobile-first Collapsible Sections & Tabular Numbers in TreasuryManagementPanel.tsx
+  const panelSrc = readFileSync(resolve(process.cwd(), 'src/components/TreasuryManagementPanel.tsx'), 'utf-8');
+  assert.ok(panelSrc.includes('Daily Cash Desk'));
+  assert.ok(panelSrc.includes('openSections'));
+  assert.ok(panelSrc.includes('handleExpandAll'));
+  assert.ok(panelSrc.includes('handleCollapseAll'));
+  assert.ok(panelSrc.includes('evaluatePostMeetingDepositReminder'));
+  assert.ok(panelSrc.includes('evaluateTreasuryCashMismatch'));
+  assert.ok(panelSrc.includes('font-mono-num tabular-nums'));
+  assert.ok(panelSrc.includes('exportMonthlyTreasuryPackPdf'));
+
+  // 5. Props wired in TreasurerWorkspace.tsx
+  const workspaceSrc = readFileSync(resolve(process.cwd(), 'src/components/TreasurerWorkspace.tsx'), 'utf-8');
+  assert.ok(workspaceSrc.includes('onExportMonthlyPack={handleExportMonthlyTreasuryPack}'));
+  assert.ok(workspaceSrc.includes('allUsers={allUsers}'));
+  assert.ok(workspaceSrc.includes('directory={directory}'));
+});
+
+test('Member Financial Status theme & lifecycle, Mobile Pay scroll, SAVA avatar/copy/PDF/clean branding, and M-Shwari Treasurer inflow alerts', () => {
+  // 1. Member disbursement 4-stage lifecycle labels
+  assert.equal(resolveMemberDisbursementLifecycle(null).stage, 'NOT_QUEUED');
+
+  const allocated = resolveMemberDisbursementLifecycle({
+    status: 'PENDING',
+    phoneVerifiedByTreasurer: false,
+    recipientPhone: '0712345678',
+    amountKes: 12000,
+    verifiedMpesaCode: '',
+  });
+  assert.equal(allocated.stage, 'ALLOCATION');
+  assert.equal(allocated.stepIndex, 1);
+  assert.ok(allocated.label.includes('Allocation'));
+
+  const verified = resolveMemberDisbursementLifecycle({
+    status: 'PENDING',
+    phoneVerifiedByTreasurer: true,
+    recipientPhone: '0712345678',
+    amountKes: 12000,
+    verifiedMpesaCode: '',
+  });
+  assert.equal(verified.stage, 'VERIFIED');
+  assert.equal(verified.stepIndex, 2);
+  assert.ok(verified.label.includes('Verified'));
+
+  const inProgress = resolveMemberDisbursementLifecycle({
+    status: 'PROCESSING',
+    phoneVerifiedByTreasurer: true,
+    recipientPhone: '0712345678',
+    amountKes: 12000,
+    verifiedMpesaCode: '',
+  });
+  assert.equal(inProgress.stage, 'IN_PROGRESS');
+  assert.equal(inProgress.stepIndex, 3);
+  assert.equal(inProgress.label, 'Disbursement in Progress');
+
+  const disbursed = resolveMemberDisbursementLifecycle({
+    status: 'COMPLETED',
+    phoneVerifiedByTreasurer: true,
+    recipientPhone: '0712345678',
+    amountKes: 12000,
+    verifiedMpesaCode: 'ULT1234567',
+  });
+  assert.equal(disbursed.stage, 'DISBURSED');
+  assert.equal(disbursed.stepIndex, 4);
+  assert.equal(disbursed.label, 'Disbursed');
+
+  // 2. SAVA branding sanitization & PDF intent detection
+  assert.ok(existsSync(resolve(process.cwd(), 'public', SAVA_AVATAR_URL.replace(/^\/+/, ''))));
+  assert.equal(/gemini|active ai engine/i.test(SAVA_IDENTITY.welcomeMessage), false);
+  const cleanedWelcome = stripInternalAiBranding(
+    'Hello John!\nActive AI Engine: Leadership Assistant\n\nI use free-tier Gemini AI reasoning.'
+  );
+  assert.equal(/gemini|active ai engine/i.test(cleanedWelcome), false);
+  assert.ok(cleanedWelcome.includes('Hello John!'));
+
+  assert.equal(
+    detectSavaPdfExportIntent(
+      'Draft a formal notice to members and generate a PDF',
+      'Subject: Important Weekly Contribution Reminder\nDear members, please settle your weekly savings before Monday 9:00 PM EAT.'
+    ),
+    true
+  );
+
+  // 3. UI & branding checks across updated components
+  const savaSrc = readFileSync(resolve(process.cwd(), 'src/components/SavaChatbot.tsx'), 'utf-8');
+  assert.ok(savaSrc.includes('SAVA_AVATAR_URL'));
+  assert.ok(savaSrc.includes('exportSavaDraftPdf'));
+  assert.ok(savaSrc.includes('copiedMsgId'));
+  assert.ok(savaSrc.includes('aria-label="Copy SAVA response"'));
+  assert.equal(savaSrc.includes('Active AI Engine:'), false);
+  assert.equal(savaSrc.includes('Gemini AI'), false);
+
+  const memberStatusSrc = readFileSync(resolve(process.cwd(), 'src/components/MemberFinancialStatusPanel.tsx'), 'utf-8');
+  assert.ok(memberStatusSrc.includes('dark:bg-[#18271D]'));
+  assert.ok(memberStatusSrc.includes('resolveMemberDisbursementLifecycle'));
+
+  const portalSrc = readFileSync(resolve(process.cwd(), 'src/components/AuthenticatedPortal.tsx'), 'utf-8');
+  const memberWsSrc = readFileSync(resolve(process.cwd(), 'src/components/MemberWorkspace.tsx'), 'utf-8');
+  assert.ok(portalSrc.includes('triggerPaySectionFocus'));
+  assert.ok(memberWsSrc.includes('payFocusTick'));
+  assert.ok(memberWsSrc.includes('pay-contribution-section'));
+
+  const disbSrc = readFileSync(resolve(process.cwd(), 'src/components/DisbursementCentrePanel.tsx'), 'utf-8');
+  assert.ok(disbSrc.includes('buildSavingsAutoAllocationsMap'));
+  assert.ok(disbSrc.includes('launchBackgroundAllyTreasurerUri'));
+  assert.ok(disbSrc.includes('allytreasurer://disburse?'));
+  assert.ok(disbSrc.includes('dark:bg-[#18271D]'));
+
+  // 4. Treasurer M-Shwari inflow notifications in portalService.ts
+  const portalServiceSrc = readFileSync(resolve(process.cwd(), 'src/lib/portalService.ts'), 'utf-8');
+  assert.ok(portalServiceSrc.includes('notifyTreasurersMshwariTransferNeeded'));
+  assert.ok(portalServiceSrc.includes('M-Shwari Transfer Needed:'));
+});
+
+test('weekly reminders cron, backup Treasurer continuity, M-Shwari interest & disbursement receipt lock', async () => {
+  // 1. Weekly reminder wave resolution (EAT = UTC + 3h)
+  // 2027-01-04 is a Monday: 05:00 UTC = 08:00 AM EAT
+  const monWave = resolveWeeklyTreasuryReminderWave(Date.UTC(2027, 0, 4, 5, 0, 0));
+  assert.equal(monWave.shouldRun, true);
+  assert.equal(monWave.wave, 'monday_payment_reminder');
+  // 2027-01-05 is a Tuesday: 06:00 UTC = 09:00 AM EAT
+  const tueWave = resolveWeeklyTreasuryReminderWave(Date.UTC(2027, 0, 5, 6, 0, 0));
+  assert.equal(tueWave.shouldRun, true);
+  assert.equal(tueWave.wave, 'tuesday_mshwari_digest');
+  // 2027-01-06 is a Wednesday -> skipped
+  const wedWave = resolveWeeklyTreasuryReminderWave(Date.UTC(2027, 0, 6, 6, 0, 0));
+  assert.equal(wedWave.shouldRun, false);
+  assert.equal(wedWave.wave, null);
+  // Manual override
+  const manualWave = resolveWeeklyTreasuryReminderWave(
+    Date.UTC(2027, 0, 6, 12, 0, 0),
+    'tuesday_mshwari_digest'
+  );
+  assert.equal(manualWave.shouldRun, true);
+  assert.equal(manualWave.wave, 'tuesday_mshwari_digest');
+
+  // 2. Backup Treasurer continuity evaluation
+  const unprotected = evaluateBackupTreasurerContinuity([
+    { uid: 'u1', displayName: 'John Okise', role: 'treasurer', status: 'approved', memberCode: 'SA-002', joinedDate: '2026-12-01' },
+    { uid: 'u2', displayName: 'Mary Achieng', role: 'member', status: 'approved', memberCode: 'SA-003', joinedDate: '2026-12-01' },
+  ]);
+  assert.equal(unprotected.isProtected, false);
+  assert.equal(unprotected.statusLabel, 'Backup Recommended');
+  assert.equal(unprotected.eligibleCandidates.length, 1);
+
+  const protectedTeam = evaluateBackupTreasurerContinuity([
+    { uid: 'u1', displayName: 'John Okise', role: 'treasurer', status: 'approved', memberCode: 'SA-002', joinedDate: '2026-12-01' },
+    { uid: 'u2', displayName: 'Mary Achieng', role: 'assistant_treasurer', status: 'approved', memberCode: 'SA-003', joinedDate: '2026-12-01' },
+  ]);
+  assert.equal(protectedTeam.isProtected, true);
+  assert.equal(protectedTeam.statusLabel, 'Protected — Backup Assigned');
+
+  // 3. M-Shwari interest income categorization & reconciliation
+  const sampleInterestTx = {
+    id: 'tx-int-1',
+    memberUid: 'GROUP',
+    memberName: 'Success Allies Group',
+    transactionDate: '2026-12-30',
+    type: 'adjustment' as const,
+    direction: 'credit' as const,
+    fundCategory: 'interest_income' as const,
+    amountKes: 450,
+    referenceNumber: 'MSW-INT-202612',
+    receiptNumber: 'SA-INT-202612',
+    description: 'M-Shwari monthly interest earned (2026-12)',
+    manualEntryNotice: 'Confirmed via Safaricom M-Shwari statement (interest income).',
+    reversalOfId: '',
+    status: 'posted' as const,
+    actorUid: 'u1',
+    actorName: 'John Okise',
+  };
+  const buckets = categorizeTreasuryLedgers([sampleInterestTx]);
+  assert.equal(buckets.mshwariMovements.length, 1);
+  assert.equal(buckets.otherMovements.length, 0);
+
+  const recon = computeFinancialReconciliation({
+    transactions: [sampleInterestTx],
+    contributions: [],
+    loans: [],
+    repayments: [],
+    treasuryAccounts: [],
+    reversalRequests: [],
+    disbursementItems: [],
+    treasuryCommands: [],
+  });
+  assert.equal(recon.internalMshwariInterestKes, 450);
+
+  // 4. GitHub Actions workflow & contract / service source checks
+  const wfSrc = readFileSync(
+    resolve(process.cwd(), '.github/workflows/weekly-treasury-reminders.yml'),
+    'utf-8'
+  );
+  assert.ok(wfSrc.includes("cron: '0 5 * * 1'"));
+  assert.ok(wfSrc.includes("cron: '0 6 * * 2'"));
+  assert.ok(wfSrc.includes('/api/connect/run-weekly-treasury-reminders'));
+
+  const treasurySvcSrc = readFileSync(resolve(process.cwd(), 'src/lib/treasuryService.ts'), 'utf-8');
+  assert.ok(treasurySvcSrc.includes('recordMshwariInterestEarned'));
+  assert.ok(treasurySvcSrc.includes("doc(db, 'mpesaReceiptLocks', cleanCode)"));
+  assert.ok(treasurySvcSrc.includes("doc(db, 'mpesaReceiptLocks', refCode)"));
+  assert.ok(treasurySvcSrc.includes('SA-DISB-'));
+
+  const ussdSrc = readFileSync(resolve(process.cwd(), 'server/ussdRoutes.ts'), 'utf-8');
+  assert.ok(ussdSrc.includes('weeklyRemindersEndpoint'));
+  assert.ok(ussdSrc.includes('lockDisbursementMpesaCodes: true'));
+  assert.ok(ussdSrc.includes('mirrorMpesaReceiptLock: true'));
+
+  const panelSrc = readFileSync(resolve(process.cwd(), 'src/components/TreasuryManagementPanel.tsx'), 'utf-8');
+  assert.ok(panelSrc.includes('Backup Treasurer Continuity'));
+  assert.ok(panelSrc.includes('Automated Weekly Reminders'));
+  assert.ok(panelSrc.includes('Post Monthly M-Shwari Interest Earned'));
+  assert.ok(panelSrc.includes('Send Digest Now'));
+
+  // 5. Live in-process Express HTTP verification of POST /api/connect/run-weekly-treasury-reminders
+  const prevSecret = process.env.CONNECT_DISPATCH_SECRET;
+  const prevServiceJson = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+  const app = express();
+  app.use('/api/connect', createConnectRouter());
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise<void>((res) => server.once('listening', () => res()));
+  const addr = server.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${addr.port}/api/connect/run-weekly-treasury-reminders`;
+
+  try {
+    delete process.env.CONNECT_DISPATCH_SECRET;
+    delete process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+    const res503 = await fetch(baseUrl, { method: 'POST' });
+    assert.equal(res503.status, 503);
+
+    process.env.CONNECT_DISPATCH_SECRET = 'test-weekly-secret-2027';
+    const res401 = await fetch(baseUrl, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer wrong-secret' },
+    });
+    assert.equal(res401.status, 401);
+
+    const resSkip = await fetch(baseUrl, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer test-weekly-secret-2027',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ nowIso: '2027-01-06T06:00:00.000Z', dryRun: true }),
+    });
+    assert.equal(resSkip.status, 200);
+    const skipJson = (await resSkip.json()) as { ok: boolean; skipped: boolean };
+    assert.equal(skipJson.ok, true);
+    assert.equal(skipJson.skipped, true);
+
+    const resDry = await fetch(baseUrl, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer test-weekly-secret-2027',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ nowIso: '2027-01-05T06:00:00.000Z', dryRun: true }),
+    });
+    assert.equal(resDry.status, 200);
+    const dryJson = (await resDry.json()) as {
+      ok: boolean;
+      dryRun: boolean;
+      resolved: { wave: string };
+    };
+    assert.equal(dryJson.ok, true);
+    assert.equal(dryJson.dryRun, true);
+    assert.equal(dryJson.resolved.wave, 'tuesday_mshwari_digest');
+  } finally {
+    await new Promise<void>((res) => server.close(() => res()));
+    if (prevSecret === undefined) delete process.env.CONNECT_DISPATCH_SECRET;
+    else process.env.CONNECT_DISPATCH_SECRET = prevSecret;
+    if (prevServiceJson === undefined) delete process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+    else process.env.FIREBASE_SERVICE_ACCOUNT_JSON = prevServiceJson;
+  }
+});
+
+test('excludes zachotieno9 member duplicate alias from counts, payments, attendance, reminders & cron while preserving real Secretary', () => {
+  const zachMember = {
+    uid: 'uid-zach-dup',
+    displayName: 'zachotieno9 member',
+    role: 'member' as const,
+    status: 'approved' as const,
+    memberCode: 'SA-999',
+    joinedDate: '2026-12-01',
+  };
+  const zachPlain = {
+    uid: 'uid-zach-plain',
+    displayName: 'Zachotieno9',
+    role: 'member' as const,
+    status: 'approved' as const,
+    memberCode: 'SA-998',
+    joinedDate: '2026-12-01',
+  };
+  const realSecretary = {
+    uid: 'uid-sec-real',
+    displayName: 'Zachary Otieno',
+    email: 'zachotieno9@gmail.com',
+    role: 'secretary' as const,
+    status: 'approved' as const,
+    memberCode: 'SA-001',
+    joinedDate: '2026-12-01',
+  };
+  const regularMember = {
+    uid: 'uid-mem-1',
+    displayName: 'Mary Achieng',
+    role: 'member' as const,
+    status: 'approved' as const,
+    memberCode: 'SA-003',
+    joinedDate: '2026-12-01',
+  };
+  const explicitFlagged = {
+    uid: 'uid-flag-1',
+    displayName: 'System Test Account',
+    role: 'member' as const,
+    status: 'approved' as const,
+    memberCode: 'SA-099',
+    joinedDate: '2026-12-01',
+    excludeFromGroupCounts: true,
+  };
+
+  // 1. Core exclusion helper
+  assert.equal(isExcludedDuplicateMemberAccount(zachMember), true);
+  assert.equal(isExcludedDuplicateMemberAccount(zachPlain), true);
+  assert.equal(isExcludedDuplicateMemberAccount(explicitFlagged), true);
+  assert.equal(isExcludedDuplicateMemberAccount(realSecretary), false);
+  assert.equal(isExcludedDuplicateMemberAccount(regularMember), false);
+
+  assert.equal(isCountedApprovedMember(zachMember), false);
+  assert.equal(isCountedApprovedMember(realSecretary), true);
+  assert.equal(isCountedApprovedMember(regularMember), true);
+
+  const directory = [zachMember, zachPlain, realSecretary, regularMember, explicitFlagged];
+  const counted = filterCountedApprovedMembers(directory);
+  assert.deepEqual(
+    counted.map((m) => m.uid),
+    ['uid-sec-real', 'uid-mem-1']
+  );
+
+  // 2. Attendance / absent roster omits zachotieno9 member automatically
+  const roster = deriveAttendanceRosterForDate('2026-12-28', directory, [], []);
+  assert.deepEqual(roster.absentNames, ['Zachary Otieno', 'Mary Achieng']);
+  assert.equal(roster.absentCount, 2);
+
+  // 3. Notice recipients omit zachotieno9 member automatically
+  const recipients = computeNoticeRecipientUids('all_approved', directory, 'uid-sec-real');
+  assert.deepEqual(recipients.sort(), ['uid-mem-1', 'uid-sec-real']);
+
+  // 4. Backup Treasurer candidates omit zachotieno9 member automatically
+  const continuity = evaluateBackupTreasurerContinuity(directory);
+  assert.deepEqual(
+    continuity.eligibleCandidates.map((m) => m.uid),
+    ['uid-mem-1']
+  );
+
+  // 5. Key UI & server wiring checks
+  const connectRoutesSrc = readFileSync(resolve(process.cwd(), 'server/connectRoutes.ts'), 'utf-8');
+  assert.ok(connectRoutesSrc.includes('isExcludedDuplicateMemberAccount'));
+  const treasurerSrc = readFileSync(resolve(process.cwd(), 'src/components/TreasurerWorkspace.tsx'), 'utf-8');
+  assert.ok(treasurerSrc.includes('filterCountedApprovedMembers(directory)'));
+  const chairSrc = readFileSync(resolve(process.cwd(), 'src/components/ChairpersonWorkspace.tsx'), 'utf-8');
+  assert.ok(chairSrc.includes('EXCLUDED_DUPLICATE_MEMBER_REASON'));
+  const portalSrc = readFileSync(resolve(process.cwd(), 'src/components/AuthenticatedPortal.tsx'), 'utf-8');
+  assert.ok(portalSrc.includes('isExcludedDuplicateMemberAccount(userAccount)'));
+  const portalSvcSrc = readFileSync(resolve(process.cwd(), 'src/lib/portalService.ts'), 'utf-8');
+  assert.ok(portalSvcSrc.includes('!isExcludedDuplicateMemberAccount(m)'));
+  assert.ok(connectRoutesSrc.includes("c.aiTranscriptionConsent === 'withdrawn'"));
+  assert.ok(connectRoutesSrc.includes('.filter((m) => !isExcludedDuplicateMemberAccount(m))'));
+});
+
+test('Companion APKs & Payment Launch: AllyMember v1.3.4 + AlliesTreasurer v1.1.5 manifests and *334# overlay permissions', () => {
+  const allyApkUrl =
+    'https://github.com/zachotieno9-debug/Success-allies-apps/releases/download/v1.3.4/AllyMember.apk';
+  const treasurerApkUrl =
+    'https://github.com/zachotieno9-debug/Success-allies-apps/releases/download/v1.1.5/AlliesTreasurer.apk';
+
+  assert.equal(COMPANION_APPS.ally_member.defaultApkUrl, allyApkUrl);
+  assert.equal(COMPANION_APPS.allies_treasurer.defaultApkUrl, treasurerApkUrl);
+
+  const allyManifest = JSON.parse(
+    readFileSync(resolve(process.cwd(), 'public/downloads/ally-member-version.json'), 'utf-8')
+  );
+  assert.equal(allyManifest.versionName, '1.3.4');
+  assert.equal(allyManifest.apkUrl, allyApkUrl);
+  assert.equal(allyManifest.downloadUrl, allyApkUrl);
+
+  const treasurerManifest = JSON.parse(
+    readFileSync(resolve(process.cwd(), 'public/downloads/allies-treasurer-version.json'), 'utf-8')
+  );
+  assert.equal(treasurerManifest.versionName, '1.1.5');
+  assert.equal(treasurerManifest.apkUrl, treasurerApkUrl);
+  assert.equal(treasurerManifest.downloadUrl, treasurerApkUrl);
+
+  const portalSvcSrc = readFileSync(resolve(process.cwd(), 'src/lib/portalService.ts'), 'utf-8');
+  const smsEngineSrc = readFileSync(resolve(process.cwd(), 'src/lib/savaSmsEngine.ts'), 'utf-8');
+  assert.ok(portalSvcSrc.includes(allyApkUrl));
+  assert.ok(smsEngineSrc.includes(allyApkUrl));
+
+  const uri = buildAllyMemberPayUri({
+    requestId: 'req_overlay_134',
+    category: 'contribution',
+    amountKes: 200,
+    simSlot: 1,
+    treasurerPhone: '0186458776',
+  });
+  const parsed = new URL(uri);
+  assert.equal(parsed.searchParams.get('ussd'), '*334#');
+  assert.equal(parsed.searchParams.get('mode'), 'background');
+  assert.equal(parsed.searchParams.get('backgroundMode'), 'true');
+  assert.equal(parsed.searchParams.get('autoDial'), 'true');
+  assert.equal(parsed.searchParams.get('autoStartUssd'), 'true');
+  assert.equal(parsed.searchParams.get('allowRespond'), 'true');
+  assert.equal(parsed.searchParams.get('overlay'), 'translucent');
+  assert.equal(parsed.searchParams.get('keepWebsiteOpen'), 'true');
+  assert.equal(parsed.searchParams.get('returnToWebsite'), 'true');
+
+  const rulesSrc = readFileSync(resolve(process.cwd(), 'firestore.rules'), 'utf-8');
+  assert.ok(rulesSrc.includes("'timed_out', 'failed'"));
+  assert.ok(rulesSrc.includes("'ussdStatus', 'preparationNote', 'selectedSimSlot', 'updatedAt'"));
+});
+
+test('SAVA inattendance payment guide, Allies Treasurer *334# command triggers, and dashboard APK downloads', () => {
+  const sampleCfg = {
+    weeklyContributionKes: 200,
+    growthPercentage: 25,
+    savingsPercentage: 75,
+    loanEligibilityMonths: 12,
+    absencePenaltyKes: 100,
+    latePenaltyKes: 50,
+    meetingDay: 'Monday',
+    meetingTime: '9:10 PM EAT',
+    mshwariNote: '',
+    loanInterestConfigured: true,
+    loanInterestRatePercent: 3,
+    loanInterestPolicyNote: '',
+    groupStartDate: '2026-10-26',
+    updatedByUid: 'admin1',
+    updatedByName: 'Admin',
+  };
+
+  // 1. SAVA guided flow: pay -> category -> in attendance -> fixed KSh 100
+  const start = evaluateSavaPaymentEntry({
+    query: 'I want to make payment',
+    groupConfig: sampleCfg,
+    netFinesOwedKes: 100,
+    outstandingLoanKes: 0,
+  });
+  assert.equal(start.kind, 'ask_category');
+  if (start.kind === 'ask_category') {
+    const inAttendance = advanceSavaPaymentGuide(start.guide, 'in attendance');
+    assert.equal(inAttendance.kind, 'ready');
+    if (inAttendance.kind === 'ready') {
+      assert.equal(inAttendance.category, 'fine');
+      assert.equal(inAttendance.amountKes, 100);
+    }
+
+    const weeklyChoice = advanceSavaPaymentGuide(start.guide, 'weekly contribution');
+    assert.equal(weeklyChoice.kind, 'ask_weekly_choice');
+    if (weeklyChoice.kind === 'ask_weekly_choice') {
+      const customPrompt = advanceSavaPaymentGuide(weeklyChoice.guide, 'customize');
+      assert.equal(customPrompt.kind, 'ask_weekly_custom_amount');
+      if (customPrompt.kind === 'ask_weekly_custom_amount') {
+        const customReady = advanceSavaPaymentGuide(customPrompt.guide, '350');
+        assert.equal(customReady.kind, 'ready');
+        if (customReady.kind === 'ready') {
+          assert.equal(customReady.category, 'contribution');
+          assert.equal(customReady.amountKes, 350);
+        }
+      }
+    }
+  }
+
+  // 2. Direct "pay inattendance" phrase matches immediately at KSh 100
+  const directInattendance = evaluateSavaPaymentEntry({
+    query: 'pay inattendance penalty',
+    groupConfig: sampleCfg,
+    netFinesOwedKes: 100,
+    outstandingLoanKes: 0,
+  });
+  assert.equal(directInattendance.kind, 'ready');
+  if (directInattendance.kind === 'ready') {
+    assert.equal(directInattendance.category, 'fine');
+    assert.equal(directInattendance.amountKes, 100);
+  }
+
+  // 3. Allies Treasurer *334# command URI matches overlay/auto-dial contract
+  const treasUri = buildAlliesTreasurerCommandUri({
+    commandId: 'CMD_TEST_01',
+    commandType: 'DEPOSIT_TO_MSHWARI',
+    amountKes: 1200,
+    purpose: 'Deposit verified holding',
+  });
+  assert.ok(treasUri.startsWith('alliestreasurer://command?'));
+  const parsedTreas = new URL(treasUri);
+  assert.equal(parsedTreas.searchParams.get('ussd'), '*334#');
+  assert.equal(parsedTreas.searchParams.get('backgroundMode'), 'true');
+  assert.equal(parsedTreas.searchParams.get('autoDial'), 'true');
+  assert.equal(parsedTreas.searchParams.get('autoStartUssd'), 'true');
+  assert.equal(parsedTreas.searchParams.get('allowRespond'), 'true');
+  assert.equal(parsedTreas.searchParams.get('overlay'), 'translucent');
+  assert.equal(parsedTreas.searchParams.get('pinEntry'), 'manual_treasurer_only');
+
+  // 4. TreasuryManagementPanel & DisbursementCentrePanel wire *334# launches and clickable links
+  const tmSrc = readFileSync(resolve(process.cwd(), 'src/components/TreasuryManagementPanel.tsx'), 'utf-8');
+  assert.ok(tmSrc.includes('buildAlliesTreasurerCommandUri'));
+  assert.ok(tmSrc.includes('launchAlliesTreasurerApp'));
+  assert.ok(tmSrc.includes('Open Allies Treasurer (*334#)'));
+  assert.ok(tmSrc.includes('Dial *334# in Allies Treasurer'));
+
+  const disbSrc = readFileSync(resolve(process.cwd(), 'src/components/DisbursementCentrePanel.tsx'), 'utf-8');
+  assert.ok(disbSrc.includes("ussd: '*334#'"));
+  assert.ok(disbSrc.includes("allowRespond: 'true'"));
+  assert.ok(disbSrc.includes("markExternalAppLaunchWindow(600_000)"));
+  assert.ok(disbSrc.includes('Launch Overlay Service (*334#)'));
+
+  // 5. AuthenticatedPortal ignores false session lock for both schemes
+  const portalSrc = readFileSync(resolve(process.cwd(), 'src/components/AuthenticatedPortal.tsx'), 'utf-8');
+  assert.ok(portalSrc.includes("href.startsWith('alliestreasurer://')"));
+  assert.ok(portalSrc.includes("href.startsWith('allytreasurer://')"));
+
+  // 6. APK downloads directly visible on Member & Treasurer dashboards
+  const memberSrc = readFileSync(resolve(process.cwd(), 'src/components/MemberWorkspace.tsx'), 'utf-8');
+  assert.ok(memberSrc.includes('Download AllyMember APK'));
+  const treasDashSrc = readFileSync(resolve(process.cwd(), 'src/components/TreasurerWorkspace.tsx'), 'utf-8');
+  assert.ok(treasDashSrc.includes('<CompanionAppsHubCard'));
 });
 
 

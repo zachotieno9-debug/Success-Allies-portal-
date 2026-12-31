@@ -16,6 +16,10 @@ import {
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from './firebase';
 import {
+  filterCountedApprovedMembers,
+  isExcludedDuplicateMemberAccount,
+} from './memberVisibility';
+import {
   DEFAULT_GROUP_CONFIG,
   SCHEMA_LIMITS,
   type AccountStatus,
@@ -53,12 +57,16 @@ import {
   type SmsDispatchStatus,
   type OfficialContactsSupportDoc,
   type PaymentCategory,
+  type PaymentConfigRecord,
   type PaymentRequestRecord,
   type PaymentRequestSource,
   type PaymentSimSlot,
   type ReconciliationStatus,
   type RepaymentFrequency,
   type RepaymentRecord,
+  type StandardPaymentCategory,
+  type StandardPaymentRequestRecord,
+  type StandardPaymentStatus,
   type TreasurerAllocationAccount,
   type TreasurerAutoCategory,
   type TreasurerLoanRecommendation,
@@ -124,9 +132,11 @@ import {
 } from './loanScoringEngine';
 import { buildLoanQualificationSmsText } from './savaSmsEngine';
 import {
+  mapStandardCategoryToLegacyCategory,
   PAYMENT_PREPARING_MESSAGE,
   validateAuthoritativePaymentInitiation,
 } from './paymentProviders';
+import { resolveOfficialTreasurerPhone } from './savaDirectory';
 
 function clamp(val: string, max: number): string {
   return val.trim().slice(0, max);
@@ -441,6 +451,102 @@ export async function createInAppNotification(params: {
     // Do not break user flows if notification rules are pending deployment
     console.warn('In-app notification skipped:', err);
     return '';
+  }
+}
+
+export function buildMshwariTransferReminderPayload(params: {
+  amountKes: number;
+  mpesaCode: string;
+  memberName: string;
+  sourceLabel: string;
+}): { title: string; message: string; dedupeSuffix: string } {
+  const rounded = Math.max(0, Math.round(Number(params.amountKes) || 0));
+  const cleanCode = clamp(
+    String(params.mpesaCode || 'MPESA')
+      .trim()
+      .toUpperCase()
+      .replace(/[^A-Z0-9_-]/g, ''),
+    SCHEMA_LIMITS.MPESA_CODE_MAX
+  ) || 'MPESA';
+  const safeName = clamp(params.memberName || 'Member', SCHEMA_LIMITS.DISPLAY_NAME_MAX) || 'Member';
+  const safeSource = clamp(params.sourceLabel || 'Verified M-Pesa Inflow', 80);
+  return {
+    title: `M-Shwari Transfer Needed: ${formatKes(rounded)}`,
+    message: `Verified M-Pesa inflow of ${formatKes(rounded)} from ${safeName} (Ref: ${cleanCode} · ${safeSource}) is held on your M-Pesa wallet. Open Treasury Desk and tap Deposit to M-Shwari (*334#).`,
+    dedupeSuffix: cleanCode,
+  };
+}
+
+export async function notifyTreasurersMshwariTransferNeeded(params: {
+  amountKes: number;
+  mpesaCode: string;
+  memberName: string;
+  sourceLabel: string;
+  relatedEntityType: string;
+  relatedEntityId: string;
+  actor: UserAccount;
+  directory?: DirectoryMember[];
+}): Promise<number> {
+  const rounded = Math.round(Number(params.amountKes) || 0);
+  if (rounded <= 0) return 0;
+
+  try {
+    const payload = buildMshwariTransferReminderPayload({
+      amountKes: rounded,
+      mpesaCode: params.mpesaCode,
+      memberName: params.memberName,
+      sourceLabel: params.sourceLabel,
+    });
+
+    const treasurerUids = new Set<string>();
+    if (Array.isArray(params.directory) && params.directory.length > 0) {
+      for (const m of params.directory) {
+        if (
+          (m.role === 'treasurer' || m.role === 'assistant_treasurer') &&
+          m.status === 'approved' &&
+          m.uid
+        ) {
+          treasurerUids.add(m.uid);
+        }
+      }
+    }
+
+    if (treasurerUids.size === 0) {
+      const snap = await getDocs(
+        query(collection(db, 'directory'), where('role', 'in', ['treasurer', 'assistant_treasurer']))
+      );
+      for (const d of snap.docs) {
+        const data = d.data() as DirectoryMember;
+        if (data.status === 'approved') {
+          treasurerUids.add(data.uid || d.id);
+        }
+      }
+    }
+
+    if (treasurerUids.size === 0 && (params.actor.role === 'treasurer' || params.actor.role === 'assistant_treasurer')) {
+      treasurerUids.add(params.actor.uid);
+    }
+
+    let sent = 0;
+    for (const targetUid of treasurerUids) {
+      const notifId = await createInAppNotification({
+        targetUid,
+        targetRole: 'treasurer',
+        senderUid: params.actor.uid,
+        senderName: clamp(params.actor.displayName, SCHEMA_LIMITS.DISPLAY_NAME_MAX) || 'System',
+        category: 'system',
+        title: payload.title,
+        message: payload.message,
+        relatedEntityType: params.relatedEntityType,
+        relatedEntityId: params.relatedEntityId,
+        dedupeKey: `mshwari_transfer_${targetUid}_${payload.dedupeSuffix}`,
+      });
+      if (notifId) sent += 1;
+    }
+    return sent;
+  } catch (err) {
+    console.warn('Treasurer M-Shwari transfer notification skipped:', err);
+    return 0;
   }
 }
 
@@ -798,6 +904,54 @@ export async function promoteBootstrappedAdminSelf(params: {
   }
 }
 
+export async function updateOwnProfileAvatar(params: {
+  uid: string;
+  profilePictureUrl: string;
+}): Promise<void> {
+  const rawTrimmed = (params.profilePictureUrl || '').trim();
+  const safePictureUrl = sanitizeProfilePictureUrl(rawTrimmed);
+  if (rawTrimmed && !safePictureUrl) {
+    throw new Error('Selected photo is too large or unsupported. Please try a smaller JPG or PNG photo.');
+  }
+  const userRef = doc(db, 'users', params.uid);
+  const privateRef = doc(db, 'users', params.uid, 'private', 'info');
+  const dirRef = doc(db, 'directory', params.uid);
+
+  try {
+    await updateDoc(userRef, {
+      profilePictureUrl: safePictureUrl,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `users/${params.uid}`);
+  }
+
+  // Best-effort sync to isolated private profile and approved member directory
+  const privateSnap = await getDoc(privateRef).catch(() => null);
+  if (privateSnap?.exists()) {
+    try {
+      await updateDoc(privateRef, {
+        profilePictureUrl: safePictureUrl,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (privErr) {
+      console.warn('Private profile avatar sync notice:', privErr);
+    }
+  }
+
+  const dirSnap = await getDoc(dirRef).catch(() => null);
+  if (dirSnap?.exists()) {
+    try {
+      await updateDoc(dirRef, {
+        profilePictureUrl: safePictureUrl,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (dirErr) {
+      console.warn('Directory avatar sync notice:', dirErr);
+    }
+  }
+}
+
 export async function updateOwnProfile(params: {
   uid: string;
   displayName: string;
@@ -815,17 +969,22 @@ export async function updateOwnProfile(params: {
   }
   const safeMpesaName = clamp(params.mpesaName || '', SCHEMA_LIMITS.DISPLAY_NAME_MAX);
   const safePictureUrl = sanitizeProfilePictureUrl(params.profilePictureUrl);
+
   try {
-    const privateSnap = await getDoc(privateRef);
-    const batch = writeBatch(db);
-    batch.update(userRef, {
+    await updateDoc(userRef, {
       displayName: safeDisplayName,
       mpesaName: safeMpesaName,
       profilePictureUrl: safePictureUrl,
       updatedAt: serverTimestamp(),
     });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `users/${params.uid}`);
+  }
+
+  try {
+    const privateSnap = await getDoc(privateRef);
     if (privateSnap.exists()) {
-      batch.update(privateRef, {
+      await updateDoc(privateRef, {
         phone: clamp(params.phone, SCHEMA_LIMITS.PHONE_MAX),
         nextOfKin: clamp(params.nextOfKin, SCHEMA_LIMITS.NEXT_OF_KIN_MAX),
         mpesaName: safeMpesaName,
@@ -833,7 +992,7 @@ export async function updateOwnProfile(params: {
         updatedAt: serverTimestamp(),
       });
     } else {
-      batch.set(privateRef, {
+      await setDoc(privateRef, {
         uid: params.uid,
         email: clamp(params.email || `${params.uid}@member.local`, SCHEMA_LIMITS.EMAIL_MAX),
         phone: clamp(params.phone, SCHEMA_LIMITS.PHONE_MAX),
@@ -843,22 +1002,22 @@ export async function updateOwnProfile(params: {
         updatedAt: serverTimestamp(),
       });
     }
-    await batch.commit();
-    // Sync avatar to public member directory so meetings, announcements, attendance & directory reflect it immediately
-    const dirRef = doc(db, 'directory', params.uid);
-    const dirSnap = await getDoc(dirRef).catch(() => null);
-    if (dirSnap?.exists()) {
-      try {
-        await updateDoc(dirRef, {
-          profilePictureUrl: safePictureUrl,
-          updatedAt: serverTimestamp(),
-        });
-      } catch (dirErr) {
-        console.warn('Directory avatar sync notice:', dirErr);
-      }
-    }
   } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, `users/${params.uid}`);
+    handleFirestoreError(err, OperationType.UPDATE, `users/${params.uid}/private/info`);
+  }
+
+  // Sync avatar to public member directory so meetings, announcements, attendance & directory reflect it immediately
+  const dirRef = doc(db, 'directory', params.uid);
+  const dirSnap = await getDoc(dirRef).catch(() => null);
+  if (dirSnap?.exists()) {
+    try {
+      await updateDoc(dirRef, {
+        profilePictureUrl: safePictureUrl,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (dirErr) {
+      console.warn('Directory avatar sync notice:', dirErr);
+    }
   }
 }
 
@@ -1788,6 +1947,23 @@ export async function postContributionWithLedger(params: {
       });
     }
 
+    if (
+      params.totalAmountKes > 0 &&
+      /m-?pesa/i.test(paymentMethodStr) &&
+      params.memberUid !== 'GROUP'
+    ) {
+      await notifyTreasurersMshwariTransferNeeded({
+        amountKes: params.totalAmountKes,
+        mpesaCode: params.referenceCode || receiptNumber,
+        memberName: safeMemberName,
+        sourceLabel: 'Weekly Contribution',
+        relatedEntityType: 'contribution',
+        relatedEntityId: contribRef.id,
+        actor: params.actor,
+        directory: params.directory,
+      });
+    }
+
     return receiptNumber;
   } catch (err) {
     if (err instanceof Error && err.message.includes('DUPLICATE_MPESA_TRANSACTION')) {
@@ -1939,6 +2115,25 @@ export async function postStandaloneTransaction(params: {
         createdAt: serverTimestamp(),
       });
     });
+
+    const methodStr = String(params.paymentMethod || 'M-Pesa');
+    if (
+      params.direction === 'credit' &&
+      params.fundCategory !== 'mshwari_holding' &&
+      params.amountKes > 0 &&
+      /m-?pesa/i.test(methodStr)
+    ) {
+      await notifyTreasurersMshwariTransferNeeded({
+        amountKes: params.amountKes,
+        mpesaCode: params.referenceNumber || receiptNumber || txRef.id,
+        memberName: safeMemberName,
+        sourceLabel: params.type.replace(/_/g, ' '),
+        relatedEntityType: 'transaction',
+        relatedEntityId: txRef.id,
+        actor: params.actor,
+        directory: params.directory,
+      });
+    }
 
     return receiptNumber || txRef.id;
   } catch (err) {
@@ -3549,7 +3744,7 @@ export function computeNoticeRecipientUids(
   directory: DirectoryMember[],
   authorUid: string
 ): string[] {
-  const approved = directory.filter((m) => m.status === 'approved');
+  const approved = filterCountedApprovedMembers(directory);
   const targeted = approved.filter((m) => {
     if (audience === 'officers_only') {
       return ['secretary', 'treasurer', 'assistant_treasurer', 'chairperson', 'admin'].includes(m.role);
@@ -3667,7 +3862,7 @@ export async function broadcastMondayMeetNotifications(params: {
 }): Promise<number> {
   const cleanLink = clamp(params.meetLink || '', 200);
   if (!cleanLink) return 0;
-  const targets = params.approvedMembers.filter((m) => m.status === 'approved' && m.uid);
+  const targets = filterCountedApprovedMembers(params.approvedMembers).filter((m) => Boolean(m.uid));
   const approvedSlot = getApproved2027MeetingByDate(params.mondayIso);
   const resolvedAgenda = clamp(
     params.agendaSummary || approvedSlot?.defaultAgenda || '',
@@ -3819,7 +4014,7 @@ export async function broadcastNineTenMeetBellNotifications(params: {
 }): Promise<number> {
   const cleanLink = clamp(params.meetLink || '', 200);
   if (!cleanLink) return 0;
-  const targets = params.approvedMembers.filter((m) => m.status === 'approved' && m.uid);
+  const targets = filterCountedApprovedMembers(params.approvedMembers).filter((m) => Boolean(m.uid));
   const title = clamp(
     `9:10 PM EAT Meeting Starting Now — Ring Alert (${params.mondayIso})`,
     140
@@ -4155,7 +4350,10 @@ export async function applyMissedCutoffPenalties(params: {
   meetingResponses?: MeetingResponseRecord[];
   actor: UserAccount;
 }): Promise<number> {
-  if (params.missingMembers.length === 0) return 0;
+  const eligibleMissing = params.missingMembers.filter(
+    (m) => !isExcludedDuplicateMemberAccount(m)
+  );
+  if (eligibleMissing.length === 0) return 0;
 
   try {
     const batch = writeBatch(db);
@@ -4163,7 +4361,7 @@ export async function applyMissedCutoffPenalties(params: {
     const appliedNames: string[] = [];
     const safePenalty = Math.max(0, params.absencePenaltyKes);
 
-    for (const member of params.missingMembers) {
+    for (const member of eligibleMissing) {
       const attendanceId = `${params.weekDate}_${member.uid}`;
       const attRef = doc(db, 'attendance', attendanceId);
       const existing = await getDoc(attRef);
@@ -4589,7 +4787,11 @@ export async function saveOfficialContacts(
   actor: UserAccount
 ): Promise<void> {
   const ref = doc(db, 'officialContacts', 'support');
+  const payConfigRef = doc(db, 'config', 'payment');
   const auditRef = makeAuditRef();
+  const resolvedPhone = resolveOfficialTreasurerPhone(contacts.treasurerPhone);
+  const resolvedTreasName = clamp(contacts.treasurerName, SCHEMA_LIMITS.DISPLAY_NAME_MAX);
+  const safeActorName = clamp(actor.displayName, SCHEMA_LIMITS.DISPLAY_NAME_MAX);
   try {
     const batch = writeBatch(db);
     batch.set(ref, {
@@ -4597,13 +4799,23 @@ export async function saveOfficialContacts(
       chairpersonPhone: clamp(contacts.chairpersonPhone, SCHEMA_LIMITS.PHONE_MAX),
       secretaryName: clamp(contacts.secretaryName, SCHEMA_LIMITS.DISPLAY_NAME_MAX),
       secretaryPhone: clamp(contacts.secretaryPhone, SCHEMA_LIMITS.PHONE_MAX),
-      treasurerName: clamp(contacts.treasurerName, SCHEMA_LIMITS.DISPLAY_NAME_MAX),
-      treasurerPhone: clamp(contacts.treasurerPhone, SCHEMA_LIMITS.PHONE_MAX),
+      treasurerName: resolvedTreasName,
+      treasurerPhone: resolvedPhone,
       treasurerWhatsappEnabled: Boolean(contacts.treasurerWhatsappEnabled),
       technicalEmail: clamp(contacts.technicalEmail, SCHEMA_LIMITS.EMAIL_MAX),
       note: clamp(contacts.note, 240),
       updatedByUid: actor.uid,
-      updatedByName: clamp(actor.displayName, SCHEMA_LIMITS.DISPLAY_NAME_MAX),
+      updatedByName: safeActorName,
+      updatedAt: serverTimestamp(),
+    });
+    batch.set(payConfigRef, {
+      treasurerPhoneNumber: clamp(resolvedPhone, SCHEMA_LIMITS.PHONE_MAX),
+      treasurerName: resolvedTreasName || 'Official Treasurer',
+      defaultWeeklyContributionKes: 200,
+      inattendancePenaltyKes: 100,
+      latePenaltyKes: 50,
+      updatedByUid: actor.uid,
+      updatedByName: safeActorName,
       updatedAt: serverTimestamp(),
     });
     batch.set(auditRef, {
@@ -4611,11 +4823,11 @@ export async function saveOfficialContacts(
       entityType: 'officialContacts',
       entityId: 'support',
       summary: clamp(
-        `Updated protected Official Support Contacts (Treasurer WhatsApp=${Boolean(contacts.treasurerWhatsappEnabled)}).`,
+        `Updated protected Official Support Contacts and config/payment (Treasurer WhatsApp=${Boolean(contacts.treasurerWhatsappEnabled)}).`,
         SCHEMA_LIMITS.AUDIT_SUMMARY_MAX
       ),
       actorUid: actor.uid,
-      actorName: clamp(actor.displayName, SCHEMA_LIMITS.DISPLAY_NAME_MAX),
+      actorName: safeActorName,
       actorRole: actor.role,
       createdAt: serverTimestamp(),
     });
@@ -4625,10 +4837,45 @@ export async function saveOfficialContacts(
   }
 }
 
+export async function syncPaymentConfigFromContacts(params: {
+  treasurerPhoneNumber: string;
+  treasurerName?: string;
+  defaultWeeklyContributionKes?: number;
+  inattendancePenaltyKes?: number;
+  latePenaltyKes?: number;
+  actor: UserAccount;
+}): Promise<void> {
+  const payConfigRef = doc(db, 'config', 'payment');
+  const resolvedPhone = resolveOfficialTreasurerPhone(params.treasurerPhoneNumber);
+  const safeActorName = clamp(params.actor.displayName || 'Chairperson', SCHEMA_LIMITS.DISPLAY_NAME_MAX);
+  await setDoc(payConfigRef, {
+    treasurerPhoneNumber: clamp(resolvedPhone, SCHEMA_LIMITS.PHONE_MAX),
+    treasurerName: clamp(params.treasurerName || 'Official Treasurer', SCHEMA_LIMITS.DISPLAY_NAME_MAX),
+    defaultWeeklyContributionKes: Math.max(1, Math.round(params.defaultWeeklyContributionKes || 200)),
+    inattendancePenaltyKes: Math.max(0, Math.round(params.inattendancePenaltyKes || 100)),
+    latePenaltyKes: Math.max(0, Math.round(params.latePenaltyKes || 50)),
+    updatedByUid: params.actor.uid,
+    updatedByName: safeActorName,
+    updatedAt: serverTimestamp(),
+  });
+}
+
+export async function fetchAuthoritativePaymentConfig(): Promise<PaymentConfigRecord | null> {
+  try {
+    const snap = await getDoc(doc(db, 'config', 'payment'));
+    if (snap.exists()) {
+      return snap.data() as PaymentConfigRecord;
+    }
+  } catch {
+    // Fall back gracefully if offline or before bootstrap
+  }
+  return null;
+}
+
 const configuredApkUrl = ((typeof import.meta !== 'undefined' && import.meta.env?.VITE_ALLY_MEMBER_APK_URL) || '').trim();
 export const ALLY_MEMBER_APK_URL =
   configuredApkUrl ||
-  'https://github.com/zachotieno9-debug/Success-allies-apps/releases/download/v1.3.2/AllyMember.apk';
+  'https://github.com/zachotieno9-debug/Success-allies-apps/releases/download/v1.3.4/AllyMember.apk';
 
 export function isAllyMemberApkConfigured(): boolean {
   return ALLY_MEMBER_APK_URL.startsWith('https://');
@@ -4671,8 +4918,14 @@ export function buildAllyMemberPayUri(params: {
     sim: String(params.simSlot),
     ussd: '*334#',
     mode: params.mode || 'background',
+    backgroundMode: params.mode === 'foreground' ? 'false' : 'true',
+    autoDial: 'true',
+    autoStartUssd: 'true',
+    allowRespond: 'true',
     overlay: 'translucent',
     keepWebsiteOpen: 'true',
+    returnToWebsite: 'true',
+    portal: 'https://success-allies-2026-za.web.app',
     authoritativeSource: 'firestore',
     provider: params.provider || 'assisted_ussd_ally_member',
     preparingNotice: PAYMENT_PREPARING_MESSAGE,
@@ -4700,7 +4953,7 @@ export function buildAllyMemberPayUri(params: {
 
 export function launchAllyMemberApp(uri: string): void {
   if (typeof window === 'undefined' || !uri) return;
-  markExternalAppLaunchWindow(180_000);
+  markExternalAppLaunchWindow(600_000);
   try {
     // Top-level custom-scheme assignment inside a user gesture is the most reliable
     // way for Android Chrome and installed PWAs to invoke AllyMember without blocking
@@ -4726,8 +4979,124 @@ export function launchAllyMemberApp(uri: string): void {
   }
 }
 
+export function buildAlliesTreasurerCommandUri(params: {
+  commandId: string;
+  commandType:
+    | 'DEPOSIT_TO_MSHWARI'
+    | 'CHECK_MSHWARI_BALANCE'
+    | 'WITHDRAW_FROM_MSHWARI'
+    | 'REFUND_MEMBER'
+    | 'DISBURSE_SAVINGS'
+    | 'DISBURSE_LOAN';
+  amountKes: number;
+  purpose?: string;
+  recipientPhone?: string;
+  recipientName?: string;
+  authorizationId?: string;
+  mode?: 'background' | 'foreground';
+  createdAtIso?: string;
+}): string {
+  const qs = new URLSearchParams({
+    commandId: params.commandId,
+    commandType: params.commandType,
+    amountKes: String(Math.max(0, Math.round(params.amountKes || 0))),
+    currency: 'KES',
+    ussd: '*334#',
+    mode: params.mode || 'background',
+    backgroundMode: params.mode === 'foreground' ? 'false' : 'true',
+    autoDial: 'true',
+    autoStartUssd: 'true',
+    allowRespond: 'true',
+    overlay: 'translucent',
+    keepWebsiteOpen: 'true',
+    returnToWebsite: 'true',
+    pinEntry: 'manual_treasurer_only',
+    portal: 'https://success-allies-2026-za.web.app',
+    authoritativeSource: 'firestore',
+    createdAtIso: params.createdAtIso || new Date().toISOString(),
+  });
+  if (params.purpose?.trim()) {
+    qs.set('purpose', params.purpose.trim().slice(0, 160));
+  }
+  if (params.recipientPhone?.trim()) {
+    qs.set('recipientPhone', params.recipientPhone.trim());
+  }
+  if (params.recipientName?.trim()) {
+    qs.set('recipientName', params.recipientName.trim().slice(0, 80));
+  }
+  if (params.authorizationId?.trim()) {
+    qs.set('authorizationId', params.authorizationId.trim());
+  }
+  return `alliestreasurer://command?${qs.toString().replace(/\+/g, '%20')}`;
+}
+
+export function launchAlliesTreasurerApp(uri: string): void {
+  if (typeof window === 'undefined' || !uri) return;
+  markExternalAppLaunchWindow(600_000);
+  try {
+    window.location.assign(uri);
+  } catch {
+    try {
+      const anchor = document.createElement('a');
+      anchor.href = uri;
+      anchor.rel = 'noopener';
+      document.body.appendChild(anchor);
+      anchor.click();
+      window.setTimeout(() => {
+        try {
+          anchor.remove();
+        } catch {
+          // Ignore cleanup errors
+        }
+      }, 1500);
+    } catch {
+      // Browser blocked custom scheme; direct clickable link remains rendered in the panel
+    }
+  }
+}
+
 export function generatePaymentRequestId(): string {
   return doc(collection(db, 'paymentRequests')).id;
+}
+
+function mapUssdStatusToStandardStatus(ussdStatus: UssdSessionStatus): StandardPaymentStatus {
+  switch (ussdStatus) {
+    case 'request_received':
+      return 'received';
+    case 'preparing_ussd':
+      return 'preparing';
+    case 'waiting_mpesa_confirmation':
+      return 'awaiting_pin';
+    case 'payment_confirmed':
+    case 'member_confirmed':
+      return 'awaiting_sms_verification';
+    case 'cancelled':
+      return 'cancelled';
+    case 'failed':
+      return 'failed';
+    case 'timed_out':
+      return 'timed_out';
+    default:
+      return 'pending_device';
+  }
+}
+
+async function syncStandardPaymentDocNonFatal(
+  requestId: string,
+  payload: Record<string, unknown>
+): Promise<void> {
+  if (!requestId) return;
+  try {
+    const stdRef = doc(db, 'payment_requests', requestId);
+    const snap = await getDoc(stdRef);
+    if (!snap.exists()) return;
+    await updateDoc(stdRef, {
+      ...payload,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    console.warn(`Non-fatal sync skipped for payment_requests/${requestId}:`, err);
+  }
 }
 
 const inFlightPaymentRequestKeys = new Set<string>();
@@ -4735,8 +5104,10 @@ const inFlightPaymentRequestKeys = new Set<string>();
 export async function createPaymentRequest(params: {
   actor: UserAccount;
   category: PaymentCategory;
+  standardCategory?: StandardPaymentCategory;
   amountKes: number;
   lockedPolicyAmountKes?: number | null;
+  outstandingLoanBalanceKes?: number | null;
   configuredTreasurerPhone?: string | null;
   notes: string;
   relatedEntityType?: '' | 'loan' | 'attendance' | 'contribution';
@@ -4750,15 +5121,28 @@ export async function createPaymentRequest(params: {
   customRequestId?: string;
 }): Promise<{ requestId: string; reusedExisting: boolean }> {
   const safeName = ensureSafeMemberName(params.actor.displayName);
+  // Use live-subscribed authoritative Treasurer phone immediately so Firestore writes
+  // complete before AllyMember responds; fetch only if not already provided.
+  const preConfiguredPhone = params.configuredTreasurerPhone?.trim() || '';
+  const livePaymentConfig = preConfiguredPhone ? null : await fetchAuthoritativePaymentConfig();
+  const authoritativeConfiguredPhone =
+    livePaymentConfig?.treasurerPhoneNumber?.trim() ||
+    preConfiguredPhone ||
+    params.treasurerPhone;
+  const authoritativeTreasName =
+    livePaymentConfig?.treasurerName?.trim() || params.treasurerName;
+
   const validated = validateAuthoritativePaymentInitiation({
     memberUid: params.actor.uid,
     memberName: safeName,
     category: params.category,
+    standardCategory: params.standardCategory,
     requestedAmountKes: params.amountKes,
     lockedPolicyAmountKes: params.lockedPolicyAmountKes,
-    configuredTreasurerPhone: params.configuredTreasurerPhone ?? params.treasurerPhone,
+    outstandingLoanBalanceKes: params.outstandingLoanBalanceKes,
+    configuredTreasurerPhone: authoritativeConfiguredPhone,
     requestedTreasurerPhone: params.treasurerPhone,
-    treasurerName: params.treasurerName,
+    treasurerName: authoritativeTreasName,
   });
   const roundedAmount = validated.amountKes;
   const relType = params.relatedEntityType || '';
@@ -4779,6 +5163,10 @@ export async function createPaymentRequest(params: {
           ussdStatus: 'ussd_triggered',
           preparationNote: '',
           updatedAt: serverTimestamp(),
+        });
+        await syncStandardPaymentDocNonFatal(reusableRequest.id, {
+          status: 'pending_device',
+          preparationNote: '',
         });
       } catch {
         // Non-fatal if doc is unchanged or temporarily offline
@@ -4804,6 +5192,7 @@ export async function createPaymentRequest(params: {
   const safeMpesaName = clamp(params.actor.mpesaName || '', SCHEMA_LIMITS.DISPLAY_NAME_MAX);
   const nowIso = params.requestCreatedAtIso || new Date().toISOString();
   const expiresAtIso = new Date(Date.now() + 12 * 60 * 60 * 1000).toISOString();
+  const providerId = params.paymentProvider || 'assisted_ussd_ally_member';
 
   try {
     await setDoc(reqRef, {
@@ -4819,7 +5208,7 @@ export async function createPaymentRequest(params: {
       targetAccount: categoryMeta.targetAccount,
       expiresAtIso,
       schemaVersion: '2.1',
-      paymentProvider: params.paymentProvider || 'assisted_ussd_ally_member',
+      paymentProvider: providerId,
       ussdStatus: 'ussd_triggered',
       preparationNote: '',
       requestCreatedAtIso: clamp(nowIso, 40),
@@ -4843,6 +5232,41 @@ export async function createPaymentRequest(params: {
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
+
+    if (validated.standardCategory) {
+      try {
+        await setDoc(doc(db, 'payment_requests', reqRef.id), {
+          requestId: reqRef.id,
+          source: 'website',
+          memberId: params.actor.uid,
+          memberName: safeName,
+          category: validated.standardCategory,
+          amount: roundedAmount,
+          treasurerPhone: clamp(validated.treasurerPhone, SCHEMA_LIMITS.PHONE_MAX),
+          status: 'pending_device',
+          treasurerName: clamp(validated.treasurerName, SCHEMA_LIMITS.DISPLAY_NAME_MAX),
+          providerId,
+          selectedSimSlot: params.selectedSimSlot,
+          legacyRequestId: reqRef.id,
+          notes: clamp(params.notes || '', SCHEMA_LIMITS.PAYMENT_NOTES_MAX),
+          preparationNote: '',
+          statusReason: '',
+          mpesaCode: '',
+          relatedEntityType: relType,
+          relatedEntityId: relId,
+          verifiedByUid: '',
+          verifiedByName: '',
+          verifiedAt: null,
+          postedEntityType: '',
+          postedEntityId: '',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } catch (stdErr) {
+        console.warn(`Non-fatal payment_requests/${reqRef.id} create mirror skipped:`, stdErr);
+      }
+    }
+
     return { requestId: reqRef.id, reusedExisting: false };
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `paymentRequests/${reqRef.id}`);
@@ -4865,8 +5289,143 @@ export async function updatePaymentRequestUssdStatus(params: {
       payload.preparationNote = clamp(params.preparationNote, 200);
     }
     await updateDoc(doc(db, 'paymentRequests', params.requestId), payload);
+    const stdPayload: Record<string, unknown> = {
+      status: mapUssdStatusToStandardStatus(params.ussdStatus),
+    };
+    if (typeof params.preparationNote === 'string') {
+      stdPayload.preparationNote = clamp(params.preparationNote, 200);
+    }
+    await syncStandardPaymentDocNonFatal(params.requestId, stdPayload);
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, `paymentRequests/${params.requestId}`);
+  }
+}
+
+export async function markStandardPaymentRequestTimedOut(requestId: string): Promise<void> {
+  if (!requestId) return;
+  try {
+    const stdRef = doc(db, 'payment_requests', requestId);
+    const snap = await getDoc(stdRef);
+    if (snap.exists()) {
+      const data = snap.data() as StandardPaymentRequestRecord;
+      if (
+        data.status === 'pending_device' ||
+        data.status === 'received' ||
+        data.status === 'preparing'
+      ) {
+        await updateDoc(stdRef, {
+          status: 'timed_out',
+          statusReason: 'Timed out after 60 seconds waiting for AllyMember response.',
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+  } catch (err) {
+    console.warn(`Unable to mark payment_requests/${requestId} timed_out:`, err);
+  }
+
+  try {
+    const legRef = doc(db, 'paymentRequests', requestId);
+    const legSnap = await getDoc(legRef);
+    if (legSnap.exists()) {
+      const legData = legSnap.data() as PaymentRequestRecord;
+      if (
+        legData.status === 'initiated' &&
+        (legData.ussdStatus === 'ussd_triggered' ||
+          legData.ussdStatus === 'request_received' ||
+          legData.ussdStatus === 'preparing_ussd')
+      ) {
+        await updateDoc(legRef, {
+          ussdStatus: 'timed_out',
+          preparationNote: 'Timed out after 60 seconds waiting for AllyMember response.',
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+  } catch {
+    // Non-fatal mirror timeout update
+  }
+}
+
+export async function cancelStandardPaymentRequest(requestId: string): Promise<void> {
+  if (!requestId) return;
+  try {
+    const stdRef = doc(db, 'payment_requests', requestId);
+    const snap = await getDoc(stdRef);
+    if (snap.exists()) {
+      const data = snap.data() as StandardPaymentRequestRecord;
+      if (data.status !== 'confirmed' && data.status !== 'cancelled') {
+        await updateDoc(stdRef, {
+          status: 'cancelled',
+          statusReason: 'Cancelled by member.',
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `payment_requests/${requestId}`);
+  }
+  try {
+    const legRef = doc(db, 'paymentRequests', requestId);
+    const legSnap = await getDoc(legRef);
+    if (legSnap.exists()) {
+      const legData = legSnap.data() as PaymentRequestRecord;
+      if (legData.status === 'initiated' || legData.status === 'awaiting_verification') {
+        await updateDoc(legRef, {
+          status: 'cancelled',
+          ussdStatus: 'cancelled',
+          reconciliationStatus: 'rejected',
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+  } catch {
+    // Non-fatal if USSD request has no legacy doc
+  }
+}
+
+export async function submitStandardPaymentMpesaCode(params: {
+  requestId: string;
+  mpesaCode: string;
+}): Promise<void> {
+  const normalized = clamp(
+    params.mpesaCode.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, ''),
+    SCHEMA_LIMITS.MPESA_CODE_MAX
+  );
+  if (normalized.length < 4) {
+    throw new Error('Enter a valid M-Pesa confirmation code (at least 4 characters).');
+  }
+  try {
+    const stdRef = doc(db, 'payment_requests', params.requestId);
+    const snap = await getDoc(stdRef);
+    if (snap.exists()) {
+      await updateDoc(stdRef, {
+        mpesaCode: normalized,
+        status: 'awaiting_sms_verification',
+        preparationNote: 'M-Pesa reference submitted. Waiting for Treasurer SMS verification.',
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `payment_requests/${params.requestId}`);
+  }
+  try {
+    const legRef = doc(db, 'paymentRequests', params.requestId);
+    const legSnap = await getDoc(legRef);
+    if (legSnap.exists()) {
+      const legData = legSnap.data() as PaymentRequestRecord;
+      if (legData.status === 'initiated' || legData.status === 'awaiting_verification') {
+        await updateDoc(legRef, {
+          mpesaCode: normalized,
+          submittedAt: serverTimestamp(),
+          status: 'awaiting_verification',
+          ussdStatus: 'member_confirmed',
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+  } catch {
+    // Non-fatal if standard USSD request has no legacy doc
   }
 }
 
@@ -4888,6 +5447,11 @@ export async function submitPaymentMpesaCode(params: {
       status: 'awaiting_verification',
       ussdStatus: 'member_confirmed',
       updatedAt: serverTimestamp(),
+    });
+    await syncStandardPaymentDocNonFatal(params.requestId, {
+      mpesaCode: normalized,
+      status: 'awaiting_sms_verification',
+      preparationNote: 'M-Pesa reference submitted. Waiting for Treasurer SMS verification.',
     });
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, `paymentRequests/${params.requestId}`);
@@ -4994,6 +5558,16 @@ export async function finalizeMatchedPaymentRequestAsVerified(params: {
     handleFirestoreError(err, OperationType.UPDATE, `paymentRequests/${req.id}`);
   }
 
+  await syncStandardPaymentDocNonFatal(req.id, {
+    status: 'confirmed',
+    mpesaCode: cleanCode,
+    verifiedByUid: params.actor.uid,
+    verifiedByName: safeActorName,
+    verifiedAt: serverTimestamp(),
+    postedEntityType: params.postedEntityType,
+    postedEntityId: clamp(params.postedEntityId, 128),
+  });
+
   await createInAppNotification({
     targetUid: req.memberUid,
     targetRole: 'member',
@@ -5026,6 +5600,10 @@ export async function cancelPaymentRequest(requestId: string): Promise<void> {
       ussdStatus: 'cancelled',
       reconciliationStatus: 'rejected',
       updatedAt: serverTimestamp(),
+    });
+    await syncStandardPaymentDocNonFatal(requestId, {
+      status: 'cancelled',
+      statusReason: 'Cancelled by member.',
     });
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, `paymentRequests/${requestId}`);
@@ -5100,6 +5678,13 @@ export async function rejectPaymentRequest(params: {
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, `paymentRequests/${params.request.id}`);
   }
+
+  await syncStandardPaymentDocNonFatal(params.request.id, {
+    status: 'failed',
+    statusReason: cleanReason,
+    verifiedByUid: params.actor.uid,
+    verifiedByName: safeActorName,
+  });
 }
 
 export async function verifyAndPostPaymentRequest(params: {
@@ -5424,6 +6009,17 @@ export async function verifyAndPostPaymentRequest(params: {
       providerName: req.source === 'ally_member' ? 'AllyMember Push & Portal Inbox' : 'Portal In-App Alert',
       sourceApp: req.source === 'ally_member' ? 'ally_member' : 'website',
     },
+  });
+
+  await notifyTreasurersMshwariTransferNeeded({
+    amountKes: req.amountKes,
+    mpesaCode: cleanCode,
+    memberName: req.memberName,
+    sourceLabel: `Verified ${req.category.replace(/_/g, ' ')}`,
+    relatedEntityType: postedEntityType,
+    relatedEntityId: postedEntityId,
+    actor: params.actor,
+    directory: params.directory,
   });
 
   return { postedEntityType, postedEntityId, mpesaCode: cleanCode };
@@ -5814,6 +6410,15 @@ export async function verifyAndPostTreasurerSubmissionDirect(params: {
     } catch (e) {
       console.warn(`Could not close linked paymentRequests/${params.linkedPaymentRequest.id}`, e);
     }
+    await syncStandardPaymentDocNonFatal(params.linkedPaymentRequest.id, {
+      status: 'confirmed',
+      mpesaCode: cleanCode,
+      verifiedByUid: params.actor.uid,
+      verifiedByName: safeActorName,
+      verifiedAt: serverTimestamp(),
+      postedEntityType,
+      postedEntityId: clamp(postedEntityId, 128),
+    });
   }
 
   if (params.attendanceId) {
@@ -5917,7 +6522,309 @@ export async function verifyAndPostTreasurerSubmissionDirect(params: {
     });
   }
 
+  await notifyTreasurersMshwariTransferNeeded({
+    amountKes: sub.amountKes,
+    mpesaCode: cleanCode,
+    memberName: targetName,
+    sourceLabel: `Verified ${params.allocationAccount.replace(/_/g, ' ')}`,
+    relatedEntityType: postedEntityType,
+    relatedEntityId: postedEntityId,
+    actor: params.actor,
+    directory: params.directory,
+  });
+
   return { postedEntityType, postedEntityId };
+}
+
+/**
+ * Posts an AllyMember Simulated USSD (`payment_requests/{requestId}`) payment
+ * ONLY after Treasurer SMS verification confirms a real M-Pesa transaction code.
+ */
+export async function verifyAndPostStandardPaymentRequest(params: {
+  request: StandardPaymentRequestRecord;
+  mpesaCode: string;
+  paymentDate?: string;
+  notes?: string;
+  groupConfig: GroupConfig;
+  existingContributions: ContributionRecord[];
+  existingTransactions: LedgerTransaction[];
+  existingPaymentRequests?: PaymentRequestRecord[];
+  loan?: LoanRecord | null;
+  existingRepayments?: RepaymentRecord[];
+  directory?: DirectoryMember[];
+  actor: UserAccount;
+}): Promise<{ postedEntityType: 'contribution' | 'repayment' | 'transaction'; postedEntityId: string; mpesaCode: string }> {
+  const stdReq = params.request;
+  const reqId = stdReq.requestId || stdReq.id;
+  if (!reqId) {
+    throw new Error('Standard payment request ID is missing.');
+  }
+
+  const cleanCode = clamp(
+    params.mpesaCode.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, ''),
+    SCHEMA_LIMITS.MPESA_CODE_MAX
+  );
+  if (cleanCode.length < 4) {
+    throw new Error('Enter a valid M-Pesa confirmation code (at least 4 characters) before verifying.');
+  }
+
+  const stdRef = doc(db, 'payment_requests', reqId);
+  const liveSnap = await getDoc(stdRef);
+  if (!liveSnap.exists()) {
+    throw new Error('Payment request record no longer exists.');
+  }
+  const liveStd = liveSnap.data() as StandardPaymentRequestRecord;
+  if (liveStd.status === 'confirmed') {
+    throw new Error(
+      `This payment request is already confirmed (${liveStd.postedEntityId || liveStd.mpesaCode}). Duplicate posting blocked.`
+    );
+  }
+  if (liveStd.status === 'cancelled') {
+    throw new Error('Cancelled payment requests cannot be confirmed.');
+  }
+
+  const roundedAmount = Math.round(Number(liveStd.amount) || Number(stdReq.amount) || 0);
+  if (roundedAmount <= 0) {
+    throw new Error('Payment request amount must be greater than KES 0.');
+  }
+
+  const existingSameMemberPost = findMatchingExistingLedgerPost({
+    mpesaCode: cleanCode,
+    memberUid: liveStd.memberId,
+    amountKes: roundedAmount,
+    existingContributions: params.existingContributions,
+    existingTransactions: params.existingTransactions,
+  });
+
+  if (
+    !existingSameMemberPost &&
+    isDuplicateMpesaReferenceCode({
+      mpesaCode: cleanCode,
+      existingContributions: params.existingContributions,
+      existingTransactions: params.existingTransactions,
+      existingPaymentRequests: params.existingPaymentRequests,
+    })
+  ) {
+    throw new Error(`M-Pesa reference "${cleanCode}" is already recorded in the ledger. Duplicate posting blocked.`);
+  }
+
+  const payDate = clamp(params.paymentDate || getTodayNairobiIso(), SCHEMA_LIMITS.DATE_MAX);
+  const extraNote = clamp(
+    params.notes || liveStd.notes || `Verified ${liveStd.source === 'allymember_ussd' ? 'AllyMember USSD' : 'Website'} ${liveStd.category} (${cleanCode})`,
+    SCHEMA_LIMITS.NOTE_MAX
+  );
+
+  let postedEntityType: 'contribution' | 'repayment' | 'transaction' = 'contribution';
+  let postedEntityId = '';
+
+  if (existingSameMemberPost) {
+    postedEntityType = existingSameMemberPost.postedEntityType;
+    postedEntityId = existingSameMemberPost.postedEntityId;
+  } else if (liveStd.category === 'Weekly Contribution') {
+    postedEntityId = await postContributionWithLedger({
+      memberUid: liveStd.memberId,
+      memberName: liveStd.memberName,
+      weekDate: payDate,
+      totalAmountKes: roundedAmount,
+      storageAccountLabel: 'M-Shwari (Temporary Storage)',
+      referenceCode: cleanCode,
+      notes: extraNote,
+      config: params.groupConfig,
+      actor: params.actor,
+      directory: params.directory,
+    });
+    postedEntityType = 'contribution';
+  } else if (
+    liveStd.category === 'Inattendance Penalty Fee' ||
+    liveStd.category === 'Late Penalty Fee'
+  ) {
+    const penaltyType =
+      liveStd.category === 'Late Penalty Fee' ? 'penalty_late' : 'penalty_absence';
+    postedEntityId = await postStandaloneTransaction({
+      memberUid: liveStd.memberId,
+      memberName: liveStd.memberName,
+      transactionDate: payDate,
+      type: penaltyType,
+      direction: 'credit',
+      fundCategory: 'penalty_income',
+      amountKes: roundedAmount,
+      referenceNumber: cleanCode,
+      description:
+        liveStd.category === 'Late Penalty Fee'
+          ? `Verified Late Penalty Fee payment (${cleanCode})`
+          : `Verified Inattendance Penalty Fee payment (${cleanCode})`,
+      issueReceipt: true,
+      actor: params.actor,
+      directory: params.directory,
+    });
+    postedEntityType = 'transaction';
+  } else {
+    if (!params.loan?.id) {
+      throw new Error(`Select an active disbursed/overdue loan for ${liveStd.memberName} before posting loan repayment.`);
+    }
+    const existingRepays = params.existingRepayments || [];
+    const pos = computeLoanLivePosition({
+      loan: params.loan,
+      repayments: existingRepays,
+      asOfDate: payDate,
+    });
+    const interestPortionKes = Math.min(roundedAmount, Math.max(0, Math.round(pos.remainingInterestKes)));
+    const principalPortionKes = Math.max(0, roundedAmount - interestPortionKes);
+    const res = await recordLoanRepayment({
+      loan: params.loan,
+      existingRepayments: existingRepays,
+      existingTransactions: params.existingTransactions,
+      principalPortionKes,
+      interestPortionKes,
+      repaymentDate: payDate,
+      referenceCode: cleanCode,
+      notes: extraNote,
+      actor: params.actor,
+      directory: params.directory,
+    });
+    postedEntityType = 'repayment';
+    postedEntityId = res.receiptNumber;
+  }
+
+  const safeActorName = ensureSafeActorName(params.actor.displayName);
+  const auditRef = makeAuditRef();
+  try {
+    const batch = writeBatch(db);
+    batch.update(stdRef, {
+      status: 'confirmed',
+      mpesaCode: cleanCode,
+      verifiedByUid: params.actor.uid,
+      verifiedByName: safeActorName,
+      verifiedAt: serverTimestamp(),
+      postedEntityType,
+      postedEntityId: clamp(postedEntityId, 128),
+      updatedAt: serverTimestamp(),
+    });
+    batch.set(auditRef, {
+      action: 'STANDARD_PAYMENT_REQUEST_VERIFIED',
+      entityType: 'paymentRequest',
+      entityId: reqId,
+      summary: clamp(
+        `Verified & posted ${liveStd.category} (${formatKes(roundedAmount)}) from ${liveStd.source} for ${liveStd.memberName} (Ref: ${cleanCode}, Posted: ${postedEntityType} ${postedEntityId}).`,
+        SCHEMA_LIMITS.AUDIT_SUMMARY_MAX
+      ),
+      actorUid: params.actor.uid,
+      actorName: safeActorName,
+      actorRole: params.actor.role,
+      createdAt: serverTimestamp(),
+    });
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `payment_requests/${reqId}`);
+  }
+
+  // Also close linked legacy paymentRequests/{reqId} if one exists
+  try {
+    const legRef = doc(db, 'paymentRequests', reqId);
+    const legSnap = await getDoc(legRef);
+    if (legSnap.exists()) {
+      const legData = legSnap.data() as PaymentRequestRecord;
+      if (legData.status !== 'verified') {
+        await updateDoc(legRef, {
+          status: 'verified',
+          reconciliationStatus: 'verified_posted',
+          mpesaCode: cleanCode,
+          verifiedByUid: params.actor.uid,
+          verifiedByName: safeActorName,
+          verifiedAt: serverTimestamp(),
+          postedEntityType,
+          postedEntityId: clamp(postedEntityId, 128),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+  } catch {
+    // Non-fatal if USSD request had no legacy doc
+  }
+
+  // Clear matching unsettled attendance penalty if penalty fee verified
+  if (
+    liveStd.category === 'Late Penalty Fee' ||
+    liveStd.category === 'Inattendance Penalty Fee'
+  ) {
+    try {
+      const attSnap = await getDocs(
+        query(collection(db, 'attendance'), where('memberUid', '==', liveStd.memberId))
+      );
+      const unsettled = attSnap.docs
+        .map((d) => ({ id: d.id, ...(d.data() as AttendanceCheckInRecord) }))
+        .filter(
+          (a) =>
+            a.chairDecision === 'penalty_accepted' &&
+            (Number(a.penaltyKes) || 0) > 0 &&
+            a.finePaid !== true &&
+            a.paid !== true &&
+            a.fineStatus !== 'paid'
+        )
+        .sort((a, b) => (a.weekDate || '').localeCompare(b.weekDate || ''));
+      const preferredStatus =
+        liveStd.category === 'Late Penalty Fee' ? 'late' : 'absent_cutoff';
+      const exactIdx = unsettled.findIndex(
+        (a) =>
+          a.status === preferredStatus &&
+          Math.round(Number(a.penaltyKes)) === roundedAmount
+      );
+      const fallbackIdx =
+        exactIdx >= 0
+          ? exactIdx
+          : unsettled.findIndex((a) => Math.round(Number(a.penaltyKes)) === roundedAmount);
+      if (fallbackIdx >= 0) {
+        await updateDoc(doc(db, 'attendance', unsettled[fallbackIdx].id), {
+          finePaid: true,
+          paid: true,
+          fineStatus: 'paid',
+          paidReceiptNumber: clamp(postedEntityId, SCHEMA_LIMITS.RECEIPT_MAX),
+          paidReferenceCode: cleanCode,
+          paidAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    } catch {
+      // Non-fatal attendance fine clearing
+    }
+  }
+
+  await createInAppNotification({
+    targetUid: liveStd.memberId,
+    targetRole: 'member',
+    senderUid: params.actor.uid,
+    senderName: safeActorName,
+    category: 'system',
+    title: 'M-Pesa Payment Verified & Posted',
+    message: `Your ${liveStd.category} payment of ${formatKes(roundedAmount)} (M-Pesa ${cleanCode}) has been verified and posted (${postedEntityId}).`,
+    relatedEntityType: postedEntityType,
+    relatedEntityId: postedEntityId,
+    deliveryLog: {
+      memberName: liveStd.memberName,
+      receiptNumber: postedEntityId,
+      mpesaCode: cleanCode,
+      amountKes: roundedAmount,
+      paymentCategory: liveStd.category,
+      providerName:
+        liveStd.source === 'allymember_ussd'
+          ? 'AllyMember USSD + Portal Inbox'
+          : 'AllyMember Push & Portal Inbox',
+      sourceApp: liveStd.source === 'allymember_ussd' ? 'ally_member' : 'website',
+    },
+  });
+
+  await notifyTreasurersMshwariTransferNeeded({
+    amountKes: roundedAmount,
+    mpesaCode: cleanCode,
+    memberName: liveStd.memberName,
+    sourceLabel: `Verified ${liveStd.category}`,
+    relatedEntityType: postedEntityType,
+    relatedEntityId: postedEntityId,
+    actor: params.actor,
+    directory: params.directory,
+  });
+
+  return { postedEntityType, postedEntityId, mpesaCode: cleanCode };
 }
 
 export async function sendComplianceAlertNotification(params: {
@@ -6761,7 +7668,7 @@ export async function ensureAndBroadcastFortnightlyMeetingNotice(params: {
     220
   );
 
-  const targets = params.approvedMembers.filter((m) => m.status === 'approved' && m.uid);
+  const targets = filterCountedApprovedMembers(params.approvedMembers).filter((m) => Boolean(m.uid));
   const waveSlug =
     params.wave === '08:10_EAT' ? '0810' : params.wave === '20:30_EAT' ? '2030' : '2100';
   const dateSlug = params.mondayIso.replace(/[^a-zA-Z0-9_-]/g, '_');

@@ -1,3 +1,4 @@
+import { filterCountedApprovedMembers } from './memberVisibility';
 import type {
   AnnouncementRecord,
   AttendanceCheckInRecord,
@@ -617,7 +618,7 @@ export function runLocalSavaEngine(input: SavaLocalEngineInput): SavaEngineResul
   const isChairperson = callerRole === 'chairperson' || callerRole === 'admin';
   const isFinanceOfficer = isTreasurer || isChairperson;
 
-  const approvedMembers = input.directory.filter((d) => d.status === 'approved');
+  const approvedMembers = filterCountedApprovedMembers(input.directory);
   const otherNamedMember = findMentionedMember(raw, approvedMembers, input.userAccount.uid);
 
   // Guard 4: Strict Privacy & Role-Scoped Manual Guard (Phase 11 exact refusal)

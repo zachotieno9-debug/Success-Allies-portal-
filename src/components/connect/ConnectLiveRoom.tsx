@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type MouseEvent } from 'react';
+import { filterCountedApprovedMembers } from '../../lib/memberVisibility';
 import {
   ConnectionQuality,
   ConnectionState,
@@ -703,7 +704,7 @@ export function ConnectLiveRoom({
   }, [currentUser.profilePictureUrl, currentUser.uid, directory]);
 
   const approvedMembers = useMemo(
-    () => directory.filter((m) => m.status === 'approved'),
+    () => filterCountedApprovedMembers(directory),
     [directory]
   );
 

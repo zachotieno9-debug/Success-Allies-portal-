@@ -45,9 +45,9 @@ function readEnvString(value: unknown): string {
 }
 
 const OFFICIAL_ALLY_MEMBER_APK_URL =
-  'https://github.com/zachotieno9-debug/Success-allies-apps/releases/download/v1.3.2/AllyMember.apk';
+  'https://github.com/zachotieno9-debug/Success-allies-apps/releases/download/v1.3.4/AllyMember.apk';
 const OFFICIAL_ALLIES_TREASURER_APK_URL =
-  'https://github.com/zachotieno9-debug/Success-allies-apps/releases/download/v1.1.3/AlliesTreasurer.apk';
+  'https://github.com/zachotieno9-debug/Success-allies-apps/releases/download/v1.1.5/AlliesTreasurer.apk';
 const DEFAULT_CONNECT_API_BASE = 'https://success-allies-portal-8.onrender.com';
 
 const configuredAllyMemberApkUrl =
@@ -224,7 +224,7 @@ export async function fetchCompanionAppVersion(
     const contentType = res.headers.get('content-type') || '';
     // Avoid parsing Firebase Hosting's SPA index.html fallback when JSON hasn't been uploaded yet
     if (!contentType.includes('application/json')) return null;
-    const data = (await res.json()) as Partial<CompanionAppManifest>;
+    const data = (await res.json()) as Partial<CompanionAppManifest> & { downloadUrl?: string };
     if (
       !data ||
       typeof data.versionCode !== 'number' ||
@@ -235,10 +235,13 @@ export async function fetchCompanionAppVersion(
     ) {
       return null;
     }
-    const apkUrl =
+    const rawManifestApkUrl =
       typeof data.apkUrl === 'string' && data.apkUrl.trim()
         ? data.apkUrl.trim()
-        : app.configuredApkUrl || app.defaultApkUrl;
+        : typeof data.downloadUrl === 'string' && data.downloadUrl.trim()
+          ? data.downloadUrl.trim()
+          : '';
+    const apkUrl = rawManifestApkUrl || app.configuredApkUrl || app.defaultApkUrl;
     if (apkUrl.startsWith('/')) {
       try {
         const apkHead = await fetch(apkUrl, { method: 'HEAD', cache: 'no-store' });
@@ -697,3 +700,6 @@ export function openAllyMemberNativeHostBridge(
   }
   return launchedPromise.then((launched) => ({ launched, uri }));
 }
+
+
+

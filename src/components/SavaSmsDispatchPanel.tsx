@@ -28,6 +28,7 @@ import {
   type SavaSmsRecommendation,
   type SavaSmsTone,
 } from '../lib/savaSmsEngine';
+import { filterCountedApprovedMembers } from '../lib/memberVisibility';
 import { queueSavaSmsBatch, queueSmsDispatchLog } from '../lib/portalService';
 import { normalizeEffectiveGroupConfig } from '../lib/accounting';
 
@@ -82,7 +83,7 @@ export function SavaSmsDispatchPanel({
   const [draftingWithSava, setDraftingWithSava] = useState(false);
 
   const approvedMembers = useMemo(
-    () => directory.filter((m) => m.status === 'approved'),
+    () => filterCountedApprovedMembers(directory),
     [directory]
   );
 
@@ -232,7 +233,7 @@ export function SavaSmsDispatchPanel({
         const aiText = (data.text || '').replace(/^["']+|["']+$/g, '').trim().slice(0, 620);
         if (aiText.length >= 10) {
           setManualMessage(aiText);
-          setNotice('SAVA (Gemini AI) drafted your SMS using {name} and {memberCode} placeholders.');
+          setNotice('SAVA drafted your SMS using {name} and {memberCode} placeholders.');
           return;
         }
       }

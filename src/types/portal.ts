@@ -19,6 +19,7 @@ export interface UserAccount {
   status: AccountStatus;
   memberCode: string;
   joinedDate: string;
+  excludeFromGroupCounts?: boolean;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
 }
@@ -44,6 +45,7 @@ export interface DirectoryMember {
   status: Exclude<AccountStatus, 'pending' | 'rejected'>;
   memberCode: string;
   joinedDate: string;
+  excludeFromGroupCounts?: boolean;
   updatedAt?: Timestamp;
 }
 
@@ -815,6 +817,66 @@ export interface PaymentRequestRecord {
   updatedAt?: Timestamp;
 }
 
+export type StandardPaymentCategory =
+  | 'Weekly Contribution'
+  | 'Inattendance Penalty Fee'
+  | 'Late Penalty Fee'
+  | 'Full Loan Repayment'
+  | 'Partial Loan Repayment';
+
+export type StandardPaymentSource = 'website' | 'allymember_ussd';
+
+export type StandardPaymentStatus =
+  | 'pending_device'
+  | 'received'
+  | 'preparing'
+  | 'awaiting_pin'
+  | 'awaiting_sms_verification'
+  | 'confirmed'
+  | 'cancelled'
+  | 'failed'
+  | 'timed_out';
+
+export interface PaymentConfigRecord {
+  treasurerPhoneNumber: string;
+  treasurerName?: string;
+  defaultWeeklyContributionKes?: number;
+  inattendancePenaltyKes?: number;
+  latePenaltyKes?: number;
+  updatedByUid?: string;
+  updatedByName?: string;
+  updatedAt?: Timestamp;
+}
+
+export interface StandardPaymentRequestRecord {
+  id?: string;
+  requestId: string;
+  source: StandardPaymentSource;
+  memberId: string;
+  memberName: string;
+  category: StandardPaymentCategory;
+  amount: number;
+  treasurerPhone: string;
+  status: StandardPaymentStatus;
+  treasurerName?: string;
+  providerId?: PaymentProviderId;
+  selectedSimSlot?: PaymentSimSlot;
+  legacyRequestId?: string;
+  notes?: string;
+  preparationNote?: string;
+  statusReason?: string;
+  mpesaCode?: string;
+  relatedEntityType?: '' | 'loan' | 'attendance' | 'contribution';
+  relatedEntityId?: string;
+  verifiedByUid?: string;
+  verifiedByName?: string;
+  verifiedAt?: Timestamp | null;
+  postedEntityType?: string;
+  postedEntityId?: string;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
 export type TreasurerMatchingResult =
   | 'exact_match'
   | 'ambiguous_review'
@@ -1147,3 +1209,241 @@ export interface ConnectSavaMinutesDraft {
   meetingCode?: string;
 }
 
+// =============================================================================
+// Comprehensive Financial Management Upgrade Types
+// (Website + Ally Treasurer Command Queue Contract)
+// =============================================================================
+
+export type ReversalRequestStatus =
+  | 'PENDING'
+  | 'APPROVED'
+  | 'REJECTED'
+  | 'PROCESSING'
+  | 'REFUNDED'
+  | 'FAILED';
+
+export type GovernanceDecisionStatus = 'pending' | 'approved' | 'rejected';
+
+export interface ReversalDecisionRecord {
+  status: GovernanceDecisionStatus;
+  uid: string;
+  name: string;
+  role: string;
+  note: string;
+  decidedAtIso: string;
+}
+
+export type ReversalOriginalEntityType = 'contribution' | 'transaction' | 'payment_request';
+
+export interface ReversalRequestRecord {
+  id?: string;
+  reversalId: string;
+  memberUid: string;
+  memberName: string;
+  memberCode: string;
+  originalEntityType: ReversalOriginalEntityType;
+  originalEntityId: string;
+  originalTxRef: string;
+  originalAmountKes: number;
+  originalCategory: string;
+  originalDate: string;
+  reason: string; // Mandatory, 1..150 characters
+  status: ReversalRequestStatus;
+  treasurerDecision: ReversalDecisionRecord;
+  chairpersonDecision: ReversalDecisionRecord;
+  rejectionReason: string;
+  authorizationId: string;
+  commandId: string;
+  linkedRefundTxId: string;
+  refundMpesaCode: string;
+  refundRecipientPhone: string;
+  failureReason: string;
+  decisionHistorySummary: string;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+export type TreasuryAccountId = 'mpesa_main' | 'mshwari_savings';
+
+export type TreasuryInquiryStatus = 'unverified' | 'confirmed' | 'failed' | 'pending';
+
+export interface TreasuryAccountRecord {
+  id?: string;
+  accountId: TreasuryAccountId;
+  accountLabel: string;
+  confirmedBalanceKes: number;
+  hasConfirmedBalance: boolean;
+  source: string;
+  lastConfirmedAtIso: string;
+  confirmedByUid: string;
+  confirmedByName: string;
+  lastInquiryStatus: TreasuryInquiryStatus;
+  lastWarning: string;
+  lastCommandId: string;
+  lastMpesaCode: string;
+  updatedAt?: Timestamp;
+}
+
+export type TreasuryCommandType =
+  | 'DEPOSIT_TO_MSHWARI'
+  | 'CHECK_MSHWARI_BALANCE'
+  | 'WITHDRAW_FROM_MSHWARI'
+  | 'REFUND_MEMBER'
+  | 'DISBURSE_SAVINGS'
+  | 'DISBURSE_LOAN';
+
+export type TreasuryCommandStatus =
+  | 'CREATED'
+  | 'AWAITING_APPROVAL'
+  | 'APPROVED'
+  | 'QUEUED'
+  | 'RECEIVED_BY_DEVICE'
+  | 'PROCESSING'
+  | 'AWAITING_PIN'
+  | 'AWAITING_CONFIRMATION'
+  | 'COMPLETED'
+  | 'FAILED'
+  | 'EXPIRED'
+  | 'CANCELLED';
+
+export interface TreasuryCommandRecord {
+  id?: string;
+  commandId: string;
+  commandType: TreasuryCommandType;
+  status: TreasuryCommandStatus;
+  amountKes: number;
+  recipientUid: string;
+  recipientName: string;
+  recipientPhone: string;
+  purpose: string;
+  authorizationId: string;
+  requestedByUid: string;
+  requestedByName: string;
+  requestedByRole: string;
+  chairpersonDecision: ReversalDecisionRecord;
+  secretaryDecision: ReversalDecisionRecord;
+  requiresDualApproval: boolean;
+  expiresAtIso: string;
+  deviceAckAtIso: string;
+  deviceIdLabel: string;
+  verifiedMpesaCode: string;
+  reportedBalanceKes: number;
+  linkedEntityType: string;
+  linkedEntityId: string;
+  linkedBatchId: string;
+  linkedTxId: string;
+  failureReason: string;
+  reviewNote: string;
+  sequenceIndex?: number;
+  delayAfterPrevSeconds?: number;
+  scheduledAtIso?: string;
+  phoneVerifiedByTreasurer?: boolean;
+  phoneVerifiedAtIso?: string;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+export type DisbursementBatchType = 'savings' | 'loan';
+export type DisbursementDistributionMode = 'equal' | 'individual' | 'approved_loan';
+export type DisbursementItemStatus =
+  | 'PENDING'
+  | 'AWAITING_APPROVAL'
+  | 'PROCESSING'
+  | 'DISBURSED'
+  | 'COMPLETED'
+  | 'REJECTED'
+  | 'FAILED';
+
+export interface DisbursementBatchRecord {
+  id?: string;
+  batchId: string;
+  batchType: DisbursementBatchType;
+  distributionMode: DisbursementDistributionMode;
+  title: string;
+  totalAmountKes: number;
+  recipientCount: number;
+  availableFundsSnapshotKes: number;
+  authorizationId: string;
+  authorizationNote: string;
+  status: DisbursementItemStatus;
+  createdByUid: string;
+  createdByName: string;
+  chairpersonDecision: ReversalDecisionRecord;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+export interface DisbursementItemRecord {
+  id?: string;
+  itemId: string;
+  batchId: string;
+  batchType: DisbursementBatchType;
+  memberUid: string;
+  memberName: string;
+  memberCode: string;
+  recipientPhone: string;
+  amountKes: number;
+  loanId: string;
+  commandId: string;
+  status: DisbursementItemStatus;
+  verifiedMpesaCode: string;
+  linkedTxId: string;
+  failureReason: string;
+  reviewedByUid: string;
+  reviewedByName: string;
+  sequenceIndex?: number;
+  delayAfterPrevSeconds?: number;
+  scheduledAtIso?: string;
+  phoneVerifiedByTreasurer?: boolean;
+  phoneVerifiedAtIso?: string;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+export type FinancialReconciliationStatus =
+  | 'BALANCED'
+  | 'DISCREPANCY'
+  | 'UNVERIFIED_EXTERNAL';
+
+export interface ReconciliationSnapshotRecord {
+  id?: string;
+  snapshotId: string;
+  asOfDate: string;
+  internalMemberContributionsKes: number;
+  internalMemberSavingsKes: number;
+  internalGroupGrowthKes: number;
+  internalVerifiedDepositsKes: number;
+  internalVerifiedWithdrawalsKes: number;
+  internalRefundsKes: number;
+  internalLoanDisbursementsKes: number;
+  internalSavingsDisbursementsKes: number;
+  expectedExternalTotalKes: number;
+  confirmedMpesaBalanceKes: number;
+  confirmedMshwariBalanceKes: number;
+  actualConfirmedTotalKes: number;
+  differenceKes: number;
+  hasConfirmedExternal: boolean;
+  status: FinancialReconciliationStatus;
+  note: string;
+  recordedByUid: string;
+  recordedByName: string;
+  createdAt?: Timestamp;
+}
+
+export interface StoredAgendaRecord {
+  id?: string;
+  agendaId: string;
+  meetingNumber: string;
+  date: string;
+  startEatTime: string;
+  title: string;
+  phaseLabel: string;
+  agendaPoints: string[];
+  expectedDecisionOutput: string;
+  isCustom?: boolean;
+  updatedByUid: string;
+  updatedByName: string;
+  updatedAtIso?: string;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}

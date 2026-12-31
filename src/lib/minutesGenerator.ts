@@ -6,6 +6,7 @@ import type {
   MinutesRecord,
 } from '../types/portal';
 import { getNormalizedChairDecision } from './attendanceSchedule';
+import { filterCountedApprovedMembers } from './memberVisibility';
 
 /**
  * Generates the next sequential meeting / minutes reference code (e.g. SA-MTG-006
@@ -80,7 +81,7 @@ export function deriveAttendanceRosterForDate(
   const absentNames: string[] = [];
   const lateNames: string[] = [];
 
-  for (const member of approvedMembers) {
+  for (const member of filterCountedApprovedMembers(approvedMembers)) {
     const rec = byUid.get(member.uid);
     const decision = rec ? getNormalizedChairDecision(rec) : null;
     if (

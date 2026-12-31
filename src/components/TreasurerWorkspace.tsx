@@ -43,12 +43,22 @@ import type {
   MinutesRecord,
   NotificationDeliveryLogRecord,
   OfficialContactsSupportDoc,
+  PaymentConfigRecord,
   PaymentRequestRecord,
   RepaymentRecord,
+  StandardPaymentRequestRecord,
   TreasurerAllocationAccount,
   TreasurerLoanRecommendation,
   TreasurerSubmissionRecord,
   UserAccount,
+} from '../types/portal';
+import type {
+  DisbursementBatchRecord,
+  DisbursementItemRecord,
+  ReconciliationSnapshotRecord,
+  ReversalRequestRecord,
+  TreasuryAccountRecord,
+  TreasuryCommandRecord,
 } from '../types/portal';
 import { DeliveryLogViewer } from './DeliveryLogViewer';
 import { MobileRecordCard, PortalEmptyState, StatusIndicator } from './PortalUI';
@@ -70,6 +80,7 @@ import {
   parseMultipleMpesaSms,
   simulateReducingBalanceSchedule,
 } from '../lib/accounting';
+import { filterCountedApprovedMembers } from '../lib/memberVisibility';
 import { computeTreasurerFinancialIntelligence } from '../lib/loanScoringEngine';
 import {
   beginBackgroundPickerActivity,
@@ -95,6 +106,7 @@ import {
   submitTreasurerSubmission,
   updateDirectoryMpesaAliases,
   verifyAndPostPaymentRequest,
+  verifyAndPostStandardPaymentRequest,
   verifyAndPostTreasurerSubmissionDirect,
 } from '../lib/portalService';
 import {
@@ -118,14 +130,24 @@ import {
   exportContributionStandingsPdf,
   exportLoanClearanceCertificatePdf,
   exportLoanDisbursementReceiptPdf,
+  exportMonthlyTreasuryPackPdf,
   exportReceiptPdf,
   exportStatementPdf,
 } from '../lib/pdfExport';
+import {
+  computeFinancialReconciliation,
+  computeVerifiedMpesaHoldingForMshwariDeposit,
+  evaluatePostMeetingDepositReminder,
+  evaluateTreasuryCashMismatch,
+} from '../lib/treasuryEngine';
 import { LedgerTrendsChart } from './LedgerTrendsChart';
 import { MoneyFlowCommandCenter } from './MoneyFlowCommandCenter';
 import { QrCodeScannerModal } from './QrCodeScannerModal';
 import { ReceiptPreviewCard } from './ReceiptPreviewCard';
 import { MemberAvatar } from './MemberAvatar';
+import { TreasuryManagementPanel } from './TreasuryManagementPanel';
+import { DisbursementCentrePanel } from './DisbursementCentrePanel';
+import { CompanionAppsHubCard } from './CompanionAppsHubCard';
 
 interface TreasurerWorkspaceProps {
   currentUser: UserAccount;
@@ -142,19 +164,37 @@ interface TreasurerWorkspaceProps {
   clearanceCertificates?: LoanClearanceCertificateRecord[];
   fraudAlerts?: FraudAlertRecord[];
   paymentRequests?: PaymentRequestRecord[];
+  standardPaymentRequests?: StandardPaymentRequestRecord[];
   treasurerSubmissions?: TreasurerSubmissionRecord[];
   notificationDeliveryLogs?: NotificationDeliveryLogRecord[];
   memberPhonesByUid?: Record<string, string>;
   autoReconcileErrors?: Record<string, string>;
   officialContacts?: OfficialContactsSupportDoc | null;
+  paymentConfig?: PaymentConfigRecord | null;
   focusSubTab?: {
-    tab: 'contribute' | 'money_flow' | 'members' | 'ledger' | 'loans' | 'reports' | 'alerts' | 'delivery_logs';
+    tab:
+      | 'contribute'
+      | 'money_flow'
+      | 'treasury'
+      | 'disbursements'
+      | 'members'
+      | 'ledger'
+      | 'loans'
+      | 'reports'
+      | 'alerts'
+      | 'delivery_logs';
     tick: number;
   };
   pendingSharedMpesaText?: string;
   onClearSharedMpesaText?: () => void;
   initialVerifyReceiptQuery?: string;
   isOnline?: boolean;
+  treasuryAccounts?: TreasuryAccountRecord[];
+  treasuryCommands?: TreasuryCommandRecord[];
+  reversalRequests?: ReversalRequestRecord[];
+  disbursementBatches?: DisbursementBatchRecord[];
+  disbursementItems?: DisbursementItemRecord[];
+  reconciliationSnapshots?: ReconciliationSnapshotRecord[];
 }
 
 export function TreasurerWorkspace({
@@ -172,19 +212,36 @@ export function TreasurerWorkspace({
   clearanceCertificates = [],
   fraudAlerts = [],
   paymentRequests = [],
+  standardPaymentRequests = [],
   treasurerSubmissions = [],
   notificationDeliveryLogs = [],
   memberPhonesByUid = {},
   autoReconcileErrors = {},
   officialContacts = null,
+  paymentConfig = null,
   focusSubTab,
   pendingSharedMpesaText = '',
   onClearSharedMpesaText,
   initialVerifyReceiptQuery = '',
   isOnline = true,
+  treasuryAccounts = [],
+  treasuryCommands = [],
+  reversalRequests = [],
+  disbursementBatches = [],
+  disbursementItems = [],
+  reconciliationSnapshots = [],
 }: TreasurerWorkspaceProps) {
   const [subTab, setSubTab] = useState<
-    'contribute' | 'money_flow' | 'members' | 'ledger' | 'loans' | 'reports' | 'alerts' | 'delivery_logs'
+    | 'contribute'
+    | 'money_flow'
+    | 'treasury'
+    | 'disbursements'
+    | 'members'
+    | 'ledger'
+    | 'loans'
+    | 'reports'
+    | 'alerts'
+    | 'delivery_logs'
   >('contribute');
 
   useEffect(() => {
@@ -194,7 +251,7 @@ export function TreasurerWorkspace({
   }, [focusSubTab]);
 
   const approvedMembers = useMemo(
-    () => directory.filter((m) => m.status === 'approved'),
+    () => filterCountedApprovedMembers(directory),
     [directory]
   );
 
@@ -474,6 +531,118 @@ export function TreasurerWorkspace({
       ),
     [transactions, loans, repayments, contributions]
   );
+
+  const mshwariAcc = useMemo(
+    () => (treasuryAccounts || []).find((a) => a.accountId === 'mshwari_savings'),
+    [treasuryAccounts]
+  );
+
+  const mpesaHolding = useMemo(
+    () =>
+      computeVerifiedMpesaHoldingForMshwariDeposit({
+        contributions,
+        transactions,
+        treasuryCommands: treasuryCommands || [],
+        treasurerSubmissions: treasurerSubmissions || [],
+      }),
+    [contributions, transactions, treasuryCommands, treasurerSubmissions]
+  );
+
+  const recon = useMemo(
+    () =>
+      computeFinancialReconciliation({
+        transactions,
+        contributions,
+        loans,
+        repayments,
+        treasuryAccounts: treasuryAccounts || [],
+        reversalRequests: reversalRequests || [],
+        disbursementItems: disbursementItems || [],
+        treasuryCommands: treasuryCommands || [],
+      }),
+    [transactions, contributions, loans, repayments, treasuryAccounts, reversalRequests, disbursementItems, treasuryCommands]
+  );
+
+  const mismatchAlert = useMemo(
+    () =>
+      evaluateTreasuryCashMismatch({
+        expectedLedgerTotalKes: recon.expectedExternalTotalKes,
+        actualConfirmedMshwariKes: mshwariAcc?.hasConfirmedBalance ? mshwariAcc.confirmedBalanceKes : 0,
+        pendingMpesaHoldingKes: mpesaHolding.pendingDepositToMshwariKes,
+        hasConfirmedExternal: Boolean(mshwariAcc?.hasConfirmedBalance),
+      }),
+    [recon.expectedExternalTotalKes, mshwariAcc, mpesaHolding.pendingDepositToMshwariKes]
+  );
+
+  const depositReminder = useMemo(
+    () => evaluatePostMeetingDepositReminder(mpesaHolding.pendingDepositToMshwariKes),
+    [mpesaHolding.pendingDepositToMshwariKes]
+  );
+
+  const handleExportMonthlyTreasuryPack = async () => {
+    const currentMonthLabel = new Date().toLocaleString('en-KE', { month: 'long', year: 'numeric' });
+    const secUser = allUsers.find((u) => u.role === 'secretary') || directory.find((d) => d.role === 'secretary');
+    const chairUser = allUsers.find((u) => u.role === 'chairperson') || directory.find((d) => d.role === 'chairperson');
+
+    const totalContributionsPeriodKes = contributions
+      .filter((c) => c.status === 'posted')
+      .reduce((s, c) => s + (Number(c.totalAmountKes) || 0), 0);
+    const totalLoanDisbursementsPeriodKes = loans
+      .filter((l) => l.status === 'disbursed' || l.status === 'repaid' || l.status === 'overdue' || l.status === 'repaid_clearance_pending' || l.status === 'cleared')
+      .reduce((s, l) => s + (Number(l.principalKes) || 0), 0);
+    const totalLoanRepaymentsPeriodKes = repayments
+      .reduce((s, r) => s + (Number(r.principalPortionKes) || 0), 0);
+
+    const contributionRows = approvedMembers.map((m) => {
+      const sum = computeMemberFinancialSummary(
+        m.uid,
+        transactions,
+        contributions,
+        loans,
+        repayments,
+        attendanceRecords
+      );
+      return {
+        memberName: m.displayName,
+        memberCode: m.memberCode || '-',
+        totalPaidKes: sum.totalContributedKes,
+        growthKes: sum.growthAllocatedFromMemberKes,
+        savingsKes: sum.individualSavingsBalanceKes,
+        finesPaidKes: sum.penaltiesPaidKes,
+        status: sum.unpaidPenaltiesCount > 0 ? `${sum.unpaidPenaltiesCount} Fines Due` : 'Up to Date',
+      };
+    });
+
+    const disbursementRows = (disbursementItems || []).map((d) => ({
+      recipientName: d.memberName,
+      batchType: d.batchType,
+      amountKes: d.amountKes,
+      mpesaCode: d.verifiedMpesaCode,
+      status: d.status,
+    }));
+
+    await exportMonthlyTreasuryPackPdf({
+      periodLabel: currentMonthLabel,
+      treasurerName: currentUser.displayName,
+      treasurerPhone: memberPhonesByUid?.[currentUser.uid] || paymentConfig?.treasurerPhoneNumber || currentUser.memberCode || 'Treasurer',
+      secretaryName: secUser?.displayName,
+      chairpersonName: chairUser?.displayName,
+      confirmedMshwariBalanceKes: mshwariAcc?.hasConfirmedBalance ? mshwariAcc.confirmedBalanceKes : 0,
+      lastMshwariMpesaCode: mshwariAcc?.lastMpesaCode,
+      lastMshwariConfirmedAt: mshwariAcc?.lastConfirmedAtIso,
+      verifiedMpesaHoldingKes: mpesaHolding.verifiedPaymentsTotalKes,
+      pendingDepositToMshwariKes: mpesaHolding.pendingDepositToMshwariKes,
+      totalContributionsPeriodKes,
+      totalPenaltiesPeriodKes: treasuryTotals.totalPenaltyIncomeKes,
+      totalLoanDisbursementsPeriodKes,
+      totalLoanRepaymentsPeriodKes,
+      expectedLedgerTotalKes: recon.expectedExternalTotalKes,
+      reconciliationStatus: recon.status,
+      reconciliationDifferenceKes: recon.differenceKes,
+      contributionRows,
+      disbursementRows,
+    });
+  };
 
   const weekInfo = useMemo(
     () => getWeekInfo(groupConfig.groupStartDate),
@@ -943,6 +1112,22 @@ export function TreasurerWorkspace({
     [paymentRequests]
   );
 
+  const pendingStandardUssdRequests = useMemo(() => {
+    const legacyIds = new Set(paymentRequests.map((r) => r.id).filter(Boolean));
+    return standardPaymentRequests
+      .filter((s) => {
+        const sid = s.requestId || s.id || '';
+        if (!sid || legacyIds.has(sid)) return false;
+        return (
+          s.source === 'allymember_ussd' &&
+          s.status !== 'confirmed' &&
+          s.status !== 'cancelled'
+        );
+      })
+      .slice()
+      .sort((a, b) => (b.createdAt?.toMillis?.() ?? 0) - (a.createdAt?.toMillis?.() ?? 0));
+  }, [paymentRequests, standardPaymentRequests]);
+
   const isDuplicateMpesaCode = (code: string) => {
     const clean = code.trim().toUpperCase();
     if (!clean) return false;
@@ -992,6 +1177,58 @@ export function TreasurerWorkspace({
       setPayReqMsg(`Marked ${req.memberName}'s ${formatKes(req.amountKes)} request as Under Review.`);
     } catch (err) {
       setPayReqErr(err instanceof Error ? err.message : 'Unable to mark request under review.');
+    } finally {
+      setPayReqBusyId('');
+    }
+  };
+
+  const handleVerifyAndPostStandardUssd = async (stdReq: StandardPaymentRequestRecord) => {
+    const reqId = stdReq.requestId || stdReq.id;
+    if (!reqId) return;
+    setPayReqMsg('');
+    setPayReqErr('');
+    const code = (payReqCodeDrafts[reqId] ?? stdReq.mpesaCode ?? '').trim().toUpperCase();
+    const payDate = payReqDateDrafts[reqId] || getTodayNairobiIso();
+
+    let targetLoan: LoanRecord | null = null;
+    if (
+      stdReq.category === 'Full Loan Repayment' ||
+      stdReq.category === 'Partial Loan Repayment'
+    ) {
+      const memberActiveLoans = loans.filter(
+        (l) => l.memberUid === stdReq.memberId && (l.status === 'disbursed' || l.status === 'overdue')
+      );
+      const chosenLoanId =
+        payReqLoanIds[reqId] || stdReq.relatedEntityId || memberActiveLoans[0]?.id || '';
+      targetLoan = memberActiveLoans.find((l) => l.id === chosenLoanId) || null;
+      if (!targetLoan) {
+        setPayReqErr(
+          `No active disbursed/overdue loan found for ${stdReq.memberName} to apply this repayment.`
+        );
+        return;
+      }
+    }
+
+    setPayReqBusyId(reqId);
+    try {
+      const res = await verifyAndPostStandardPaymentRequest({
+        request: stdReq,
+        mpesaCode: code,
+        paymentDate: payDate,
+        groupConfig,
+        existingContributions: contributions,
+        existingTransactions: transactions,
+        existingPaymentRequests: paymentRequests,
+        loan: targetLoan,
+        existingRepayments: repayments,
+        directory: approvedMembers,
+        actor: currentUser,
+      });
+      setPayReqMsg(
+        `Verified & posted ${stdReq.memberName}'s AllyMember USSD ${stdReq.category} of ${formatKes(stdReq.amount)} (M-Pesa ${res.mpesaCode} · Receipt ${res.postedEntityId}).`
+      );
+    } catch (err) {
+      setPayReqErr(err instanceof Error ? err.message : 'Unable to verify USSD payment request.');
     } finally {
       setPayReqBusyId('');
     }
@@ -1115,8 +1352,11 @@ export function TreasurerWorkspace({
   }, [treasurerSubmissions, openTreasurerSubmissions, subFilter]);
 
   const officialTreasurerPhoneResolved = useMemo(
-    () => resolveOfficialTreasurerPhone(officialContacts?.treasurerPhone),
-    [officialContacts?.treasurerPhone]
+    () =>
+      resolveOfficialTreasurerPhone(
+        paymentConfig?.treasurerPhoneNumber || officialContacts?.treasurerPhone
+      ),
+    [officialContacts?.treasurerPhone, paymentConfig?.treasurerPhoneNumber]
   );
 
   const autoReconcilableSubmissions = useMemo(() => {
@@ -1905,26 +2145,210 @@ export function TreasurerWorkspace({
             disbursements, reversals, and official financial statements.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() =>
-            exportStatementPdf({
-              title: 'GROUP FINANCIAL STATEMENT',
-              dateRangeLabel: `${startDate} to ${endDate}`,
-              openingBalanceKes: report.openingBalanceKes,
-              creditsKes: report.periodCreditsKes,
-              debitsKes: report.periodDebitsKes,
-              closingBalanceKes: report.closingBalanceKes,
-              outstandingLoansKes: report.totalOutstandingLoansKes,
-              transactions: report.filteredTransactions,
-            })
-          }
-          className="inline-flex items-center justify-center gap-2 px-4 py-2.5 min-h-[44px] rounded-lg bg-[#0E6B38] text-white text-xs font-semibold hover:bg-[#0B572D] whitespace-nowrap shrink-0 cursor-pointer"
-        >
-          <FileSpreadsheet className="w-4 h-4" />
-          Export Group Statement PDF
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={handleExportMonthlyTreasuryPack}
+            className="inline-flex items-center justify-center gap-2 px-3.5 py-2.5 min-h-[44px] rounded-lg bg-emerald-800 text-white text-xs font-semibold hover:bg-emerald-900 border border-emerald-600/60 whitespace-nowrap shrink-0 cursor-pointer shadow-xs"
+          >
+            <FileSpreadsheet className="w-4 h-4 text-emerald-200" />
+            Monthly Treasury Pack (PDF)
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              exportStatementPdf({
+                title: 'GROUP FINANCIAL STATEMENT',
+                dateRangeLabel: `${startDate} to ${endDate}`,
+                openingBalanceKes: report.openingBalanceKes,
+                creditsKes: report.periodCreditsKes,
+                debitsKes: report.periodDebitsKes,
+                closingBalanceKes: report.closingBalanceKes,
+                outstandingLoansKes: report.totalOutstandingLoansKes,
+                transactions: report.filteredTransactions,
+              })
+            }
+            className="inline-flex items-center justify-center gap-2 px-3.5 py-2.5 min-h-[44px] rounded-lg bg-[#0E6B38] text-white text-xs font-semibold hover:bg-[#0B572D] whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <FileSpreadsheet className="w-4 h-4" />
+            Export Group Statement PDF
+          </button>
+        </div>
       </div>
+
+      {/* Daily Cash Strip (Verified M-Pesa vs Confirmed M-Shwari vs Pending Deposit) */}
+      <div className="bg-gradient-to-r from-emerald-950 via-[#14231B] to-[#18271D] border border-emerald-800/60 rounded-xl p-4 sm:p-5 text-white shadow-md space-y-3">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-emerald-800/50 pb-2.5">
+          <div className="flex items-center gap-2">
+            <span className="flex h-2.5 w-2.5 relative">
+              <span
+                className={`animate-ping absolute inline-flex h-full w-full rounded-full opacity-75 ${
+                  recon.status === 'DISCREPANCY'
+                    ? 'bg-rose-400'
+                    : mpesaHolding.pendingDepositToMshwariKes > 0
+                    ? 'bg-amber-400'
+                    : 'bg-emerald-400'
+                }`}
+              />
+              <span
+                className={`relative inline-flex rounded-full h-2.5 w-2.5 ${
+                  recon.status === 'DISCREPANCY'
+                    ? 'bg-rose-500'
+                    : mpesaHolding.pendingDepositToMshwariKes > 0
+                    ? 'bg-amber-500'
+                    : 'bg-emerald-500'
+                }`}
+              />
+            </span>
+            <h2 className="text-xs sm:text-sm font-bold uppercase tracking-wider text-emerald-200">
+              Daily Cash Desk · Safaricom M-Shwari &amp; M-Pesa Holding
+            </h2>
+          </div>
+          <div className="flex items-center gap-2">
+            <span
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-semibold border ${
+                recon.status === 'DISCREPANCY'
+                  ? 'border-rose-400/40 bg-rose-950/60 text-rose-200'
+                  : mpesaHolding.pendingDepositToMshwariKes > 0
+                  ? 'border-amber-400/40 bg-amber-950/60 text-amber-200'
+                  : 'border-emerald-400/40 bg-emerald-900/60 text-emerald-200'
+              }`}
+            >
+              <span
+                className={`inline-block w-2 h-2 rounded-full ${
+                  recon.status === 'DISCREPANCY'
+                    ? 'bg-rose-400'
+                    : mpesaHolding.pendingDepositToMshwariKes > 0
+                    ? 'bg-amber-400'
+                    : 'bg-emerald-400'
+                }`}
+              />
+              {recon.status === 'DISCREPANCY'
+                ? `Discrepancy (${formatKes(recon.differenceKes)})`
+                : mpesaHolding.pendingDepositToMshwariKes > 0
+                ? 'Pending Transfer to M-Shwari'
+                : 'M-Shwari Holdings Synced'}
+            </span>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          {/* 1. Verified in M-Pesa */}
+          <div className="bg-black/25 rounded-lg p-3 border border-emerald-700/30">
+            <div className="text-[11px] font-medium text-emerald-300 flex items-center justify-between">
+              <span>Verified M-Pesa Inflow</span>
+              <span className="text-[10px] bg-emerald-900/60 text-emerald-200 px-1.5 py-0.5 rounded">
+                {mpesaHolding.verifiedPaymentsCount} payments
+              </span>
+            </div>
+            <div className="font-mono-num tabular-nums text-xl sm:text-2xl font-bold text-white mt-1">
+              {formatKes(mpesaHolding.verifiedPaymentsTotalKes)}
+            </div>
+            <div className="text-[10px] text-emerald-400/80 mt-0.5">
+              Verified received via M-Pesa send money
+            </div>
+          </div>
+
+          {/* 2. Confirmed M-Shwari Balance */}
+          <div className="bg-black/25 rounded-lg p-3 border border-sky-700/30">
+            <div className="text-[11px] font-medium text-sky-300 flex items-center justify-between">
+              <span>Confirmed M-Shwari Balance</span>
+              <span className="text-[10px] bg-sky-900/60 text-sky-200 px-1.5 py-0.5 rounded">
+                {mshwariAcc?.hasConfirmedBalance ? 'Safaricom SMS' : 'Pending'}
+              </span>
+            </div>
+            <div className="font-mono-num tabular-nums text-xl sm:text-2xl font-bold text-sky-100 mt-1">
+              {mshwariAcc?.hasConfirmedBalance ? formatKes(mshwariAcc.confirmedBalanceKes) : 'Unverified'}
+            </div>
+            <div className="text-[10px] text-sky-400/80 mt-0.5">
+              {mshwariAcc?.lastMpesaCode
+                ? `Ref: ${mshwariAcc.lastMpesaCode} • ${mshwariAcc.lastConfirmedAtIso ? mshwariAcc.lastConfirmedAtIso.slice(0, 10) : ''}`
+                : 'Awaiting balance SMS'}
+            </div>
+          </div>
+
+          {/* 3. Pending Deposit to M-Shwari */}
+          <div
+            className={`bg-black/25 rounded-lg p-3 border ${
+              mpesaHolding.pendingDepositToMshwariKes > 0
+                ? 'border-amber-500/50'
+                : 'border-emerald-700/30'
+            }`}
+          >
+            <div className="text-[11px] font-medium text-amber-300 flex items-center justify-between">
+              <span>Pending to Move to M-Shwari</span>
+              {mpesaHolding.pendingDepositToMshwariKes > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setSubTab('treasury')}
+                  className="text-[10px] bg-amber-500 hover:bg-amber-400 text-amber-950 font-bold px-2 py-0.5 rounded cursor-pointer"
+                >
+                  Deposit *334#
+                </button>
+              )}
+            </div>
+            <div
+              className={`font-mono-num tabular-nums text-xl sm:text-2xl font-bold mt-1 ${
+                mpesaHolding.pendingDepositToMshwariKes > 0 ? 'text-amber-200' : 'text-emerald-300'
+              }`}
+            >
+              {formatKes(mpesaHolding.pendingDepositToMshwariKes)}
+            </div>
+            <div className="text-[10px] text-amber-400/80 mt-0.5">
+              {mpesaHolding.pendingDepositToMshwariKes > 0
+                ? 'Ready for *334# overlay transfer'
+                : 'All verified funds safely in M-Shwari'}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Post-Meeting Tuesday Deposit Reminder */}
+      {depositReminder.active && (
+        <div className="bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800/80 rounded-xl p-3.5 flex items-start justify-between gap-3 text-xs text-amber-900 dark:text-amber-200">
+          <div className="flex items-start gap-2.5">
+            <Clock className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5" />
+            <div>
+              <strong>
+                {depositReminder.isPostMeetingCadence
+                  ? `Tuesday Post-Meeting Action Reminder`
+                  : 'Pending M-Pesa Holding'}
+                :
+              </strong>{' '}
+              {depositReminder.message}
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setSubTab('treasury')}
+            className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-semibold text-xs whitespace-nowrap cursor-pointer shrink-0"
+          >
+            Transfer Now (*334#)
+          </button>
+        </div>
+      )}
+
+      {/* Discrepancy Mismatch Alert */}
+      {mismatchAlert.hasMismatch && (
+        <div className="bg-rose-50 dark:bg-rose-950/40 border border-rose-300 dark:border-rose-800/80 rounded-xl p-3.5 flex items-start justify-between gap-3 text-xs text-rose-900 dark:text-rose-200">
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+            <div>
+              <strong>
+                Reconciliation Discrepancy (KSh {mismatchAlert.differenceKes.toLocaleString('en-KE')}):
+              </strong>{' '}
+              {mismatchAlert.explanation}
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setSubTab('treasury')}
+            className="px-3 py-1.5 rounded-lg bg-rose-700 hover:bg-rose-800 text-white font-semibold text-xs whitespace-nowrap cursor-pointer shrink-0"
+          >
+            Audit Reconciliation
+          </button>
+        </div>
+      )}
 
       {/* Live 4-Metric Treasury Strip */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -1983,6 +2407,12 @@ export function TreasurerWorkspace({
         </div>
       </div>
 
+      {/* Direct Android Companion App Downloads (Allies Treasurer v1.1.5 & AllyMember v1.3.4) */}
+      <CompanionAppsHubCard
+        userRole={currentUser.role}
+        title="Companion Android Apps (Allies Treasurer & AllyMember)"
+      />
+
       {/* Sub-navigation */}
       <div className="flex flex-wrap items-center gap-1 p-1 bg-[#F3F6F3] dark:bg-[#132018] border border-[#DCE5DC] dark:border-[#2A3D30] rounded-lg w-fit max-w-full overflow-x-auto">
         {(
@@ -1994,6 +2424,8 @@ export function TreasurerWorkspace({
                 : 'Weekly Contributions',
             ],
             ['money_flow', 'Money Flow'],
+            ['treasury', `Treasury Mgmt (${reversalRequests.filter((r) => r.status === 'PENDING').length})`],
+            ['disbursements', `Disbursement Centre (${disbursementItems.filter((i) => i.status === 'PENDING').length})`],
             ['members', `Member Balances (${approvedMembers.length})`],
             ['ledger', `Ledger & Reversals (${transactions.length})`],
             [
@@ -2354,6 +2786,112 @@ export function TreasurerWorkspace({
               <div className="p-3 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900/60 text-xs text-emerald-900 dark:text-emerald-200 flex items-center gap-2">
                 <CheckCircle2 className="w-4 h-4 shrink-0" />
                 <span>{payReqMsg}</span>
+              </div>
+            )}
+
+            {pendingStandardUssdRequests.length > 0 && (
+              <div className="space-y-2.5">
+                <div className="text-xs font-bold text-[#0E6B38] dark:text-[#6EE7A0] flex items-center gap-1.5">
+                  <Smartphone className="w-3.5 h-3.5 shrink-0" />
+                  <span>
+                    AllyMember Simulated USSD Requests (*254*26# / #2026# · {pendingStandardUssdRequests.length} Pending SMS Verification)
+                  </span>
+                </div>
+                {pendingStandardUssdRequests.map((stdReq) => {
+                  const reqId = stdReq.requestId || stdReq.id || '';
+                  const draftCode = payReqCodeDrafts[reqId] ?? stdReq.mpesaCode ?? '';
+                  const draftDate = payReqDateDrafts[reqId] || getTodayNairobiIso();
+                  const duplicateWarn = draftCode.trim().length >= 4 && isDuplicateMpesaCode(draftCode);
+                  const isBusy = payReqBusyId === reqId;
+                  const isLoan =
+                    stdReq.category === 'Full Loan Repayment' ||
+                    stdReq.category === 'Partial Loan Repayment';
+                  const memberActiveLoans = isLoan
+                    ? loans.filter(
+                        (l) =>
+                          l.memberUid === stdReq.memberId &&
+                          (l.status === 'disbursed' || l.status === 'overdue')
+                      )
+                    : [];
+                  const selectedLoanId =
+                    payReqLoanIds[reqId] || stdReq.relatedEntityId || memberActiveLoans[0]?.id || '';
+
+                  return (
+                    <div
+                      key={reqId}
+                      className="rounded-xl border border-emerald-200 dark:border-emerald-800 bg-emerald-50/50 dark:bg-emerald-950/20 p-4 space-y-2.5 text-xs"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="space-y-0.5">
+                          <div className="font-semibold text-[#14231B] dark:text-[#EAF2EC]">
+                            {stdReq.memberName} · {stdReq.category}
+                          </div>
+                          <div className="text-[11px] text-[#4B5E52] dark:text-[#9DB0A2]">
+                            Status: <strong className="uppercase">{stdReq.status.replace(/_/g, ' ')}</strong> · Recipient:{' '}
+                            <span className="font-mono-num">{stdReq.treasurerPhone}</span> · Req:{' '}
+                            <span className="font-mono-num">{reqId}</span>
+                          </div>
+                        </div>
+                        <div className="font-mono-num text-sm font-bold text-[#0E6B38] dark:text-[#6EE7A0]">
+                          {formatKes(stdReq.amount)}
+                        </div>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
+                        <input
+                          value={draftCode}
+                          onChange={(e) =>
+                            setPayReqCodeDrafts((prev) => ({
+                              ...prev,
+                              [reqId]: e.target.value.toUpperCase(),
+                            }))
+                          }
+                          placeholder="M-Pesa Code (e.g. UBA4X912PQ)"
+                          className="px-2.5 py-2 min-h-[38px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#121F17] font-mono-num uppercase"
+                        />
+                        <input
+                          type="date"
+                          value={draftDate}
+                          onChange={(e) =>
+                            setPayReqDateDrafts((prev) => ({ ...prev, [reqId]: e.target.value }))
+                          }
+                          className="px-2.5 py-2 min-h-[38px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#121F17] font-mono-num"
+                        />
+                        {isLoan && (
+                          <select
+                            value={selectedLoanId}
+                            onChange={(e) =>
+                              setPayReqLoanIds((prev) => ({ ...prev, [reqId]: e.target.value }))
+                            }
+                            className="px-2.5 py-2 min-h-[38px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#121F17]"
+                          >
+                            {memberActiveLoans.length === 0 ? (
+                              <option value="">No active loan</option>
+                            ) : (
+                              memberActiveLoans.map((l) => (
+                                <option key={l.id} value={l.id}>
+                                  {(l.purpose || l.id || 'Loan').slice(0, 22)} · {formatKes(l.principalKes)}
+                                </option>
+                              ))
+                            )}
+                          </select>
+                        )}
+                        <button
+                          type="button"
+                          disabled={isBusy || !isOnline || draftCode.trim().length < 4 || duplicateWarn}
+                          onClick={() => void handleVerifyAndPostStandardUssd(stdReq)}
+                          className="px-3.5 py-2 min-h-[38px] rounded-lg bg-[#0E6B38] hover:bg-[#0B572D] text-white font-semibold disabled:opacity-50 cursor-pointer"
+                        >
+                          {isBusy ? 'Posting...' : 'Verify & Post to Ledger'}
+                        </button>
+                      </div>
+                      {duplicateWarn && (
+                        <p className="text-[11px] font-semibold text-red-700 dark:text-red-300">
+                          Duplicate M-Pesa code already exists in ledger.
+                        </p>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
             )}
 
@@ -5986,6 +6524,41 @@ export function TreasurerWorkspace({
             />
           </div>
         </div>
+      )}
+
+      {subTab === 'treasury' && (
+        <TreasuryManagementPanel
+          currentUser={currentUser}
+          contributions={contributions}
+          transactions={transactions}
+          loans={loans}
+          repayments={repayments}
+          treasuryAccounts={treasuryAccounts}
+          treasuryCommands={treasuryCommands}
+          reversalRequests={reversalRequests}
+          disbursementItems={disbursementItems}
+          reconciliationSnapshots={reconciliationSnapshots}
+          treasurerSubmissions={treasurerSubmissions}
+          allUsers={allUsers}
+          directory={directory}
+          onExportMonthlyPack={handleExportMonthlyTreasuryPack}
+        />
+      )}
+
+      {subTab === 'disbursements' && (
+        <DisbursementCentrePanel
+          currentUser={currentUser}
+          groupConfig={groupConfig}
+          directory={directory}
+          contributions={contributions}
+          transactions={transactions}
+          loans={loans}
+          repayments={repayments}
+          attendance={attendanceRecords}
+          disbursementBatches={disbursementBatches}
+          disbursementItems={disbursementItems}
+          memberPhonesByUid={memberPhonesByUid}
+        />
       )}
     </div>
   );

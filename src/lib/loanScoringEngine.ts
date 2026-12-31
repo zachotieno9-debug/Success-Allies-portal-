@@ -9,6 +9,7 @@ import type {
   RepaymentRecord,
   SavaCoachingLanguage,
 } from '../types/portal';
+import { filterCountedApprovedMembers } from './memberVisibility';
 import {
   addCalendarMonthsIso,
   assessMemberLoanCapacity,
@@ -836,7 +837,7 @@ export function computeTreasurerFinancialIntelligence(params: {
     'Very High Risk': 0,
   };
 
-  const approvedMembers = params.members.filter((m) => m.status === 'approved');
+  const approvedMembers = filterCountedApprovedMembers(params.members);
   const memberReadinessRows: TreasurerMemberReadinessRow[] = [];
   let availableUncommittedLendingFundsKes = 0;
 

@@ -33,6 +33,10 @@ import type {
   SmsDispatchLogRecord,
   UserAccount,
 } from '../types/portal';
+import type {
+  ReversalRequestRecord,
+  TreasuryCommandRecord,
+} from '../types/portal';
 import {
   deriveAttendanceRosterForDate,
   formatFormalMinutes,
@@ -42,6 +46,7 @@ import {
   HISTORICAL_RECORD_CAUTIONS,
   SAMPLE_HISTORICAL_MEETING_TEMPLATES,
 } from '../lib/minutesGenerator';
+import { filterCountedApprovedMembers } from '../lib/memberVisibility';
 import {
   formatKes,
   formatPortalDateTimeEat,
@@ -74,8 +79,16 @@ import {
 import { exportMinutesPdf } from '../lib/pdfExport';
 import { importHistoricalMinutesArchive } from '../lib/historicalMinutesImport';
 import { APPROVED_2027_MEETINGS, dedupeMeetingsByDate } from '../lib/fortnightly2027Calendar';
+import {
+  deleteStoredAgenda,
+  mergeStoredAgendasWithDefaults,
+  saveStoredAgenda,
+  type MergedStoredAgenda,
+} from '../lib/agendaService';
+import type { StoredAgendaRecord } from '../types/portal';
 import { MondayAttendanceMarker } from './MondayAttendanceMarker';
 import { SavaSmsDispatchPanel } from './SavaSmsDispatchPanel';
+import { TreasuryApprovalsPanel } from './TreasuryApprovalsPanel';
 
 interface SecretaryWorkspaceProps {
   currentUser: UserAccount;
@@ -91,7 +104,13 @@ interface SecretaryWorkspaceProps {
   meetingResponses?: MeetingResponseRecord[];
   smsDispatchLogs?: SmsDispatchLogRecord[];
   clockState: NairobiClockState;
-  focusSubTab?: { tab: 'minutes' | 'meetings' | 'agendas' | 'dispatch'; tick: number };
+  focusSubTab?: {
+    tab: 'minutes' | 'meetings' | 'agendas' | 'dispatch' | 'treasury_approvals';
+    tick: number;
+  };
+  reversalRequests?: ReversalRequestRecord[];
+  treasuryCommands?: TreasuryCommandRecord[];
+  storedAgendas?: StoredAgendaRecord[];
 }
 
 
@@ -110,8 +129,11 @@ export function SecretaryWorkspace({
   smsDispatchLogs = [],
   clockState,
   focusSubTab,
+  reversalRequests = [],
+  treasuryCommands = [],
+  storedAgendas = [],
 }: SecretaryWorkspaceProps) {
-  const [tab, setTab] = useState<'minutes' | 'meetings' | 'agendas' | 'dispatch'>('minutes');
+  const [tab, setTab] = useState<'minutes' | 'meetings' | 'agendas' | 'dispatch' | 'treasury_approvals'>('minutes');
 
   useEffect(() => {
     if (focusSubTab && focusSubTab.tick > 0) {
@@ -123,6 +145,24 @@ export function SecretaryWorkspace({
   const [agenda2027Search, setAgenda2027Search] = useState('');
   const [agenda2027Filter, setAgenda2027Filter] = useState<'all' | '2027' | '2028' | 'synced'>('all');
 
+  const [editingAgenda, setEditingAgenda] = useState<{
+    agendaId?: string;
+    meetingNumber: string;
+    date: string;
+    startEatTime: string;
+    title: string;
+    phaseLabel: string;
+    pointsText: string;
+    expectedDecisionOutput: string;
+    isCustom: boolean;
+  } | null>(null);
+  const [agendaBusy, setAgendaBusy] = useState(false);
+
+  const mergedAgendas = useMemo<MergedStoredAgenda[]>(
+    () => mergeStoredAgendasWithDefaults(APPROVED_2027_MEETINGS, storedAgendas),
+    [storedAgendas]
+  );
+
   const uniqueMeetings = useMemo(() => dedupeMeetingsByDate(meetings), [meetings]);
 
   const syncedMeetingDates = useMemo(
@@ -131,13 +171,13 @@ export function SecretaryWorkspace({
   );
 
   const syncedRoadmapCount = useMemo(
-    () => APPROVED_2027_MEETINGS.filter((slot) => syncedMeetingDates.has(slot.date)).length,
-    [syncedMeetingDates]
+    () => mergedAgendas.filter((slot) => syncedMeetingDates.has(slot.date)).length,
+    [mergedAgendas, syncedMeetingDates]
   );
 
   const filtered2027Agendas = useMemo(() => {
     const q = agenda2027Search.trim().toLowerCase();
-    return APPROVED_2027_MEETINGS.filter((slot) => {
+    return mergedAgendas.filter((slot) => {
       if (agenda2027Filter === '2027' && !slot.date.startsWith('2027-')) return false;
       if (agenda2027Filter === '2028' && !slot.date.startsWith('2028-')) return false;
       if (agenda2027Filter === 'synced' && !syncedMeetingDates.has(slot.date)) return false;
@@ -155,7 +195,57 @@ export function SecretaryWorkspace({
         .toLowerCase();
       return haystack.includes(q);
     });
-  }, [agenda2027Filter, agenda2027Search, syncedMeetingDates]);
+  }, [agenda2027Filter, agenda2027Search, mergedAgendas, syncedMeetingDates]);
+
+  const handleSaveStoredAgenda = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingAgenda) return;
+    setAgendaBusy(true);
+    try {
+      const points = editingAgenda.pointsText
+        .split('\n')
+        .map((line) => line.replace(/^\s*\d+[.)]\s*/, '').trim())
+        .filter(Boolean);
+      await saveStoredAgenda({
+        actor: currentUser,
+        agendaId: editingAgenda.agendaId,
+        meetingNumber: editingAgenda.meetingNumber,
+        date: editingAgenda.date,
+        startEatTime: editingAgenda.startEatTime,
+        title: editingAgenda.title,
+        phaseLabel: editingAgenda.phaseLabel,
+        agendaPoints: points,
+        expectedDecisionOutput: editingAgenda.expectedDecisionOutput,
+        isCustom: editingAgenda.isCustom,
+      });
+      setMeetingMsg(
+        editingAgenda.isCustom
+          ? `Added new stored agenda "${editingAgenda.title}" (${editingAgenda.date}).`
+          : `Saved edits to ${editingAgenda.meetingNumber} (${editingAgenda.date}).`
+      );
+      setEditingAgenda(null);
+    } catch (err) {
+      setMeetingMsg(err instanceof Error ? err.message : 'Unable to save agenda.');
+    } finally {
+      setAgendaBusy(false);
+    }
+  };
+
+  const handleResetOrDeleteAgenda = async (slot: MergedStoredAgenda) => {
+    setAgendaBusy(true);
+    try {
+      await deleteStoredAgenda(slot.agendaId, currentUser);
+      setMeetingMsg(
+        slot.isCustom
+          ? `Deleted custom agenda "${slot.title}".`
+          : `Restored built-in default agenda for ${slot.meetingNumber}.`
+      );
+    } catch (err) {
+      setMeetingMsg(err instanceof Error ? err.message : 'Unable to update agenda.');
+    } finally {
+      setAgendaBusy(false);
+    }
+  };
 
   const nextAutoMeetingCode = useMemo(
     () => generateNextMeetingCode(meetings, minutes),
@@ -221,7 +311,7 @@ export function SecretaryWorkspace({
   const [histBusy, setHistBusy] = useState(false);
 
   const approvedMembers = useMemo(
-    () => directory.filter((m) => m.status === 'approved'),
+    () => filterCountedApprovedMembers(directory),
     [directory]
   );
 
@@ -946,6 +1036,17 @@ export function SecretaryWorkspace({
             }`}
           >
             Allies Dispatch & SAVA SMS ({smsDispatchLogs.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab('treasury_approvals')}
+            className={`px-3.5 py-2 min-h-[44px] rounded-md text-xs font-semibold cursor-pointer ${
+              tab === 'treasury_approvals'
+                ? 'bg-white dark:bg-[#1E3125] text-[#0E6B38] dark:text-[#6EE7A0] shadow-xs'
+                : 'text-[#4B5E52] dark:text-[#9DB0A2]'
+            }`}
+          >
+            Treasury Approvals ({treasuryCommands.filter((c) => c.status === 'AWAITING_APPROVAL').length})
           </button>
         </div>
       </div>
@@ -2046,29 +2147,192 @@ export function SecretaryWorkspace({
             <div className="space-y-1">
               <div className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-[#0E6B38] dark:text-[#6EE7A0]">
                 <BookOpen className="w-3.5 h-3.5" />
-                Stored 2027–2028 Fortnightly Agendas ({APPROVED_2027_MEETINGS.length} Sittings)
+                Stored 2027–2028 Fortnightly Agendas ({mergedAgendas.length} Sittings)
               </div>
               <h2 className="font-display font-bold text-base text-[#14231B] dark:text-[#EAF2EC]">
-                2027 Meeting Agendas (Starting Monday, 4 January 2027)
+                Editable Meeting Agendas (Starting Monday, 4 January 2027)
               </h2>
               <p className="text-xs text-[#4B5E52] dark:text-[#9DB0A2]">
-                Stored in the portal codebase: <strong>{APPROVED_2027_MEETINGS.length} agendas</strong> (26 in 2027 + 7 in Q1 2028). Currently synced to your Firestore meetings collection: <strong>{syncedRoadmapCount} / {APPROVED_2027_MEETINGS.length}</strong>.
+                Total stored agendas: <strong>{mergedAgendas.length}</strong> ({APPROVED_2027_MEETINGS.length} inbuilt + {Math.max(0, mergedAgendas.length - APPROVED_2027_MEETINGS.length)} custom). Synced to meetings collection: <strong>{syncedRoadmapCount} / {mergedAgendas.length}</strong>. Secretary &amp; Admin can edit any built-in agenda or add new ones.
               </p>
             </div>
-            <button
-              type="button"
-              disabled={seed2027Busy}
-              onClick={() => void handleSeed2027Fortnightly()}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2.5 min-h-[42px] rounded-xl bg-[#0E6B38] hover:bg-[#0B572D] disabled:opacity-50 text-white text-xs font-semibold shrink-0 cursor-pointer"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${seed2027Busy ? 'animate-spin' : ''}`} />
-              {seed2027Busy
-                ? 'Syncing to Firestore...'
-                : syncedRoadmapCount === APPROVED_2027_MEETINGS.length
-                  ? 'Re-Sync All 33 to Firestore'
-                  : `Sync All ${APPROVED_2027_MEETINGS.length} to Firestore`}
-            </button>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() =>
+                  setEditingAgenda({
+                    meetingNumber: `SA-CUST-${String(Math.max(1, mergedAgendas.length - APPROVED_2027_MEETINGS.length + 1)).padStart(2, '0')}`,
+                    date: '2027-01-11',
+                    startEatTime: '21:10 EAT',
+                    title: '',
+                    phaseLabel: 'Custom Secretary Agenda',
+                    pointsText: '',
+                    expectedDecisionOutput: '',
+                    isCustom: true,
+                  })
+                }
+                className="inline-flex items-center gap-1.5 px-3.5 py-2.5 min-h-[42px] rounded-xl border border-[#0E6B38] text-[#0E6B38] dark:text-[#6EE7A0] text-xs font-semibold hover:bg-emerald-50 dark:hover:bg-emerald-950/30 cursor-pointer"
+              >
+                <CalendarPlus className="w-3.5 h-3.5" />
+                + Add Agenda
+              </button>
+              <button
+                type="button"
+                disabled={seed2027Busy}
+                onClick={() => void handleSeed2027Fortnightly()}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2.5 min-h-[42px] rounded-xl bg-[#0E6B38] hover:bg-[#0B572D] disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${seed2027Busy ? 'animate-spin' : ''}`} />
+                {seed2027Busy
+                  ? 'Syncing to Firestore...'
+                  : syncedRoadmapCount === mergedAgendas.length
+                    ? 'Re-Sync All to Firestore'
+                    : `Sync All ${APPROVED_2027_MEETINGS.length} to Firestore`}
+              </button>
+            </div>
           </div>
+
+          {editingAgenda && (
+            <form
+              onSubmit={(e) => void handleSaveStoredAgenda(e)}
+              className="rounded-xl border-2 border-[#0E6B38]/40 bg-emerald-50/40 dark:bg-emerald-950/20 p-4 space-y-3 text-xs"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="font-display font-bold text-sm text-[#14231B] dark:text-[#EAF2EC]">
+                  {editingAgenda.isCustom
+                    ? 'Add New Stored Agenda'
+                    : `Edit Stored Agenda — ${editingAgenda.meetingNumber}`}
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => setEditingAgenda(null)}
+                  className="text-xs font-semibold text-[#4B5E52] hover:underline cursor-pointer"
+                >
+                  Cancel
+                </button>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                <label className="space-y-1">
+                  <span className="font-semibold text-[#14231B] dark:text-[#EAF2EC]">Meeting Code</span>
+                  <input
+                    type="text"
+                    required
+                    disabled={!editingAgenda.isCustom}
+                    value={editingAgenda.meetingNumber}
+                    onChange={(e) =>
+                      setEditingAgenda((prev) => prev && { ...prev, meetingNumber: e.target.value })
+                    }
+                    className="w-full px-3 py-2 rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#132018] disabled:opacity-60"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="font-semibold text-[#14231B] dark:text-[#EAF2EC]">Date (YYYY-MM-DD)</span>
+                  <input
+                    type="date"
+                    required
+                    value={editingAgenda.date}
+                    onChange={(e) =>
+                      setEditingAgenda((prev) => prev && { ...prev, date: e.target.value })
+                    }
+                    className="w-full px-3 py-2 rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#132018]"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="font-semibold text-[#14231B] dark:text-[#EAF2EC]">Start Time (EAT)</span>
+                  <input
+                    type="text"
+                    value={editingAgenda.startEatTime}
+                    onChange={(e) =>
+                      setEditingAgenda((prev) => prev && { ...prev, startEatTime: e.target.value })
+                    }
+                    placeholder="21:10 EAT"
+                    className="w-full px-3 py-2 rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#132018]"
+                  />
+                </label>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <label className="space-y-1">
+                  <span className="font-semibold text-[#14231B] dark:text-[#EAF2EC]">Agenda Title</span>
+                  <input
+                    type="text"
+                    required
+                    maxLength={140}
+                    value={editingAgenda.title}
+                    onChange={(e) =>
+                      setEditingAgenda((prev) => prev && { ...prev, title: e.target.value })
+                    }
+                    placeholder="e.g. Special Mid-Year Financial Review"
+                    className="w-full px-3 py-2 rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#132018]"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="font-semibold text-[#14231B] dark:text-[#EAF2EC]">Phase / Category</span>
+                  <input
+                    type="text"
+                    maxLength={100}
+                    value={editingAgenda.phaseLabel}
+                    onChange={(e) =>
+                      setEditingAgenda((prev) => prev && { ...prev, phaseLabel: e.target.value })
+                    }
+                    placeholder="e.g. Phase 2: Savings & Lending"
+                    className="w-full px-3 py-2 rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#132018]"
+                  />
+                </label>
+              </div>
+              <label className="block space-y-1">
+                <span className="font-semibold text-[#14231B] dark:text-[#EAF2EC]">
+                  Agenda Items (one item per line)
+                </span>
+                <textarea
+                  rows={4}
+                  required
+                  value={editingAgenda.pointsText}
+                  onChange={(e) =>
+                    setEditingAgenda((prev) => prev && { ...prev, pointsText: e.target.value })
+                  }
+                  placeholder={'Opening prayer and attendance\nReview contributions and arrears\nAction items and closing'}
+                  className="w-full px-3 py-2 rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#132018]"
+                />
+              </label>
+              <label className="block space-y-1">
+                <span className="font-semibold text-[#14231B] dark:text-[#EAF2EC]">
+                  Expected Decision / Output
+                </span>
+                <input
+                  type="text"
+                  maxLength={300}
+                  value={editingAgenda.expectedDecisionOutput}
+                  onChange={(e) =>
+                    setEditingAgenda(
+                      (prev) => prev && { ...prev, expectedDecisionOutput: e.target.value }
+                    )
+                  }
+                  placeholder="Ratify policy or confirm next steps"
+                  className="w-full px-3 py-2 rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#132018]"
+                />
+              </label>
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setEditingAgenda(null)}
+                  className="px-3.5 py-2 rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] text-xs font-semibold cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={agendaBusy}
+                  className="px-4 py-2 rounded-lg bg-[#0E6B38] hover:bg-[#0B572D] disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
+                >
+                  {agendaBusy
+                    ? 'Saving...'
+                    : editingAgenda.isCustom
+                      ? 'Save New Agenda'
+                      : 'Save Agenda Changes'}
+                </button>
+              </div>
+            </form>
+          )}
 
           {meetingMsg && (
             <div className="rounded-lg border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/30 p-3 text-xs text-[#0E6B38] dark:text-[#6EE7A0] font-medium">
@@ -2090,9 +2354,9 @@ export function SecretaryWorkspace({
             <div className="flex flex-wrap items-center gap-1.5 shrink-0">
               {(
                 [
-                  { key: 'all', label: `All (${APPROVED_2027_MEETINGS.length})` },
-                  { key: '2027', label: '2027 (26)' },
-                  { key: '2028', label: '2028 (7)' },
+                  { key: 'all', label: `All (${mergedAgendas.length})` },
+                  { key: '2027', label: '2027' },
+                  { key: '2028', label: '2028' },
                   { key: 'synced', label: `Synced (${syncedRoadmapCount})` },
                 ] as const
               ).map((f) => (
@@ -2122,7 +2386,7 @@ export function SecretaryWorkspace({
                 const isSynced = syncedMeetingDates.has(slot.date);
                 return (
                   <div
-                    key={`${slot.meetingNumber}_${slot.date}`}
+                    key={`${slot.agendaId}_${slot.date}`}
                     className="rounded-xl border border-[#DCE5DC] dark:border-[#2A3D30] bg-[#FAFAF8] dark:bg-[#132018] p-4 space-y-2.5 text-xs"
                   >
                     <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2">
@@ -2139,6 +2403,16 @@ export function SecretaryWorkspace({
                               First 2027 Sitting
                             </span>
                           )}
+                          {slot.isCustom && (
+                            <span className="px-2 py-0.5 rounded bg-sky-100 dark:bg-sky-900/40 text-sky-800 dark:text-sky-300 font-bold text-[10px]">
+                              Custom
+                            </span>
+                          )}
+                          {slot.isModified && !slot.isCustom && (
+                            <span className="px-2 py-0.5 rounded bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-300 font-bold text-[10px]">
+                              Edited by {slot.updatedByName || 'Secretary'}
+                            </span>
+                          )}
                           <span
                             className={`px-2 py-0.5 rounded font-semibold text-[10px] ${
                               isSynced
@@ -2146,7 +2420,7 @@ export function SecretaryWorkspace({
                                 : 'bg-[#ECEFEA] dark:bg-[#223428] text-[#4B5E52] dark:text-[#9DB0A2]'
                             }`}
                           >
-                            {isSynced ? 'Synced in Firestore' : 'Stored in App (Not Yet Synced)'}
+                            {isSynced ? 'Synced in Firestore' : 'Stored Agenda'}
                           </span>
                         </div>
                         <h3 className="font-display font-bold text-sm text-[#14231B] dark:text-[#EAF2EC]">
@@ -2156,27 +2430,58 @@ export function SecretaryWorkspace({
                           {slot.phaseLabel}
                         </div>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const existingForDate = uniqueMeetings.find(
-                            (m) => (m.date || '').slice(0, 10) === slot.date && m.status !== 'archived'
-                          );
-                          setEditingMeetingId(existingForDate?.id);
-                          setMeetingCodeTouched(true);
-                          setMeetingNumber(slot.meetingNumber);
-                          setMTitle(slot.title);
-                          setMDate(slot.date);
-                          setMTime(slot.startEatTime);
-                          setMAgenda(slot.defaultAgenda);
-                          setTab('meetings');
-                          setMeetingMsg(`Loaded ${slot.meetingNumber} (${slot.date}) into the meeting scheduler.`);
-                        }}
-                        className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-[#0E6B38] text-[#0E6B38] dark:text-[#6EE7A0] dark:border-[#6EE7A0]/60 text-[11px] font-semibold hover:bg-emerald-50 dark:hover:bg-emerald-950/30 shrink-0 cursor-pointer"
-                      >
-                        <CalendarPlus className="w-3.5 h-3.5" />
-                        Load into Scheduler
-                      </button>
+                      <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setEditingAgenda({
+                              agendaId: slot.agendaId,
+                              meetingNumber: slot.meetingNumber,
+                              date: slot.date,
+                              startEatTime: slot.startEatTime,
+                              title: slot.title,
+                              phaseLabel: slot.phaseLabel,
+                              pointsText: slot.agendaPoints.join('\n'),
+                              expectedDecisionOutput: slot.expectedDecisionOutput,
+                              isCustom: slot.isCustom,
+                            })
+                          }
+                          className="inline-flex items-center gap-1 px-2.5 py-2 rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#18271D] text-[#14231B] dark:text-[#EAF2EC] text-[11px] font-semibold hover:bg-slate-50 cursor-pointer"
+                        >
+                          Edit
+                        </button>
+                        {(slot.isModified || slot.isCustom) && (
+                          <button
+                            type="button"
+                            disabled={agendaBusy}
+                            onClick={() => void handleResetOrDeleteAgenda(slot)}
+                            className="inline-flex items-center gap-1 px-2.5 py-2 rounded-lg border border-rose-200 text-rose-700 dark:text-rose-300 bg-white dark:bg-[#18271D] text-[11px] font-semibold hover:bg-rose-50 cursor-pointer"
+                          >
+                            {slot.isCustom ? 'Delete' : 'Reset'}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const existingForDate = uniqueMeetings.find(
+                              (m) => (m.date || '').slice(0, 10) === slot.date && m.status !== 'archived'
+                            );
+                            setEditingMeetingId(existingForDate?.id);
+                            setMeetingCodeTouched(true);
+                            setMeetingNumber(slot.meetingNumber);
+                            setMTitle(slot.title);
+                            setMDate(slot.date);
+                            setMTime(slot.startEatTime);
+                            setMAgenda(slot.defaultAgenda);
+                            setTab('meetings');
+                            setMeetingMsg(`Loaded ${slot.meetingNumber} (${slot.date}) into the meeting scheduler.`);
+                          }}
+                          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-[#0E6B38] text-[#0E6B38] dark:text-[#6EE7A0] dark:border-[#6EE7A0]/60 text-[11px] font-semibold hover:bg-emerald-50 dark:hover:bg-emerald-950/30 cursor-pointer"
+                        >
+                          <CalendarPlus className="w-3.5 h-3.5" />
+                          Load into Scheduler
+                        </button>
+                      </div>
                     </div>
                     <ul className="list-disc pl-5 space-y-1 text-[#14231B] dark:text-[#EAF2EC] leading-relaxed">
                       {slot.agendaPoints.map((pt, idx) => (
@@ -2208,6 +2513,14 @@ export function SecretaryWorkspace({
           meetingResponses={meetingResponses}
           smsDispatchLogs={smsDispatchLogs}
           clockState={clockState}
+        />
+      )}
+
+      {tab === 'treasury_approvals' && (
+        <TreasuryApprovalsPanel
+          currentUser={currentUser}
+          reversalRequests={reversalRequests}
+          treasuryCommands={treasuryCommands}
         />
       )}
     </div>

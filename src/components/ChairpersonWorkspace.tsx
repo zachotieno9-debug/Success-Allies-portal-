@@ -42,6 +42,10 @@ import type {
   UserAccount,
   UserRole,
 } from '../types/portal';
+import type {
+  ReversalRequestRecord,
+  TreasuryCommandRecord,
+} from '../types/portal';
 import { resolveOfficialTreasurerPhone } from '../lib/savaDirectory';
 import {
   assessMemberLoanCapacity,
@@ -58,6 +62,11 @@ import {
 } from '../lib/accounting';
 import { PortalEmptyState, StatusIndicator } from './PortalUI';
 import { formatWhatsAppMinutes } from '../lib/minutesGenerator';
+import {
+  EXCLUDED_DUPLICATE_MEMBER_REASON,
+  filterCountedApprovedMembers,
+  isExcludedDuplicateMemberAccount,
+} from '../lib/memberVisibility';
 import {
   AUTO_CUTOFF_ACTIVE_FROM_MONDAY,
   getGoogleCalendarWeeklyMeetUrl,
@@ -94,6 +103,7 @@ import { MondayAttendanceMarker } from './MondayAttendanceMarker';
 import { MoneyFlowCommandCenter } from './MoneyFlowCommandCenter';
 import { ChairpersonAnalyticsDeck } from './ChairpersonAnalyticsDeck';
 import { MemberAvatar } from './MemberAvatar';
+import { TreasuryApprovalsPanel } from './TreasuryApprovalsPanel';
 
 interface ChairpersonWorkspaceProps {
   currentUser: UserAccount;
@@ -127,11 +137,14 @@ interface ChairpersonWorkspaceProps {
       | 'loans'
       | 'treasurer_oversight'
       | 'secretary_oversight'
+      | 'treasury_approvals'
       | 'policy'
       | 'alerts'
       | 'audit';
     tick: number;
   };
+  reversalRequests?: ReversalRequestRecord[];
+  treasuryCommands?: TreasuryCommandRecord[];
 }
 
 const SINGLE_OFFICE_ROLES: Array<Exclude<UserRole, 'pending'>> = [
@@ -164,6 +177,8 @@ export function ChairpersonWorkspace({
   isOnline = true,
   focusAttendanceTick,
   focusSubTab,
+  reversalRequests = [],
+  treasuryCommands = [],
 }: ChairpersonWorkspaceProps) {
   const [subTab, setSubTab] = useState<
     | 'approvals'
@@ -173,6 +188,7 @@ export function ChairpersonWorkspace({
     | 'loans'
     | 'treasurer_oversight'
     | 'secretary_oversight'
+    | 'treasury_approvals'
     | 'policy'
     | 'alerts'
     | 'audit'
@@ -430,7 +446,7 @@ export function ChairpersonWorkspace({
   );
 
   const approvedMembersList = useMemo(
-    () => allUsers.filter((u) => u.status === 'approved'),
+    () => filterCountedApprovedMembers(allUsers),
     [allUsers]
   );
 
@@ -954,6 +970,13 @@ export function ChairpersonWorkspace({
             ['loans', `Loan Approvals (${stage2ReadyLoansCount}/${pendingLoans.length})`],
             ['treasurer_oversight', 'Treasurer Oversight'],
             ['secretary_oversight', 'Secretary Oversight'],
+            [
+              'treasury_approvals',
+              `Treasury Approvals (${
+                reversalRequests.filter((r) => r.status === 'PENDING').length +
+                treasuryCommands.filter((c) => c.status === 'AWAITING_APPROVAL').length
+              })`,
+            ],
             ['alerts', `Alerts (${openAlertsCount})`],
             ['policy', 'Group Policy Rules'],
             ['audit', 'Audit Log'],
@@ -1345,6 +1368,11 @@ export function ChairpersonWorkspace({
                           {u.status}
                         </strong>
                       </div>
+                      {isExcludedDuplicateMemberAccount(u) && (
+                        <div className="inline-flex items-center gap-1 rounded-md border border-amber-300 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/40 px-2 py-0.5 text-[11px] font-semibold text-[#A56D0A] dark:text-[#FBBF24]">
+                          {EXCLUDED_DUPLICATE_MEMBER_REASON}
+                        </div>
+                      )}
                     </div>
 
                     {isSelf ? (
@@ -3530,6 +3558,14 @@ export function ChairpersonWorkspace({
             </div>
           )}
         </div>
+      )}
+
+      {subTab === 'treasury_approvals' && (
+        <TreasuryApprovalsPanel
+          currentUser={currentUser}
+          reversalRequests={reversalRequests}
+          treasuryCommands={treasuryCommands}
+        />
       )}
     </div>
   );

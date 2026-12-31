@@ -64,12 +64,26 @@ export function createUssdRouter() {
 
     res.json({
       ussdCodes: [...USSD_CODES],
+      dialCodes: ['*254*26#', '#2026#', '202626'],
       memberUid: caller.uid,
       firestorePaths: {
         profileSummary: `users/${caller.uid}/ussdProfile/summary`,
         transactionsCollection: `users/${caller.uid}/ussdTransactions`,
         loanRequestsCollection: `users/${caller.uid}/ussdLoanRequests`,
+        paymentConfigDocument: 'config/payment',
+        standardPaymentRequestsCollection: 'payment_requests',
       },
+      standardPaymentStatuses: [
+        'pending_device',
+        'received',
+        'preparing',
+        'awaiting_pin',
+        'awaiting_sms_verification',
+        'confirmed',
+        'cancelled',
+        'failed',
+        'timed_out',
+      ],
       paymentCategories: [
         { name: 'Weekly Contribution', defaultAmountKes: USSD_DEFAULT_WEEKLY_CONTRIBUTION_KES, fixed: false },
         { name: 'Inattendance Penalty Fee', defaultAmountKes: USSD_FIXED_INATTENDANCE_PENALTY_KES, fixed: true },
@@ -155,6 +169,92 @@ export function createUssdRouter() {
       ok: true,
       collectionPath: `users/${caller.uid}/ussdLoanRequests/${checked.payload.reqId}`,
       payload: checked.payload,
+    });
+  });
+
+  /**
+   * GET /api/ussd/treasury-contract
+   * Read-only schema contract consumed by Ally Treasurer Android app.
+   */
+  router.get('/treasury-contract', (_req, res) => {
+    res.json({
+      ok: true,
+      projectId: 'success-allies-2026-za',
+      collections: {
+        reversalRequests: 'reversalRequests/{reversalId}',
+        treasuryAccounts: 'treasuryAccounts/{mpesa_main|mshwari_savings}',
+        treasuryCommands: 'treasuryCommands/{commandId}',
+        disbursementBatches: 'disbursementBatches/{batchId}',
+        disbursementItems: 'disbursementItems/{itemId}',
+        reconciliationSnapshots: 'reconciliationSnapshots/{snapshotId}',
+        mpesaReceiptLocks: 'mpesaReceiptLocks/{mpesaRef}',
+      },
+      weeklyRemindersEndpoint: '/api/connect/run-weekly-treasury-reminders',
+      commandTypes: [
+        'DEPOSIT_TO_MSHWARI',
+        'CHECK_MSHWARI_BALANCE',
+        'WITHDRAW_FROM_MSHWARI',
+        'REFUND_MEMBER',
+        'DISBURSE_SAVINGS',
+        'DISBURSE_LOAN',
+      ],
+      commandStatuses: [
+        'CREATED',
+        'AWAITING_APPROVAL',
+        'APPROVED',
+        'QUEUED',
+        'RECEIVED_BY_DEVICE',
+        'PROCESSING',
+        'AWAITING_PIN',
+        'AWAITING_CONFIRMATION',
+        'COMPLETED',
+        'FAILED',
+        'EXPIRED',
+        'CANCELLED',
+      ],
+      loanActivationDateIso: '2027-10-26',
+      disbursementPacing: {
+        interPaymentDelaySeconds: 60,
+        sequentialExecution: true,
+        executionMode: 'background_overlay',
+        backgroundDeepLink: 'allytreasurer://disburse',
+        phoneSource: 'users/{uid}/private/info.phone',
+        requireMemberProfilePhoneVerification: true,
+        mirrorMpesaReceiptLock: true,
+      },
+      mshwariIntegration: {
+        ussdCode: '*334#',
+        balanceTargetDocument: 'treasuryAccounts/mshwari_savings',
+        sampleBalanceSms:
+          'ULTH27AN1C Confirmed . Your M-Shwari Deposit Account balance is Ksh0.00 .Transaction cost Ksh 0.00.',
+        smsCodeRegex: '^([A-Z0-9]{8,14})\\s+Confirmed\\b',
+        smsBalanceRegex:
+          'M[\\s-]?Shwari\\s+(?:Deposit\\s+Account|Savings\\s+Account|Lock\\s+Savings)?\\s*balance\\s+is\\s+(?:Ksh|KSh|KES)\\.?\\s*([0-9][0-9,]*(?:\\.[0-9]{1,2})?)',
+        smsCostRegex:
+          'Transaction\\s+cost\\s+(?:Ksh|KSh|KES)\\.?\\s*([0-9][0-9,]*(?:\\.[0-9]{1,2})?)',
+        depositFlow: [
+          'Read QUEUED DEPOSIT_TO_MSHWARI command from treasuryCommands/{commandId} (amountKes = verified M-Pesa holding total).',
+          'Dial *334# and show translucent overlay while navigating to M-Shwari -> Deposit and entering amountKes.',
+          'Hide/dismiss overlay strictly BEFORE the M-Pesa PIN screen so the Treasurer enters the PIN manually.',
+          'Detect confirmation SMS, update treasuryAccounts/mshwari_savings, and mark command COMPLETED with verifiedMpesaCode.',
+        ],
+        balanceInquiryFlow: [
+          'When Treasurer checks M-Shwari balance (or on CHECK_MSHWARI_BALANCE command), listen for Safaricom M-Shwari SMS.',
+          'Parse confirmation code, deposit account balance, and transaction cost.',
+          'Update treasuryAccounts/mshwari_savings with confirmedBalanceKes, hasConfirmedBalance=true, lastInquiryStatus=confirmed, lastMpesaCode, source, and updatedAt.',
+        ],
+      },
+      safetyInvariants: {
+        neverCaptureOrStorePin: true,
+        neverAutoExecuteOnReconnect: true,
+        mshwariWithdrawalRequiresDualApproval: ['chairperson', 'secretary'],
+        reversalRequiresDualApproval: ['treasurer', 'chairperson'],
+        deduplicateByMpesaReference: true,
+        lockDisbursementMpesaCodes: true,
+        neverDeleteOriginalTransactions: true,
+        interPaymentDelaySeconds: 60,
+        requireMemberProfilePhoneVerification: true,
+      },
     });
   });
 

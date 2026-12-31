@@ -42,6 +42,34 @@ export function parseMeetingIdFromInput(input: string): string {
   return /^[a-zA-Z0-9_-]{8,128}$/.test(clean) ? clean : '';
 }
 
+export function extractConnectMeetingIdFromText(text?: string | null): string | null {
+  const raw = String(text || '').trim();
+  if (!raw) return null;
+
+  const pathMatch = raw.match(/\/meeting\/([a-zA-Z0-9_-]{8,128})/);
+  if (pathMatch) return pathMatch[1];
+
+  const queryMatch = raw.match(/[?&](?:connect|meetingId)=([a-zA-Z0-9_-]{8,128})/i);
+  if (queryMatch) return queryMatch[1];
+
+  return null;
+}
+
+export function extractConnectMeetingIdFromSearch(search?: string | null): string | null {
+  const raw = String(search || '').trim();
+  if (!raw) return null;
+  try {
+    const params = new URLSearchParams(raw.startsWith('?') ? raw : `?${raw}`);
+    const candidate = (params.get('connect') || params.get('meetingId') || '').trim();
+    if (/^[a-zA-Z0-9_-]{8,128}$/.test(candidate)) {
+      return candidate;
+    }
+  } catch {
+    // ignore malformed query string
+  }
+  return null;
+}
+
 export function formatDurationClock(totalSeconds: number): string {
   const secs = Math.max(0, Math.round(Number(totalSeconds) || 0));
   if (secs < 60) return `${secs}s`;
@@ -369,8 +397,15 @@ export function evaluateConnectMeetingJoinWindow(params: {
     };
   }
 
-  // Auto-scheduled fortnightly Monday links open early at 9:00 PM EAT (21:00 EAT)
-  if (params.description && String(params.description).includes(AUTO_SCHEDULED_MEETING_MARKER)) {
+  // Enforce strict 9:00 PM EAT (21:00 EAT) activation gate on auto-scheduled and 9:00/9:10 PM links
+  if (
+    isAutoScheduledMondayConnectMeeting({
+      description: params.description,
+      scheduledDate: params.scheduledDate,
+      startTime: params.startTime,
+      status,
+    })
+  ) {
     const activationGate = evaluateConnectMeetingActivationGate(
       {
         description: params.description,
@@ -401,7 +436,7 @@ export function evaluateConnectMeetingJoinWindow(params: {
     };
   }
 
-  // Manual / Secretary-created meetings work at any given time unless already ended/expired
+  // Manual instant ad-hoc meetings (non-9PM startTime, no auto marker) remain immediately open until ended/expired
   const startMs = parseEatScheduledStartMs(params.scheduledDate, params.startTime);
   return {
     allowed: true,
@@ -664,14 +699,9 @@ export function isAutoScheduledMondayConnectMeeting(meeting: {
   }
   const dateStr = String(meeting.scheduledDate || '').trim();
   const timeStr = String(meeting.startTime || '').trim();
-  if (/^\d{4}-\d{2}-\d{2}$/.test(dateStr) && /^21:10\b|^9:10\s*PM/i.test(timeStr)) {
-    const [y, m, d] = dateStr.split('-').map(Number);
-    const utc = Date.UTC(y, m - 1, d);
-    const anchorUtc = Date.UTC(2027, 0, 4); // Monday 2027-01-04
-    const diffDays = Math.round((utc - anchorUtc) / 86400000);
-    if (diffDays >= 0 && diffDays % 14 === 0) {
-      return true;
-    }
+  // Gate all scheduled 9:00 PM / 9:10 PM EAT meetings strictly from 9:00 PM EAT onward
+  if (/^\d{4}-\d{2}-\d{2}$/.test(dateStr) && /^21:(00|10)\b|^9:(00|10)\s*PM/i.test(timeStr)) {
+    return true;
   }
   return false;
 }
